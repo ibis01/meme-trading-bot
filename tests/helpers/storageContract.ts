@@ -1,0 +1,417 @@
+import { randomUUID } from 'crypto';
+import { TradeProposal, RiskDecision } from '../../src/risk/types';
+import { ProposalStore, StoredProposal } from '../../src/state/proposals';
+import {
+  ExecutionStore,
+  StoredExecution,
+  ExecutionFillEvidence,
+} from '../../src/state/executions';
+
+/**
+ * MB-00A §7: the storage CONTRACT suite. The same assertions run against the
+ * in-memory stores (unit) and the PostgreSQL stores (integration) so the two
+ * implementations cannot drift apart ("PostgreSQL and in-memory storage
+ * contract consistency").
+ *
+ * Postgres factories must provide an isolated/cleaned store per test; the
+ * in-memory factories simply construct fresh instances.
+ */
+
+export const mkSecurity = (mint: string) => ({
+  tokenMint: mint,
+  mintAuthorityDisabled: true,
+  freezeAuthorityDisabled: true,
+  top10HolderPercent: 20,
+  devWalletPercent: 2,
+  liquidityUsd: 100_000,
+  sellabilityConfirmed: true,
+  fetchedAt: Date.now(),
+  source: 'mock' as const,
+});
+
+export const mkBuyProposal = (mint = 'mint-buy'): TradeProposal => ({
+  tokenMint: mint,
+  side: 'BUY',
+  amountSol: 0.05,
+  expectedSlippageBps: 100,
+  expectedPriceImpactBps: 150,
+  quoteFetchedAt: Date.now(),
+  security: mkSecurity(mint),
+});
+
+export const mkSellProposal = (mint = 'mint-sell', sellPercentBps = 10_000): TradeProposal => ({
+  tokenMint: mint,
+  side: 'SELL',
+  amountSol: undefined,
+  sellPercentBps,
+  expectedSlippageBps: 100,
+  expectedPriceImpactBps: 150,
+  quoteFetchedAt: Date.now(),
+  security: mkSecurity(mint),
+});
+
+const mkDecision = (allowed = true): RiskDecision =>
+  allowed ? { allowed: true } : { allowed: false, reason: 'TEST' };
+
+export interface ProposalStoreFixture {
+  store: ProposalStore;
+  /**
+   * Backends whose schema carries a cross-store FK (trade_proposals.signal_id
+   * → signals.id) materialize the referenced signal row here. Referential
+   * plumbing only — the sizing/status contract assertions are unchanged.
+   */
+  ensureSignalRef?: (signalId: string) => Promise<void>;
+  dispose?: () => Promise<void>;
+}
+
+export interface ExecutionStoreFixture {
+  store: ExecutionStore;
+  /**
+   * Backends whose schema carries a cross-store FK (executions.proposal_id →
+   * trade_proposals.id) materialize the referenced proposal row here. The
+   * contract itself is store-local; this hook only satisfies referential
+   * plumbing so the SAME assertions run on every backend.
+   */
+  ensureProposalRef?: (proposalId: string, tradeRequestId: string) => Promise<void>;
+  dispose?: () => Promise<void>;
+}
+
+export function defineProposalStoreContract(
+  backend: string,
+  make: () => Promise<ProposalStoreFixture>,
+): void {
+  describe(`ProposalStore contract [${backend}] (MB-00A §7)`, () => {
+    let fixture: ProposalStoreFixture;
+
+    beforeEach(async () => {
+      fixture = await make();
+    });
+
+    afterEach(async () => {
+      await fixture.dispose?.();
+    });
+
+    /** Materialize the signal row the proposal references (FK plumbing). */
+    const saveProp = async (p: StoredProposal): Promise<void> => {
+      await fixture.ensureSignalRef?.(p.signalId);
+      await fixture.store.save(p);
+    };
+
+    it('persists and round-trips a valid BUY proposal (positive SOL, no sell pct)', async () => {
+      const id = randomUUID();
+      const p: StoredProposal = {
+        id,
+        tradeRequestId: `tr:${id}`,
+        signalId: randomUUID(),
+        proposal: mkBuyProposal(),
+        decision: mkDecision(),
+        status: 'APPROVED',
+        createdAt: Date.now(),
+      };
+      await saveProp(p);
+
+      const byRequest = await fixture.store.getByRequestId(p.tradeRequestId);
+      expect(byRequest).not.toBeNull();
+      expect(byRequest!.id).toBe(id);
+      expect(byRequest!.proposal.side).toBe('BUY');
+      expect(byRequest!.proposal.amountSol).toBeCloseTo(0.05, 12);
+      expect(byRequest!.proposal.sellPercentBps).toBeUndefined();
+      expect(byRequest!.status).toBe('APPROVED');
+
+      // MB-00A: lookup by ID (the reconciliation runner's requirement).
+      const byId = await fixture.store.getById(id);
+      expect(byId).not.toBeNull();
+      expect(byId!.tradeRequestId).toBe(p.tradeRequestId);
+      expect(byId!.proposal.side).toBe('BUY');
+      expect(byId!.proposal.amountSol).toBeCloseTo(0.05, 12);
+      expect(byId!.proposal.sellPercentBps).toBeUndefined();
+    });
+
+    it('persists and round-trips a valid SELL proposal (NULL SOL, integer bps)', async () => {
+      const id = randomUUID();
+      const p: StoredProposal = {
+        id,
+        tradeRequestId: `tr:${id}`,
+        signalId: randomUUID(),
+        proposal: mkSellProposal('mint-sell', 5_000),
+        decision: mkDecision(),
+        status: 'APPROVED',
+        createdAt: Date.now(),
+      };
+      await saveProp(p);
+
+      const loaded = await fixture.store.getById(id);
+      expect(loaded).not.toBeNull();
+      expect(loaded!.proposal.side).toBe('SELL');
+      // MB-00A: a SELL never carries an SOL amount — absence, not zero.
+      expect(loaded!.proposal.amountSol).toBeUndefined();
+      expect(loaded!.proposal.sellPercentBps).toBe(5_000);
+      expect(Number.isInteger(loaded!.proposal.sellPercentBps)).toBe(true);
+    });
+
+    it('rejects a BUY proposal with a sell fraction (contradictory sizing)', async () => {
+      const bad: TradeProposal = {
+        ...mkBuyProposal(),
+        sellPercentBps: 5_000,
+      };
+      await expect(
+        saveProp({
+          id: randomUUID(),
+          tradeRequestId: `tr:${randomUUID()}`,
+          signalId: randomUUID(),
+          proposal: bad,
+          decision: mkDecision(),
+          status: 'REJECTED',
+          createdAt: Date.now(),
+        }),
+      ).rejects.toThrow(/PROPOSAL_SIZING_INVALID/);
+    });
+
+    it('rejects a SELL proposal carrying an SOL amount (contradictory sizing)', async () => {
+      const bad: TradeProposal = {
+        ...mkSellProposal(),
+        amountSol: 0.02,
+      };
+      await expect(
+        saveProp({
+          id: randomUUID(),
+          tradeRequestId: `tr:${randomUUID()}`,
+          signalId: randomUUID(),
+          proposal: bad,
+          decision: mkDecision(),
+          status: 'REJECTED',
+          createdAt: Date.now(),
+        }),
+      ).rejects.toThrow(/PROPOSAL_SIZING_INVALID/);
+    });
+
+    it('rejects a zero-SOL BUY (zero is never a sizing instruction)', async () => {
+      const bad: TradeProposal = { ...mkBuyProposal(), amountSol: 0 };
+      await expect(
+        saveProp({
+          id: randomUUID(),
+          tradeRequestId: `tr:${randomUUID()}`,
+          signalId: randomUUID(),
+          proposal: bad,
+          decision: mkDecision(),
+          status: 'REJECTED',
+          createdAt: Date.now(),
+        }),
+      ).rejects.toThrow(/INVALID_AMOUNT_SOL/);
+    });
+
+    it('rejects a SELL with an out-of-range fraction', async () => {
+      for (const bps of [0, -1, 10_001, 2.5]) {
+        const bad: TradeProposal = { ...mkSellProposal(), sellPercentBps: bps };
+        await expect(
+          saveProp({
+            id: randomUUID(),
+            tradeRequestId: `tr:${randomUUID()}`,
+            signalId: randomUUID(),
+            proposal: bad,
+            decision: mkDecision(),
+            status: 'REJECTED',
+            createdAt: Date.now(),
+          }),
+        ).rejects.toThrow(/INVALID_SELL_PERCENT_BPS/);
+      }
+    });
+
+    it('returns an explicit absence result for a missing lookup', async () => {
+      expect(await fixture.store.getById(randomUUID())).toBeNull();
+      expect(await fixture.store.getByRequestId(`missing:${randomUUID()}`)).toBeNull();
+    });
+
+    it('updateStatus mutates only the status', async () => {
+      const id = randomUUID();
+      await saveProp({
+        id,
+        tradeRequestId: `tr:${id}`,
+        signalId: randomUUID(),
+        proposal: mkBuyProposal(),
+        decision: mkDecision(),
+        status: 'APPROVED',
+        createdAt: Date.now(),
+      });
+      await fixture.store.updateStatus(id, 'EXECUTED');
+      const loaded = await fixture.store.getById(id);
+      expect(loaded!.status).toBe('EXECUTED');
+      expect(loaded!.decision.allowed).toBe(true);
+    });
+  });
+}
+
+export const BOOKED_BUY_EVIDENCE: ExecutionFillEvidence = {
+  filledAmountSol: '0.05',
+  filledTokenAmount: '100',
+  filledTokenAmountRaw: '100000000',
+  fillSide: 'BUY',
+};
+
+export function defineExecutionStoreContract(
+  backend: string,
+  make: () => Promise<ExecutionStoreFixture>,
+): void {
+  describe(`ExecutionStore contract [${backend}] (MB-00A §7)`, () => {
+    let fixture: ExecutionStoreFixture;
+
+    beforeEach(async () => {
+      fixture = await make();
+    });
+
+    afterEach(async () => {
+      await fixture.dispose?.();
+    });
+
+    const exec = (o: Partial<StoredExecution> = {}): StoredExecution => ({
+      id: o.id ?? randomUUID(),
+      proposalId: o.proposalId ?? randomUUID(),
+      tradeRequestId: o.tradeRequestId ?? `tr:${randomUUID()}`,
+      txSignature: o.txSignature ?? `sig:${randomUUID()}`,
+      status: o.status ?? 'SUBMITTED',
+      error: o.error,
+      executedAt: o.executedAt ?? Date.now(),
+      bookedAt: o.bookedAt,
+      bookingState: o.bookingState,
+      fillEvidence: o.fillEvidence,
+    });
+
+    /** Materialize the proposal row the execution references (FK plumbing). */
+    const saveExec = async (e: StoredExecution): Promise<void> => {
+      await fixture.ensureProposalRef?.(e.proposalId, e.tradeRequestId);
+      await fixture.store.save(e);
+    };
+
+    it('saves and retrieves by requestId, signature and id', async () => {
+      const e = exec();
+      await saveExec(e);
+      expect((await fixture.store.getByRequestId(e.tradeRequestId))!.id).toBe(e.id);
+      expect((await fixture.store.getBySignature(e.txSignature!))!.id).toBe(e.id);
+      expect((await fixture.store.getById(e.id))!.id).toBe(e.id);
+      expect(await fixture.store.getById(randomUUID())).toBeNull();
+    });
+
+    it('listPendingBookings returns CONFIRMED unbooked rows in deterministic, bounded order', async () => {
+      const base = Date.now() - 60_000;
+      const e1 = exec({ status: 'CONFIRMED', executedAt: base + 2_000 });
+      const e2 = exec({ status: 'CONFIRMED', executedAt: base + 1_000 });
+      const e3 = exec({ status: 'CONFIRMED', executedAt: base + 3_000 });
+      await saveExec(e3);
+      await saveExec(e1);
+      await saveExec(e2);
+
+      const pending = await fixture.store.listPendingBookings(10);
+      expect(pending.map((x) => x.id)).toEqual([e2.id, e1.id, e3.id]); // executed_at ASC
+
+      const bounded = await fixture.store.listPendingBookings(2);
+      expect(bounded.map((x) => x.id)).toEqual([e2.id, e1.id]);
+
+      // SUBMITTED / UNKNOWN rows are NOT pending bookings.
+      await saveExec(exec({ status: 'SUBMITTED' }));
+      await saveExec(exec({ status: 'UNKNOWN' }));
+      expect((await fixture.store.listPendingBookings(10)).map((x) => x.id)).toEqual([
+        e2.id, e1.id, e3.id,
+      ]);
+    });
+
+    it('excludes previously booked executions from the repair queue', async () => {
+      const e = exec({ status: 'CONFIRMED' });
+      await saveExec(e);
+      expect(await fixture.store.listPendingBookings(10)).toHaveLength(1);
+
+      await fixture.store.markBooked(e.id, BOOKED_BUY_EVIDENCE, Date.now());
+      const pending = await fixture.store.listPendingBookings(10);
+      expect(pending).toHaveLength(0); // verified booked → never re-booked
+    });
+
+    it('excludes classified rows (BOOKED_LEGACY, UNKNOWN quarantine) from the repair queue', async () => {
+      const legacy = exec({ status: 'CONFIRMED' });
+      // UNKNOWN is the quarantine classification migration 016 stamps onto
+      // unverifiable historical rows; stores must surface it only through
+      // listBookingQuarantine and never through the repair queue.
+      const unknown = exec({ status: 'CONFIRMED', bookingState: 'UNKNOWN' });
+      await saveExec(legacy);
+      await saveExec(unknown);
+
+      await fixture.store.markLegacyBooked(legacy.id);
+      const quarantined = await fixture.store.listBookingQuarantine(10);
+      expect(quarantined.map((x) => x.id)).toContain(unknown.id);
+      expect(quarantined.map((x) => x.id)).not.toContain(legacy.id);
+
+      // Neither may ever appear as pending booking work.
+      const pending = await fixture.store.listPendingBookings(10);
+      expect(pending.map((x) => x.id)).not.toContain(legacy.id);
+      expect(pending.map((x) => x.id)).not.toContain(unknown.id);
+    });
+
+    it('markBooked persists fill evidence verbatim (round trip)', async () => {
+      const e = exec({ status: 'CONFIRMED' });
+      await saveExec(e);
+      const bookedAt = Date.now();
+      await fixture.store.markBooked(e.id, BOOKED_BUY_EVIDENCE, bookedAt);
+
+      const loaded = (await fixture.store.getById(e.id))!;
+      expect(loaded).not.toBeNull();
+      expect(loaded.status).toBe('CONFIRMED');
+      expect(loaded.bookingState).toBe('BOOKED');
+      expect(loaded.bookedAt).not.toBeNull();
+      expect(loaded.fillEvidence).toEqual(BOOKED_BUY_EVIDENCE);
+    });
+
+    it('markBooked never overwrites pre-existing booking evidence (COALESCE semantics)', async () => {
+      const e = exec({ status: 'CONFIRMED' });
+      await saveExec(e);
+      const first = Date.now() - 5_000;
+      await fixture.store.markBooked(e.id, BOOKED_BUY_EVIDENCE, first);
+
+      const second = Date.now();
+      await fixture.store.markBooked(
+        e.id,
+        {
+          filledAmountSol: '999',
+          filledTokenAmount: '999',
+          fillSide: 'SELL',
+        },
+        second,
+      );
+      const loaded = (await fixture.store.getById(e.id))!;
+      expect(loaded.bookedAt).toBe(first); // original timestamp preserved
+      expect(loaded.fillEvidence).toEqual(BOOKED_BUY_EVIDENCE); // original evidence preserved
+    });
+
+    it('markLegacyBooked classifies WITHOUT fabricating a booking timestamp', async () => {
+      const e = exec({ status: 'CONFIRMED' });
+      await saveExec(e);
+      await fixture.store.markLegacyBooked(e.id);
+      const loaded = (await fixture.store.getById(e.id))!;
+      expect(loaded.bookingState).toBe('BOOKED_LEGACY');
+      expect(loaded.bookedAt ?? null).toBeNull(); // no fabricated timestamp
+      expect(loaded.fillEvidence ?? null).toBeNull(); // no fabricated evidence
+    });
+
+    it('markBooked / markLegacyBooked never mutate a quarantined UNKNOWN row', async () => {
+      const e = exec({ status: 'CONFIRMED', bookingState: 'UNKNOWN' });
+      await saveExec(e);
+
+      await fixture.store.markBooked(e.id, BOOKED_BUY_EVIDENCE, Date.now());
+      await fixture.store.markLegacyBooked(e.id);
+
+      const loaded = (await fixture.store.getById(e.id))!;
+      expect(loaded.bookingState).toBe('UNKNOWN'); // quarantine preserved
+      expect(loaded.bookedAt ?? null).toBeNull(); // no evidence attached
+      expect(loaded.fillEvidence ?? null).toBeNull();
+    });
+
+    it('listUnresolved returns SUBMITTED/UNKNOWN rows bounded, oldest first', async () => {
+      const base = Date.now() - 60_000;
+      const a = exec({ status: 'SUBMITTED', executedAt: base + 1_000 });
+      const b = exec({ status: 'UNKNOWN', executedAt: base + 2_000 });
+      const c = exec({ status: 'SUBMITTED', executedAt: base + 3_000 });
+      await saveExec(c);
+      await saveExec(b);
+      await saveExec(a);
+      const rows = await fixture.store.listUnresolved(2);
+      expect(rows.map((x) => x.id)).toEqual([a.id, b.id]);
+    });
+  });
+}
