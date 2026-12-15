@@ -1,5 +1,6 @@
 import { config } from '../config';
 import { RiskDecision, RiskSnapshot, TradeProposal } from './types';
+import { validateTradeSizing, requireBuyAmountSol } from './sizing';
 
 /**
  * Pure, deterministic. No I/O. No global state.
@@ -56,10 +57,15 @@ export function evaluateRisk(
   // Audit 2026-11-09 (fail-closed numerics): NaN/negative gate inputs pass
   // every `x > limit` comparison, so "no evidence" silently became a pass on
   // the FINAL authority (Rule 6/7). NaN is not evidence of safety — reject.
-  // BUY amount must be finite and strictly positive; zero/negative buys are
-  // meaningless risk, and NaN amountSol would corrupt paper fills downstream.
-  if (isBuy && (!Number.isFinite(proposal.amountSol) || proposal.amountSol <= 0)) {
-    return { allowed: false, reason: 'INVALID_AMOUNT_SOL', evidence };
+  //
+  // MB-00A (audit C4): the FULL side-discriminated sizing contract is the
+  // first admission gate — BUY needs a finite positive amountSol and no sell
+  // fraction; SELL needs an integer sellPercentBps in [1,10000] and NO
+  // amountSol. Zero SOL is never a valid sizing instruction; contradictory
+  // sizing is rejected outright.
+  const sizingReason = validateTradeSizing(proposal);
+  if (sizingReason) {
+    return { allowed: false, reason: sizingReason, evidence };
   }
   if (
     !Number.isFinite(proposal.expectedSlippageBps) ||
@@ -123,7 +129,9 @@ export function evaluateRisk(
         evidence,
       };
     }
-    if (proposal.amountSol > config.MAX_POSITION_SIZE_SOL) {
+    // Sizing contract already validated above: for BUY, amountSol is a
+    // finite positive number (requireBuyAmountSol is the typed proof).
+    if (requireBuyAmountSol(proposal) > config.MAX_POSITION_SIZE_SOL) {
       return { allowed: false, reason: 'MAX_POSITION_SIZE_EXCEEDED', evidence };
     }
   } else if (dailyLossTripped) {

@@ -54,7 +54,14 @@ export class Backtester {
         continue;
       }
 
-      const notional = Math.min(signal.proposedAmountSol, equity);
+      // MB-00A: BUY signals must carry explicit positive sizing — a signal
+      // without proposedAmountSol is unusable and is skipped, never sized as 0.
+      const proposed = signal.proposedAmountSol;
+      if (proposed === undefined || !Number.isFinite(proposed) || proposed <= 0) {
+        equityCurveSol.push(equity);
+        continue;
+      }
+      const notional = Math.min(proposed, equity);
       const fee = notional * this.config.feeRate;
       const slipRate = this.slippageModel.compute({
         amountSol: notional,

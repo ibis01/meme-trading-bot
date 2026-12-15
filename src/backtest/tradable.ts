@@ -32,7 +32,11 @@ export class TradableOnly implements Strategy {
     const signal = this.inner.evaluate(market, ctx);
     if (!signal) return null;
     if (!(market.liquidityUsd >= this.opts.minLiquidityUsd)) return null; // also rejects NaN/undefined
-    const amountSol = Math.min(signal.proposedAmountSol, ctx.equitySol);
+    // MB-00A: BUY signals must carry explicit positive sizing — absent sizing
+    // is rejected, never interpreted as zero.
+    const proposed = signal.proposedAmountSol;
+    if (proposed === undefined || !Number.isFinite(proposed) || proposed <= 0) return null;
+    const amountSol = Math.min(proposed, ctx.equitySol);
     const slip = this.slippage.compute({
       amountSol,
       solPriceUsd: this.opts.solPriceUsd,

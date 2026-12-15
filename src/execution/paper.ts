@@ -81,14 +81,27 @@ export class PaperExecutionProvider implements ExecutionProvider {
     const priceSolPerToken = priceUsd / solUsd;
 
     if (req.side === 'BUY') {
-      const tokens = req.amountSol / priceSolPerToken;
+      // MB-00A: fail closed — a BUY without a finite positive SOL amount is a
+      // contract violation, never an implicit zero-size buy.
+      const amountSol = req.amountSol;
+      if (amountSol === undefined || !Number.isFinite(amountSol) || amountSol <= 0) {
+        return {
+          txSignature: `paper_fail_${randomUUID()}`,
+          filledAmountSol: 0,
+          filledTokenAmount: 0,
+          filledPriceUsd: priceUsd,
+          status: 'FAILED',
+          error: 'INVALID_AMOUNT_SOL',
+        };
+      }
+      const tokens = amountSol / priceSolPerToken;
       this.balances.set(
         req.tokenMint,
         (this.balances.get(req.tokenMint) ?? 0) + tokens,
       );
       return {
         txSignature: `paper_${randomUUID()}`,
-        filledAmountSol: req.amountSol,
+        filledAmountSol: amountSol,
         filledTokenAmount: tokens,
         filledPriceUsd: priceUsd,
         status: 'CONFIRMED',
