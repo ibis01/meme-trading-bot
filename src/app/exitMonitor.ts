@@ -136,7 +136,11 @@ export class ExitMonitor {
         createdAt: Date.now(),
         side: 'SELL',
         score: 0,
-        proposedAmountSol: 0, // SELL quantity comes from the position ledger
+        // MB-00A (audit C4): SELL is sized by sellPercentBps — no fabricated
+        // zero SOL amount (zero is never a valid sizing instruction).
+        // Exits close the FULL position: explicit 10000 bps, required by the
+        // sizing contract, never inferred downstream.
+        sellPercentBps: 10_000,
         proposedSlippageBps: this.deps.exitSlippageBps,
         proposedPriceImpactBps: this.deps.exitPriceImpactBps,
         evidence: {
