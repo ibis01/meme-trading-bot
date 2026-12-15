@@ -45,24 +45,33 @@ describeIf('E2E: pipeline + restart durability', () => {
   let pool: Pool;
 
   beforeAll(async () => {
-    pool = new Pool({ connectionString: TEST_DB_URL });
-    // Apply migrations.
-    const dir = path.join(process.cwd(), 'db', 'migrations');
-    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort();
-    for (const f of files) {
-      await pool.query(fs.readFileSync(path.join(dir, f), 'utf8'));
+    try {
+      pool = new Pool({ connectionString: TEST_DB_URL });
+      // Apply migrations.
+      const dir = path.join(process.cwd(), 'db', 'migrations');
+      const files = fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort();
+      for (const f of files) {
+        await pool.query(fs.readFileSync(path.join(dir, f), 'utf8'));
+      }
+      // Clean slate — order matters (FKs).
+      await pool.query('TRUNCATE position_fills, positions, executions, trade_proposals, signals, tokens RESTART IDENTITY CASCADE');
+      // portfolio_state is legacy (P0-4 moved live position state to `positions`).
+      // Reset it anyway so any leftover consumers see a clean slate.
+      await pool.query('UPDATE portfolio_state SET open_positions = 0');
+      await pool.query('DELETE FROM daily_pnl');
+      // Phase 2: clear the debate verdicts + claim tables (migrations 012/013).
+      await pool.query('DELETE FROM debate_verdicts');
+      await pool.query('DELETE FROM debate_claims');
+      // Phase 1: clear the proposal rejections audit table (migration 011).
+      await pool.query('DELETE FROM proposal_rejections');
+    } catch (err) {
+      // Surface the REAL setup failure as a CI annotation (visible on the
+      // checks page) — the raw jest log is often truncated in the UI.
+      const e = err as { code?: string; message?: string };
+      // eslint-disable-next-line no-console
+      console.error(`::error::E2E_SETUP_FAILED code=${e.code ?? 'N/A'} :: ${e.message ?? String(err)}`);
+      throw err;
     }
-    // Clean slate — order matters (FKs).
-    await pool.query('TRUNCATE position_fills, positions, executions, trade_proposals, signals, tokens RESTART IDENTITY CASCADE');
-    // portfolio_state is legacy (P0-4 moved live position state to `positions`).
-    // Reset it anyway so any leftover consumers see a clean slate.
-    await pool.query('UPDATE portfolio_state SET open_positions = 0');
-    await pool.query('DELETE FROM daily_pnl');
-    // Phase 2: clear the debate verdicts + claim tables (migrations 012/013).
-    await pool.query('DELETE FROM debate_verdicts');
-    await pool.query('DELETE FROM debate_claims');
-    // Phase 1: clear the proposal rejections audit table (migration 011).
-    await pool.query('DELETE FROM proposal_rejections');
   });
 
   afterAll(async () => {
