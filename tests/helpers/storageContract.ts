@@ -5,6 +5,7 @@ import {
   ExecutionStore,
   StoredExecution,
   ExecutionFillEvidence,
+  BookingEvidenceConflictError,
 } from '../../src/state/executions';
 
 /**
@@ -358,25 +359,99 @@ export function defineExecutionStoreContract(
       expect(loaded.fillEvidence).toEqual(BOOKED_BUY_EVIDENCE);
     });
 
-    it('markBooked never overwrites pre-existing booking evidence (COALESCE semantics)', async () => {
+    it('markBooked identical replay is idempotent — evidence and timestamp unchanged (A-02)', async () => {
+      const e = exec({ status: 'CONFIRMED' });
+      await saveExec(e);
+      const bookedAt = Date.now() - 5_000;
+      await fixture.store.markBooked(e.id, BOOKED_BUY_EVIDENCE, bookedAt);
+      const afterFirst = (await fixture.store.getById(e.id))!;
+
+      // The SAME replay (same evidence, same claim) must resolve without
+      // error and must not move any recorded value.
+      await expect(
+        fixture.store.markBooked(e.id, BOOKED_BUY_EVIDENCE, bookedAt),
+      ).resolves.toBeUndefined();
+      await expect(
+        fixture.store.markBooked(e.id, BOOKED_BUY_EVIDENCE, Date.now()),
+      ).resolves.toBeUndefined(); // fresh wall-clock claim ≠ contradiction
+
+      const afterReplay = (await fixture.store.getById(e.id))!;
+      expect(afterReplay.fillEvidence).toEqual(BOOKED_BUY_EVIDENCE);
+      expect(afterReplay.bookedAt).toBe(afterFirst.bookedAt); // original preserved
+      expect(afterReplay.bookingState).toBe('BOOKED');
+    });
+
+    it('markBooked contradictory replay throws a typed conflict and preserves the original evidence (A-02)', async () => {
       const e = exec({ status: 'CONFIRMED' });
       await saveExec(e);
       const first = Date.now() - 5_000;
       await fixture.store.markBooked(e.id, BOOKED_BUY_EVIDENCE, first);
 
-      const second = Date.now();
-      await fixture.store.markBooked(
-        e.id,
-        {
-          filledAmountSol: '999',
-          filledTokenAmount: '999',
-          fillSide: 'SELL',
-        },
-        second,
+      // A DIFFERENT fill claims the same execution: different SOL amount,
+      // different token amount, different side. Must reject with the typed
+      // error — never silently overwrite, never silently accept.
+      const contradictory: ExecutionFillEvidence = {
+        filledAmountSol: '999',
+        filledTokenAmount: '999',
+        filledTokenAmountRaw: '999999999',
+        fillSide: 'SELL',
+      };
+      await expect(fixture.store.markBooked(e.id, contradictory, Date.now())).rejects.toThrow(
+        BookingEvidenceConflictError,
       );
+
       const loaded = (await fixture.store.getById(e.id))!;
       expect(loaded.bookedAt).toBe(first); // original timestamp preserved
-      expect(loaded.fillEvidence).toEqual(BOOKED_BUY_EVIDENCE); // original evidence preserved
+      expect(loaded.fillEvidence).toEqual(BOOKED_BUY_EVIDENCE); // original evidence verbatim
+      expect(loaded.bookingState).toBe('BOOKED');
+
+      // The typed error identifies the conflicting fields with recorded vs
+      // replayed values (diagnosability without leaking evidence).
+      let caught: unknown;
+      try {
+        await fixture.store.markBooked(e.id, contradictory, Date.now());
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(BookingEvidenceConflictError);
+      const fields = (caught as BookingEvidenceConflictError).conflicts.map((c) => c.field);
+      expect([...fields].sort()).toEqual(
+        ['filledAmountSol', 'filledTokenAmount', 'filledTokenAmountRaw', 'fillSide'].sort(),
+      );
+      expect((caught as BookingEvidenceConflictError).executionId).toBe(e.id);
+      expect((caught as Error).message).toMatch(/^BOOKING_EVIDENCE_CONFLICT/);
+    });
+
+    it('markBooked: absence of a raw quantity in the replay is NOT a contradiction (A-02)', async () => {
+      const e = exec({ status: 'CONFIRMED' });
+      await saveExec(e);
+      await fixture.store.markBooked(e.id, BOOKED_BUY_EVIDENCE, Date.now());
+
+      // A replay that derives less information (no raw quantity) contradicts
+      // nothing — the recorded raw value survives via COALESCE.
+      await expect(
+        fixture.store.markBooked(
+          e.id,
+          {
+            filledAmountSol: '0.05',
+            filledTokenAmount: '100',
+            fillSide: 'BUY',
+          },
+          Date.now(),
+        ),
+      ).resolves.toBeUndefined();
+
+      const loaded = (await fixture.store.getById(e.id))!;
+      expect(loaded.fillEvidence).toEqual(BOOKED_BUY_EVIDENCE); // raw kept verbatim
+    });
+
+    it('markBooked on an unknown execution is a no-op, not an error (A-02)', async () => {
+      // A well-formed id that does not exist (the Postgres id column is UUID,
+      // so the id must at least be castable — the contract under test is the
+      // missing-row no-op, not identifier validation).
+      await expect(
+        fixture.store.markBooked(randomUUID(), BOOKED_BUY_EVIDENCE, Date.now()),
+      ).resolves.toBeUndefined();
     });
 
     it('markLegacyBooked classifies WITHOUT fabricating a booking timestamp', async () => {
@@ -393,7 +468,15 @@ export function defineExecutionStoreContract(
       const e = exec({ status: 'CONFIRMED', bookingState: 'UNKNOWN' });
       await saveExec(e);
 
+      // Even CONTRADICTORY evidence must be a silent no-op on a quarantined
+      // row: the quarantine check precedes conflict detection — an attempt
+      // to book a quarantined row is neither an error nor a write (A-02).
       await fixture.store.markBooked(e.id, BOOKED_BUY_EVIDENCE, Date.now());
+      await fixture.store.markBooked(
+        e.id,
+        { filledAmountSol: '999', filledTokenAmount: '999', fillSide: 'SELL' },
+        Date.now(),
+      );
       await fixture.store.markLegacyBooked(e.id);
 
       const loaded = (await fixture.store.getById(e.id))!;
