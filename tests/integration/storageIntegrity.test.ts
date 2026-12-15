@@ -42,10 +42,22 @@ import {
 const RUN = process.env.INTEGRATION === '1';
 const describeIf = RUN ? describe : describe.skip;
 
-const TEST_DB_URL =
-  process.env.TEST_DATABASE_URL ?? 'postgresql://user:pass@127.0.0.1:5432/meme_bot_test';
-const ADMIN_DB_URL =
-  process.env.ADMIN_DATABASE_URL ?? 'postgresql://user:pass@127.0.0.1:5432/postgres';
+/**
+ * CI hardening: some runners resolve `localhost` to ::1 (IPv6) while Docker
+ * service port mappings are published on IPv4 only, which refuses every
+ * connection with ECONNREFUSED. Normalize the loopback host of ANY URL the
+ * environment provides to an explicit IPv4 address — no-op wherever
+ * localhost already resolved to 127.0.0.1.
+ */
+const toIpv4Loopback = (url: string): string =>
+  url.replace(/(\/\/|@)localhost(?=:|\/|$)/g, '$1127.0.0.1');
+
+const TEST_DB_URL = toIpv4Loopback(
+  process.env.TEST_DATABASE_URL ?? 'postgresql://user:pass@127.0.0.1:5432/meme_bot_test',
+);
+const ADMIN_DB_URL = toIpv4Loopback(
+  process.env.ADMIN_DATABASE_URL ?? 'postgresql://user:pass@127.0.0.1:5432/postgres',
+);
 
 const MIGRATIONS_DIR = path.join(process.cwd(), 'db', 'migrations');
 const ALL_FILES = fs.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.sql')).sort();
