@@ -13,12 +13,19 @@ export interface RiskDecision {
 export interface TradeProposal {
   tokenMint: string;
   side: 'BUY' | 'SELL';
-  /** SOL notional for BUY. Informational for SELL (position is closed by token quantity). */
-  amountSol: number;
+  /**
+   * MB-00A (audit C4): SOL notional for BUY ONLY — must be finite and > 0.
+   * For SELL this MUST be absent: a SELL is sized by sellPercentBps, and
+   * zero SOL is never a valid sizing instruction (see risk/sizing.ts).
+   */
+  amountSol?: number;
   expectedSlippageBps: number;
   expectedPriceImpactBps: number;
   quoteFetchedAt: number;
-  /** SELL only: fraction of the position to close, in bps (10000 = full). */
+  /**
+   * SELL only: fraction of the position to close, in bps
+   * (integer 1..10000; 10000 = full). MUST be absent for BUY.
+   */
   sellPercentBps?: number;
   security: TokenSecurityEvidence;
 

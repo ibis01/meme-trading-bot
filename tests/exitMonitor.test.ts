@@ -94,6 +94,17 @@ class MarketPricedProvider implements ExecutionProvider {
     }
     const priceSolPerToken = priceUsd / SOL_USD;
     if (req.side === 'BUY') {
+      // MB-00A: BUY sizing is mandatory under the storage contract.
+      if (req.amountSol === undefined || !Number.isFinite(req.amountSol) || req.amountSol <= 0) {
+        return {
+          txSignature: '',
+          filledAmountSol: 0,
+          filledTokenAmount: 0,
+          filledPriceUsd: priceUsd,
+          status: 'FAILED',
+          error: 'INVALID_AMOUNT_SOL',
+        };
+      }
       const tokens = req.amountSol / priceSolPerToken;
       return {
         txSignature: `sim_${Math.random()}`,

@@ -41,12 +41,17 @@ export interface Signal {
   /** 0..100, ranking only. Never a gate (Rule 10). */
   score: number;
   /** Pre-computed values the risk engine will validate. */
-  proposedAmountSol: number;
+  /**
+   * MB-00A (audit C4): BUY sizing only — SOL notional, finite and > 0.
+   * SELL signals MUST leave this absent (never 0 — zero SOL is not a valid
+   * sizing instruction) and carry sellPercentBps instead.
+   */
+  proposedAmountSol?: number;
   proposedSlippageBps: number;
   proposedPriceImpactBps: number;
   /**
    * SELL only: fraction of the position to close, in basis points
-   * (10000 = full close). Absent = full close.
+   * (integer 1..10000; 10000 = full close). MUST be absent for BUY.
    */
   sellPercentBps?: number;
   evidence: SignalEvidence;

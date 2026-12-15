@@ -13,6 +13,46 @@ export interface RunnerResult {
   booked: number;
   /** Booking attempts that failed — the rows stay in the repair queue. */
   bookingFailures: number;
+  /**
+   * MB-00A (acceptance item A-03): booking attempts REFUSED by the
+   * authorization boundary — canonical accounting is prohibited, the rows
+   * are left untouched. Every refusal is counted so an operator can see
+   * that reconciliation is running in reconcile-only mode.
+   */
+  bookingUnauthorized: number;
+}
+
+export interface ReconciliationRunnerOptions {
+  /**
+   * MB-00A (acceptance item A-03): EXPLICIT booking authorization for the
+   * reconciliation runner. Default false. Leaving the runner unscheduled is
+   * NOT a control — this flag is the control: without it the runner may
+   * reconcile statuses but can never write canonical accounting evidence
+   * (no applyConfirmedFill, no markBooked/markLegacyBooked, no proposal
+   * EXECUTED promotion) through the unfinished reconciliation path.
+   *
+   * Even an explicit `true` is refused in production (NODE_ENV=production):
+   * production automatic booking stays prohibited until MB-00B and MB-00C
+   * are independently accepted. Tests may pass `true` to enable isolated
+   * fixture execution (jest runs with NODE_ENV=test).
+   */
+  bookingAuthorized?: boolean;
+}
+
+/**
+ * MB-00A (acceptance item A-03): the fail-closed booking authorization
+ * boundary. Authorized only when BOTH hold:
+ *   1. `bookingAuthorized: true` was passed EXPLICITLY (never by default),
+ *   2. the process is not production.
+ * No environment variable, config default or scheduling decision can turn
+ * booking on: the flag must appear in code, and production code paths do
+ * not pass it until MB-00B/MB-00C acceptance.
+ */
+export function isReconciliationBookingAuthorized(
+  options: ReconciliationRunnerOptions,
+): boolean {
+  if (options.bookingAuthorized !== true) return false;
+  return process.env.NODE_ENV !== 'production';
 }
 
 /**
@@ -23,6 +63,11 @@ export interface RunnerResult {
  * Invariants:
  *  - An execution is NEVER marked CONFIRMED without its fill being booked
  *    (or without knowing booking is impossible — then it stays unresolved).
+ *  - MB-00A (acceptance item A-03): booking is FAIL-CLOSED by default. The
+ *    runner authorizes canonical accounting only through the explicit
+ *    ReconciliationRunnerOptions.bookingAuthorized flag, and never in
+ *    production. Unauthorized runs reconcile but leave booking evidence
+ *    untouched; every refused attempt is counted (bookingUnauthorized).
  *  - Re-running the runner for the same signature is idempotent: the
  *    bookkeeper's claim makes the second pass a no-op — no duplicate
  *    position fill, no double-counted PnL.
@@ -33,12 +78,17 @@ export interface RunnerResult {
  *    does not abort the batch. Rule 11: never resubmits.
  */
 export class ReconciliationRunner {
+  private readonly bookingAuthorized: boolean;
+
   constructor(
     private readonly executions: ExecutionStore,
     private readonly proposals: ProposalStore,
     private readonly reconciler: Reconciler,
     private readonly bookkeeper: FillBookkeeper,
-  ) {}
+    options: ReconciliationRunnerOptions = {},
+  ) {
+    this.bookingAuthorized = isReconciliationBookingAuthorized(options);
+  }
 
   async runOnce(limit: number = 50): Promise<RunnerResult> {
     const result: RunnerResult = {
@@ -48,6 +98,7 @@ export class ReconciliationRunner {
       errors: 0,
       booked: 0,
       bookingFailures: 0,
+      bookingUnauthorized: 0,
     };
 
     // Pass 1: repair-queue sweep — CONFIRMED-but-unbooked rows. These are
@@ -128,6 +179,25 @@ export class ReconciliationRunner {
         return;
       }
 
+      // ── MB-00A (acceptance item A-03): fail-closed booking authorization
+      // boundary. Canonical accounting through the unfinished reconciliation
+      // runner is PROHIBITED unless explicitly authorized (and impossible
+      // in production regardless). The refusal happens BEFORE any store
+      // write: the execution keeps its current status, stays visible in the
+      // repair/unresolved queue, and carries no booking evidence.
+      if (!this.bookingAuthorized) {
+        result.bookingUnauthorized += 1;
+        logger.error(
+          {
+            event: 'RECONCILE_BOOKING_UNAUTHORIZED',
+            tradeRequestId: exec.tradeRequestId,
+            stage: opts.alreadyConfirmed ? 'repair-queue' : 'unresolved',
+          },
+          'Booking authorization boundary: canonical accounting via the unfinished reconciliation runner is PROHIBITED — row left untouched (MB-00A A-03; production booking gated on MB-00B/MB-00C acceptance)',
+        );
+        return;
+      }
+
       const booking: FillBookingInput = {
         executionId: exec.id,
         proposalId: exec.proposalId,
@@ -149,12 +219,52 @@ export class ReconciliationRunner {
       await this.proposals.updateStatus(exec.proposalId, 'EXECUTED');
       result.resolved += 1;
       if (applied.alreadyBooked) {
+        // MB-00A: converge the classification with the evidence the
+        // bookkeeper just verified.
+        //   LEDGER    — a position_fills row from the legacy confirm path:
+        //               record BOOKED_LEGACY WITHOUT any fabricated booking
+        //               timestamp or financial data.
+        //   CANONICAL — the bookkeeper had already booked this fill. The
+        //               Postgres bookkeeper wrote booked_at + fill evidence
+        //               inside its own transaction; markBooked mirrors that
+        //               onto the execution row with COALESCE semantics, so
+        //               the original evidence is preserved verbatim and the
+        //               in-memory bookkeeper (which does not own the stores)
+        //               still lands on the execution record.
+        if (applied.evidence === 'LEDGER') {
+          await this.executions.markLegacyBooked(exec.id);
+        } else {
+          await this.executions.markBooked(
+            exec.id,
+            {
+              filledAmountSol: String(r.filledAmountSol!),
+              filledTokenAmount: String(r.filledTokenAmount!),
+              filledTokenAmountRaw: r.filledTokenAmountRaw,
+              fillSide: booking.side,
+            },
+            Date.now(),
+          );
+        }
         logger.info(
-          { event: 'RECONCILE_BOOKING_IDEMPOTENT_SKIP', tradeRequestId: exec.tradeRequestId },
+          { event: 'RECONCILE_BOOKING_IDEMPOTENT_SKIP', tradeRequestId: exec.tradeRequestId, evidence: applied.evidence },
           'Fill already booked — idempotent re-run, nothing double-counted',
         );
         return;
       }
+      // MB-00A: record the canonical booking evidence on the execution row
+      // (the in-memory bookkeeper does not own the stores; the Postgres
+      // bookkeeper wrote the same values inside its transaction — markBooked
+      // uses COALESCE semantics and never overwrites real evidence).
+      await this.executions.markBooked(
+        exec.id,
+        {
+          filledAmountSol: String(r.filledAmountSol!),
+          filledTokenAmount: String(r.filledTokenAmount!),
+          filledTokenAmountRaw: r.filledTokenAmountRaw,
+          fillSide: booking.side,
+        },
+        Date.now(),
+      );
       result.booked += 1;
       logger.info(
         {

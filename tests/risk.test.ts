@@ -179,7 +179,7 @@ describe('evaluateRisk — side-aware gating (audit fix C2)', () => {
       devWalletPercent: 80,
     };
     const r = evaluateRisk(
-      proposal({ side: 'SELL', security: toxicSecurity }),
+      proposal({ side: 'SELL', amountSol: undefined, sellPercentBps: 10_000, security: toxicSecurity }),
       snapshot(),
     );
     expect(r.allowed).toBe(true);
@@ -190,7 +190,7 @@ describe('evaluateRisk — side-aware gating (audit fix C2)', () => {
     expect(evaluateRisk(proposal({ side: 'BUY' }), s).reason).toBe(
       'MAX_DAILY_LOSS_EXCEEDED',
     );
-    expect(evaluateRisk(proposal({ side: 'SELL' }), s).allowed).toBe(true);
+    expect(evaluateRisk(proposal({ side: 'SELL', amountSol: undefined, sellPercentBps: 10_000 }), s).allowed).toBe(true);
   });
 
   it('kill switch blocks BUY but never traps a position — SELL allowed', () => {
@@ -198,13 +198,13 @@ describe('evaluateRisk — side-aware gating (audit fix C2)', () => {
     expect(evaluateRisk(proposal({ side: 'BUY' }), s).reason).toBe(
       'KILL_SWITCH_ACTIVE',
     );
-    expect(evaluateRisk(proposal({ side: 'SELL' }), s).allowed).toBe(true);
+    expect(evaluateRisk(proposal({ side: 'SELL', amountSol: undefined, sellPercentBps: 10_000 }), s).allowed).toBe(true);
   });
 
   it('position-size and open-position gates apply to BUY only', () => {
     expect(
       evaluateRisk(
-        proposal({ amountSol: 1, side: 'SELL' }),
+        proposal({ side: 'SELL', amountSol: undefined, sellPercentBps: 10_000 }),
         snapshot({ currentOpenPositions: 99 }),
       ).allowed,
     ).toBe(true);
@@ -215,7 +215,7 @@ describe('evaluateRisk — side-aware gating (audit fix C2)', () => {
 
   it('exits still honor execution sanity limits', () => {
     const r = evaluateRisk(
-      proposal({ side: 'SELL', expectedSlippageBps: 5000 }),
+      proposal({ side: 'SELL', amountSol: undefined, sellPercentBps: 10_000, expectedSlippageBps: 5000 }),
       snapshot(),
     );
     expect(r.reason).toBe('MAX_SLIPPAGE_EXCEEDED');
@@ -224,7 +224,7 @@ describe('evaluateRisk — side-aware gating (audit fix C2)', () => {
   it('exits still honor quote freshness', () => {
     const now = Date.now();
     const r = evaluateRisk(
-      proposal({ side: 'SELL', quoteFetchedAt: now - 60_000 }),
+      proposal({ side: 'SELL', amountSol: undefined, sellPercentBps: 10_000, quoteFetchedAt: now - 60_000 }),
       snapshot({ now }),
     );
     expect(r.reason).toBe('STALE_QUOTE');

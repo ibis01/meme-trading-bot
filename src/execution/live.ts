@@ -92,9 +92,16 @@ export class LiveExecutionProvider implements ExecutionProvider {
     let amountRaw: string;
     let tokenDecimals: number | null = null;
     if (isBuy) {
-      const lamports = Math.round(req.amountSol * LAMPORTS_PER_SOL);
+      // MB-00A: BUY sizing is mandatory and must be a finite positive SOL
+      // amount (the sizing contract is re-checked here, fail closed).
+      const amountSol = req.amountSol;
+      if (amountSol === undefined || !Number.isFinite(amountSol) || amountSol <= 0) {
+        logger.error({ event: 'LIVE_EXECUTION_FAILED', tradeRequestId: req.tradeRequestId, reason: 'UNSAFE_SOL_AMOUNT', amountSol }, 'Unsafe SOL amount for BUY');
+        return fail('FAILED', 'UNSAFE_SOL_AMOUNT');
+      }
+      const lamports = Math.round(amountSol * LAMPORTS_PER_SOL);
       if (!Number.isSafeInteger(lamports) || lamports <= 0) {
-        logger.error({ event: 'LIVE_EXECUTION_FAILED', tradeRequestId: req.tradeRequestId, reason: 'UNSAFE_SOL_AMOUNT', amountSol: req.amountSol }, 'Unsafe SOL amount for BUY');
+        logger.error({ event: 'LIVE_EXECUTION_FAILED', tradeRequestId: req.tradeRequestId, reason: 'UNSAFE_SOL_AMOUNT', amountSol }, 'Unsafe SOL amount for BUY');
         return fail('FAILED', 'UNSAFE_SOL_AMOUNT');
       }
       amountRaw = String(lamports);

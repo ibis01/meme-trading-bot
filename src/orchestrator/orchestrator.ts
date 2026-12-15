@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import { Signal } from '../strategy/types';
 import { TradeProposal } from '../risk/types';
+import { validateTradeSizing } from '../risk/sizing';
 import { RiskEngine } from '../risk/engine';
 import { SecurityProvider } from '../security';
 import { IdempotencyService } from '../infra/idempotency';
@@ -143,6 +144,51 @@ export class ProposalOrchestrator {
         quoteFetchedAt: Date.now(),
         security,
       };
+
+      // MB-00A (audit C4): side-discriminated sizing contract is enforced at
+      // admission — malformed or contradictory trade-sizing values (a SELL
+      // carrying an SOL amount, a BUY carrying a sell fraction, zero SOL, a
+      // missing SELL fraction) are REJECTED, never silently interpreted.
+      // The proposal row itself is NOT persisted (the trade_proposals
+      // contract — and its CHECK constraints — forbid contract-violating
+      // rows); the rejection evidence IS persisted for auditability (Rule 20).
+      const sizingReason = validateTradeSizing(proposal);
+      if (sizingReason) {
+        const stored: StoredProposal = {
+          id: randomUUID(),
+          tradeRequestId,
+          signalId: signal.id,
+          proposal,
+          decision: {
+            allowed: false,
+            reason: sizingReason,
+            evidence: { stage: 'SIZING_CONTRACT' },
+          },
+          status: 'REJECTED',
+          createdAt: Date.now(),
+        };
+        if (this.deps.rejectionStore) {
+          await this.deps.rejectionStore.saveRejection({
+            tradeRequestId,
+            tokenMint: signal.tokenMint,
+            strategy: signal.strategy,
+            strategyVersion: signal.strategyVersion,
+            reasonCode: sizingReason,
+            evidence: { stage: 'SIZING_CONTRACT', proposal },
+          });
+        }
+        logger.warn(
+          {
+            event: 'TRADE_REJECTED',
+            tradeRequestId,
+            tokenMint: signal.tokenMint,
+            side: signal.side,
+            reason: sizingReason,
+          },
+          'Proposal rejected by the trade-sizing contract',
+        );
+        return { kind: 'REJECTED', stored };
+      }
 
       const decision = await this.deps.riskEngine.evaluate(proposal);
 

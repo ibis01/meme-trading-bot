@@ -17,8 +17,12 @@ export interface ExecutionRequest {
   tradeRequestId: string;
   tokenMint: string;
   side: 'BUY' | 'SELL';
-  /** SOL notional for BUY. For SELL this is informational (position notional). */
-  amountSol: number;
+  /**
+   * MB-00A (audit C4): SOL notional — present for BUY only (finite, > 0).
+   * SELL requests MUST leave it absent (size comes from tokenAmount);
+   * zero SOL is never a valid sizing instruction.
+   */
+  amountSol?: number;
   /**
    * SELL only: exact token quantity to sell, taken from the position ledger
    * before submission. Providers must sell exactly this amount (up to

@@ -161,9 +161,27 @@ export class TradeExecutor {
           );
           return { kind: 'REJECTED', reason: 'NO_OPEN_POSITION' };
         }
-        const pct = proposal.proposal.sellPercentBps ?? 10_000;
-        sellTokenAmount =
-          held.quantity * (Math.min(Math.max(pct, 1), 10_000) / 10_000);
+        // MB-00A (audit C4): fail closed. The sizing contract guarantees an
+        // integer 1..10000 sellPercentBps on every SELL proposal; a missing
+        // or out-of-range value is a contract violation and is REJECTED —
+        // it is never silently defaulted to a full close here.
+        const pct = proposal.proposal.sellPercentBps;
+        if (pct === undefined || !Number.isInteger(pct) || pct < 1 || pct > 10_000) {
+          await this.deps.idempotency.release(
+            this.execKey(proposal.tradeRequestId),
+          );
+          logger.warn(
+            {
+              event: 'EXECUTION_BLOCKED',
+              tradeRequestId: proposal.tradeRequestId,
+              reason: 'INVALID_SELL_PERCENT_BPS',
+              sellPercentBps: pct,
+            },
+            'Sell rejected — proposal violates the SELL sizing contract',
+          );
+          return { kind: 'REJECTED', reason: 'INVALID_SELL_PERCENT_BPS' };
+        }
+        sellTokenAmount = held.quantity * (pct / 10_000);
       }
 
       // Stage 5: provider safety gate (Rule 34)
@@ -179,7 +197,12 @@ export class TradeExecutor {
         tradeRequestId: proposal.tradeRequestId,
         tokenMint: proposal.proposal.tokenMint,
         side: proposal.proposal.side,
-        amountSol: proposal.proposal.amountSol,
+        // MB-00A: amountSol is BUY sizing only — SELL requests carry no SOL
+        // amount at all (the sizing contract was re-validated in Stage 4).
+        amountSol:
+          proposal.proposal.side === 'BUY'
+            ? proposal.proposal.amountSol
+            : undefined,
         tokenAmount: sellTokenAmount,
         maxSlippageBps: proposal.proposal.expectedSlippageBps,
         maxPriceImpactBps: proposal.proposal.expectedPriceImpactBps,

@@ -16,11 +16,22 @@ import { randomUUID } from 'crypto';
 const RUN = process.env.INTEGRATION === '1';
 const describeIf = RUN ? describe : describe.skip;
 
-const TEST_DB_URL =
+/**
+ * CI hardening: some runners resolve `localhost` to ::1 (IPv6) while Docker
+ * service port mappings are published on IPv4 only — ECONNREFUSED on every
+ * connection. Normalize the loopback host to explicit IPv4 (no-op where
+ * localhost already resolved to 127.0.0.1).
+ */
+const toIpv4Loopback = (url: string): string =>
+  url.replace(/(\/\/|@)localhost(?=:|\/|$)/g, '$1127.0.0.1');
+
+const TEST_DB_URL = toIpv4Loopback(
   process.env.TEST_DATABASE_URL
-  ?? 'postgresql://user:pass@localhost:5432/meme_bot_test';
-const TEST_REDIS_URL =
-  process.env.TEST_REDIS_URL ?? 'redis://localhost:6379/1';
+  ?? 'postgresql://user:pass@localhost:5432/meme_bot_test',
+);
+const TEST_REDIS_URL = toIpv4Loopback(
+  process.env.TEST_REDIS_URL ?? 'redis://localhost:6379/1',
+);
 
 // Point config at the test DB/Redis BEFORE any src module loads.
 process.env.DATABASE_URL = TEST_DB_URL;
@@ -34,24 +45,33 @@ describeIf('E2E: pipeline + restart durability', () => {
   let pool: Pool;
 
   beforeAll(async () => {
-    pool = new Pool({ connectionString: TEST_DB_URL });
-    // Apply migrations.
-    const dir = path.join(process.cwd(), 'db', 'migrations');
-    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort();
-    for (const f of files) {
-      await pool.query(fs.readFileSync(path.join(dir, f), 'utf8'));
+    try {
+      pool = new Pool({ connectionString: TEST_DB_URL });
+      // Apply migrations.
+      const dir = path.join(process.cwd(), 'db', 'migrations');
+      const files = fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort();
+      for (const f of files) {
+        await pool.query(fs.readFileSync(path.join(dir, f), 'utf8'));
+      }
+      // Clean slate — order matters (FKs).
+      await pool.query('TRUNCATE position_fills, positions, executions, trade_proposals, signals, tokens RESTART IDENTITY CASCADE');
+      // portfolio_state is legacy (P0-4 moved live position state to `positions`).
+      // Reset it anyway so any leftover consumers see a clean slate.
+      await pool.query('UPDATE portfolio_state SET open_positions = 0');
+      await pool.query('DELETE FROM daily_pnl');
+      // Phase 2: clear the debate verdicts + claim tables (migrations 012/013).
+      await pool.query('DELETE FROM debate_verdicts');
+      await pool.query('DELETE FROM debate_claims');
+      // Phase 1: clear the proposal rejections audit table (migration 011).
+      await pool.query('DELETE FROM proposal_rejections');
+    } catch (err) {
+      // Surface the REAL setup failure as a CI annotation (visible on the
+      // checks page) — the raw jest log is often truncated in the UI.
+      const e = err as { code?: string; message?: string };
+      // eslint-disable-next-line no-console
+      console.error(`::error::E2E_SETUP_FAILED code=${e.code ?? 'N/A'} :: ${e.message ?? String(err)}`);
+      throw err;
     }
-    // Clean slate — order matters (FKs).
-    await pool.query('TRUNCATE position_fills, positions, executions, trade_proposals, signals, tokens RESTART IDENTITY CASCADE');
-    // portfolio_state is legacy (P0-4 moved live position state to `positions`).
-    // Reset it anyway so any leftover consumers see a clean slate.
-    await pool.query('UPDATE portfolio_state SET open_positions = 0');
-    await pool.query('DELETE FROM daily_pnl');
-    // Phase 2: clear the debate verdicts + claim tables (migrations 012/013).
-    await pool.query('DELETE FROM debate_verdicts');
-    await pool.query('DELETE FROM debate_claims');
-    // Phase 1: clear the proposal rejections audit table (migration 011).
-    await pool.query('DELETE FROM proposal_rejections');
   });
 
   afterAll(async () => {

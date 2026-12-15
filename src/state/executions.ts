@@ -2,6 +2,46 @@ import { Pool } from 'pg';
 
 export type ExecutionStatus = 'SUBMITTED' | 'UNKNOWN' | 'CONFIRMED' | 'FAILED';
 
+/**
+ * MB-00A: booking-state classification for CONFIRMED executions
+ * (migration 016 + docs/audits/MB-00A-storage-integrity.md).
+ *
+ *   BOOKED        — verified: the canonical FillBookkeeper recorded this fill
+ *                   (booked_at set inside its transaction).
+ *   BOOKED_LEGACY — verified: a position_fills row exists for this execution's
+ *                   trade_request_id (booked by the legacy confirm path), but
+ *                   no canonical booked_at timestamp exists. We record the
+ *                   classification only — booking timestamps are NEVER
+ *                   fabricated.
+ *   UNKNOWN       — historical ambiguity: CONFIRMED, no booked_at, no ledger
+ *                   evidence. Quarantined for investigation; NEVER surfaced to
+ *                   the repair queue, NEVER automatically rebooked.
+ *
+ * A CONFIRMED row with booking_state NULL has not been classified yet — under
+ * the canonical booking regime (post-migration) that is exactly the pending
+ * repair queue, which is what listPendingBookings() surfaces.
+ * There is deliberately NO auto-derived 'UNBOOKED' state: unbooked is the
+ * NULL state itself, and historical rows are quarantined as UNKNOWN instead
+ * of being guessed (Rule 30: never fabricate financial evidence).
+ */
+export type BookingState = 'BOOKED' | 'BOOKED_LEGACY' | 'UNKNOWN';
+
+/**
+ * MB-00A: execution fill evidence (migration 015 columns, persisted verbatim).
+ * Amounts are exact NUMERIC text — no float rounding at the storage boundary
+ * (Gate 2). filledTokenAmountRaw is the bigint base-unit string when known.
+ */
+export interface ExecutionFillEvidence {
+  /** SOL spent (BUY) or received (SELL) — exact text. */
+  filledAmountSol: string;
+  /** Token units (display units) — exact text. */
+  filledTokenAmount: string;
+  /** EXACT raw base units when derivable (bigint string, Gate 2). */
+  filledTokenAmountRaw?: string;
+  /** Booking side; must match the proposal's side. */
+  fillSide: 'BUY' | 'SELL';
+}
+
 export interface StoredExecution {
   id: string;
   proposalId: string;
@@ -10,38 +50,184 @@ export interface StoredExecution {
   status: ExecutionStatus;
   error?: string;
   executedAt: number;
+  /** Canonical booking timestamp (null/absent = not canonically booked). */
+  bookedAt?: number | null;
+  /** MB-00A classification (null/absent = not yet classified). */
+  bookingState?: BookingState | null;
+  /** Fill evidence recorded at booking time. */
+  fillEvidence?: ExecutionFillEvidence | null;
 }
 
 export interface ExecutionStore {
   save(e: StoredExecution): Promise<void>;
   getByRequestId(tradeRequestId: string): Promise<StoredExecution | null>;
   getBySignature(txSignature: string): Promise<StoredExecution | null>;
+  getById(id: string): Promise<StoredExecution | null>;
   updateStatus(id: string, status: ExecutionStatus, error?: string): Promise<void>;
   /** P1-7: executions that need reconciliation. */
   listUnresolved(limit: number): Promise<StoredExecution[]>;
+  /**
+   * MB-00A / Gate 1a repair queue: CONFIRMED executions whose fill has not
+   * been booked. Verified-booked rows (BOOKED, BOOKED_LEGACY) and quarantined
+   * historical rows (UNKNOWN) are NEVER returned — historical confirmed
+   * executions cannot be accidentally rebooked. Deterministic order
+   * (executed_at ASC), bounded retrieval.
+   */
+  listPendingBookings(limit: number): Promise<StoredExecution[]>;
+  /**
+   * MB-00A: record canonical booking finalization with fill evidence.
+   * Evidence is written verbatim (never transformed); existing booking
+   * evidence (booked_at / fill columns) is preserved via COALESCE semantics
+   * — an identical replay is idempotent and never overwrites or fabricates
+   * evidence.
+   *
+   * Acceptance item A-02: a replay carrying CONTRADICTORY booking evidence
+   * (a different SOL amount, token amount, raw base-unit quantity or side
+   * than what was already recorded) rejects with a typed
+   * BookingEvidenceConflictError — the original evidence is preserved
+   * verbatim, nothing is overwritten. Absence of a field in the incoming
+   * evidence is NOT a contradiction (less information, not different).
+   * Throws:
+   *   BookingEvidenceConflictError — contradictory immutable booking evidence.
+   */
+  markBooked(id: string, evidence: ExecutionFillEvidence, bookedAt: number): Promise<void>;
+  /**
+   * MB-00A: classify a CONFIRMED execution as verified-booked via ledger
+   * evidence (position_fills). No timestamp is written — we do not know one.
+   */
+  markLegacyBooked(id: string): Promise<void>;
+  /**
+   * MB-00A: quarantined historical rows (booking_state = UNKNOWN) for
+   * manual investigation. Never auto-processed.
+   */
+  listBookingQuarantine(limit: number): Promise<StoredExecution[]>;
+}
+
+/**
+ * MB-00A (acceptance item A-02): one field of contradictory booking
+ * evidence — the value already recorded vs the value a replay claimed.
+ */
+export interface BookingEvidenceConflict {
+  field: 'filledAmountSol' | 'filledTokenAmount' | 'filledTokenAmountRaw' | 'fillSide';
+  existing: string;
+  incoming: string;
+}
+
+/**
+ * MB-00A (acceptance item A-02): typed conflict error for a booking replay
+ * whose immutable evidence contradicts what was already recorded.
+ *
+ * The message intentionally starts with `BOOKING_` so the reconciliation
+ * runner's failure classifier routes it into the booking-failure lane
+ * (repair queue / diagnostics) rather than the generic error lane.
+ * The ORIGINAL evidence is never modified by any caller of markBooked —
+ * this error is thrown BEFORE any write is attempted.
+ */
+export class BookingEvidenceConflictError extends Error {
+  constructor(
+    readonly executionId: string,
+    readonly conflicts: readonly BookingEvidenceConflict[],
+  ) {
+    super(
+      `BOOKING_EVIDENCE_CONFLICT(${executionId}): ` +
+        conflicts
+          .map((c) => `${c.field} recorded=${c.existing} replay=${c.incoming}`)
+          .join('; ') +
+        ' — two different fills claim the same execution; original evidence preserved, nothing written',
+    );
+    this.name = 'BookingEvidenceConflictError';
+  }
+}
+
+/**
+ * MB-00A (acceptance item A-02): shared, backend-independent conflict
+ * detection — the SINGLE definition of "contradictory booking evidence",
+ * used verbatim by the in-memory and the Postgres store (contract parity).
+ *
+ * Rules:
+ *   • filledAmountSol / filledTokenAmount / fillSide — conflicting whenever
+ *     a recorded value exists and the incoming value differs (exact text
+ *     comparison: amounts are NUMERIC text, never floats — Gate 2).
+ *   • filledTokenAmountRaw — conflicting only when BOTH sides carry a
+ *     value and they differ. A replay that simply cannot derive the raw
+ *     quantity is LESS information, not a contradiction; the recorded
+ *     raw value survives via COALESCE.
+ *   • bookedAt is deliberately NOT a conflict field: it is provenance
+ *     metadata for WHEN the booking happened, and the canonical flow
+ *     legitimately re-asserts bookings with a fresh wall-clock claim
+ *     (the bookkeeper's transaction already holds the authoritative
+ *     original). COALESCE keeps the original — a replay can never
+ *     back-date or re-date a booking, it just cannot move it.
+ */
+export function detectBookingEvidenceConflicts(
+  existing: StoredExecution,
+  incoming: ExecutionFillEvidence,
+): BookingEvidenceConflict[] {
+  const ev = existing.fillEvidence;
+  if (!ev) return [];
+  const conflicts: BookingEvidenceConflict[] = [];
+  if (ev.filledAmountSol !== undefined && ev.filledAmountSol !== incoming.filledAmountSol) {
+    conflicts.push({
+      field: 'filledAmountSol',
+      existing: ev.filledAmountSol,
+      incoming: incoming.filledAmountSol,
+    });
+  }
+  if (ev.filledTokenAmount !== undefined && ev.filledTokenAmount !== incoming.filledTokenAmount) {
+    conflicts.push({
+      field: 'filledTokenAmount',
+      existing: ev.filledTokenAmount,
+      incoming: incoming.filledTokenAmount,
+    });
+  }
+  if (
+    ev.filledTokenAmountRaw !== undefined &&
+    incoming.filledTokenAmountRaw !== undefined &&
+    ev.filledTokenAmountRaw !== incoming.filledTokenAmountRaw
+  ) {
+    conflicts.push({
+      field: 'filledTokenAmountRaw',
+      existing: ev.filledTokenAmountRaw,
+      incoming: incoming.filledTokenAmountRaw,
+    });
+  }
+  if (ev.fillSide !== incoming.fillSide) {
+    conflicts.push({
+      field: 'fillSide',
+      existing: ev.fillSide,
+      incoming: incoming.fillSide,
+    });
+  }
+  return conflicts;
 }
 
 export class InMemoryExecutionStore implements ExecutionStore {
   private readonly byId = new Map<string, StoredExecution>();
   private readonly byRequest = new Map<string, string>();
   private readonly bySignature = new Map<string, string>();
+  private readonly byIdOrder: string[] = [];
 
   async save(e: StoredExecution): Promise<void> {
     // Rule 24: tx_signature uniqueness — refuse duplicates silently
     if (e.txSignature && this.bySignature.has(e.txSignature)) return;
-    this.byId.set(e.id, e);
+    if (!this.byId.has(e.id)) this.byIdOrder.push(e.id);
+    this.byId.set(e.id, { ...e });
     this.byRequest.set(e.tradeRequestId, e.id);
     if (e.txSignature) this.bySignature.set(e.txSignature, e.id);
   }
 
   async getByRequestId(tradeRequestId: string): Promise<StoredExecution | null> {
     const id = this.byRequest.get(tradeRequestId);
-    return id ? this.byId.get(id) ?? null : null;
+    return id ? this.clone(this.byId.get(id)) : null;
   }
 
   async getBySignature(txSignature: string): Promise<StoredExecution | null> {
     const id = this.bySignature.get(txSignature);
-    return id ? this.byId.get(id) ?? null : null;
+    return id ? this.clone(this.byId.get(id)) : null;
+  }
+
+  async getById(id: string): Promise<StoredExecution | null> {
+    return this.clone(this.byId.get(id));
   }
 
   async updateStatus(id: string, status: ExecutionStatus, error?: string): Promise<void> {
@@ -50,9 +236,88 @@ export class InMemoryExecutionStore implements ExecutionStore {
   }
 
   async listUnresolved(limit: number): Promise<StoredExecution[]> {
-    return [...this.byId.values()]
+    // Deterministic executed_at ASC — identical semantics to the Postgres
+    // store (MB-00A contract parity). JS sort is stable, so insertion order
+    // breaks exact ties.
+    return this.byIdOrder
+      .map((id) => this.byId.get(id)!)
       .filter((e) => e.status === 'SUBMITTED' || e.status === 'UNKNOWN')
-      .slice(0, limit);
+      .sort((a, b) => a.executedAt - b.executedAt)
+      .slice(0, limit)
+      .map((e) => this.clone(e)!);
+  }
+
+  async listPendingBookings(limit: number): Promise<StoredExecution[]> {
+    // Repair queue: CONFIRMED, never canonically booked, not yet classified.
+    // BOOKED / BOOKED_LEGACY (verified) and UNKNOWN (quarantined) are excluded.
+    // Deterministic executed_at ASC — identical to the Postgres store.
+    return this.byIdOrder
+      .map((id) => this.byId.get(id)!)
+      .filter(
+        (e) =>
+          e.status === 'CONFIRMED' &&
+          !e.bookedAt &&
+          (e.bookingState === undefined || e.bookingState === null),
+      )
+      .sort((a, b) => a.executedAt - b.executedAt)
+      .slice(0, limit)
+      .map((e) => this.clone(e)!);
+  }
+
+  async markBooked(id: string, evidence: ExecutionFillEvidence, bookedAt: number): Promise<void> {
+    const e = this.byId.get(id);
+    if (!e) return;
+    // Quarantined rows (UNKNOWN) are immutable until a human resolves them —
+    // never un-quarantined, never given fresh booking evidence (Rule 30).
+    // The quarantine check PRECEDES conflict detection: an attempt to book
+    // a quarantined row is silently ignored, never an error and never a write.
+    if (e.bookingState === 'UNKNOWN') return;
+    // Acceptance item A-02: contradictory immutable evidence → typed error,
+    // thrown BEFORE any mutation. Original evidence preserved verbatim.
+    const conflicts = detectBookingEvidenceConflicts(e, evidence);
+    if (conflicts.length > 0) throw new BookingEvidenceConflictError(id, conflicts);
+    // COALESCE semantics: identical replay is a no-op; existing evidence,
+    // timestamp and classification are never overwritten.
+    const merged: StoredExecution = {
+      ...e,
+      status: 'CONFIRMED',
+      error: undefined,
+      bookedAt: e.bookedAt ?? bookedAt,
+      bookingState: e.bookingState ?? 'BOOKED',
+      fillEvidence: e.fillEvidence ?? { ...evidence },
+    };
+    this.byId.set(id, merged);
+  }
+
+  async markLegacyBooked(id: string): Promise<void> {
+    const e = this.byId.get(id);
+    if (!e) return;
+    // Quarantined rows stay untouched (same immutability rule as markBooked).
+    if (e.bookingState === 'UNKNOWN') return;
+    // No timestamp: we only KNOW the ledger evidence, not when it happened.
+    this.byId.set(id, {
+      ...e,
+      bookingState: e.bookingState ?? 'BOOKED_LEGACY',
+      fillEvidence: e.fillEvidence ?? null,
+    });
+  }
+
+  async listBookingQuarantine(limit: number): Promise<StoredExecution[]> {
+    return this.byIdOrder
+      .map((id) => this.byId.get(id)!)
+      .filter((e) => e.bookingState === 'UNKNOWN')
+      .sort((a, b) => a.executedAt - b.executedAt)
+      .slice(0, limit)
+      .map((e) => this.clone(e)!);
+  }
+
+  /** Snapshot clones — callers must not mutate store state (Rule 32). */
+  private clone(e: StoredExecution | undefined): StoredExecution | null {
+    if (!e) return null;
+    return {
+      ...e,
+      fillEvidence: e.fillEvidence ? { ...e.fillEvidence } : e.fillEvidence,
+    };
   }
 }
 
@@ -64,27 +329,51 @@ interface ExecutionRow {
   status: ExecutionStatus;
   error: string | null;
   executed_at: Date;
+  booked_at: Date | null;
+  booking_state: string | null;
+  filled_amount_sol: string | null;
+  filled_token_amount: string | null;
+  filled_token_amount_raw: string | null;
+  fill_side: string | null;
 }
 
 export class PostgresExecutionStore implements ExecutionStore {
   constructor(private readonly pool: Pool) {}
 
   async save(e: StoredExecution): Promise<void> {
+    // MB-00A: the FULL StoredExecution shape round-trips (contract parity with
+    // the in-memory store — booking classification, timestamps and fill
+    // evidence are never silently dropped at the persistence boundary).
     await this.pool.query(
-      `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, error, executed_at)
-       VALUES ($1,$2,$3,$4,$5,$6, to_timestamp($7/1000.0))
+      `INSERT INTO executions
+         (id, proposal_id, trade_request_id, tx_signature, status, error, executed_at,
+          booked_at, booking_state, filled_amount_sol, filled_token_amount, filled_token_amount_raw, fill_side)
+       VALUES ($1,$2,$3,$4,$5,$6, to_timestamp($7/1000.0),
+               to_timestamp($8/1000.0), $9, $10, $11, $12, $13)
        ON CONFLICT (tx_signature) DO NOTHING`,
-      [e.id, e.proposalId, e.tradeRequestId, e.txSignature, e.status, e.error ?? null, e.executedAt],
+      [
+        e.id, e.proposalId, e.tradeRequestId, e.txSignature, e.status, e.error ?? null, e.executedAt,
+        e.bookedAt ?? null, e.bookingState ?? null,
+        e.fillEvidence?.filledAmountSol ?? null,
+        e.fillEvidence?.filledTokenAmount ?? null,
+        e.fillEvidence?.filledTokenAmountRaw ?? null,
+        e.fillEvidence?.fillSide ?? null,
+      ],
     );
   }
 
   async getByRequestId(tradeRequestId: string): Promise<StoredExecution | null> {
-    const res = await this.pool.query('SELECT * FROM executions WHERE trade_request_id = $1 LIMIT 1', [tradeRequestId]);
+    const res = await this.pool.query<ExecutionRow>('SELECT * FROM executions WHERE trade_request_id = $1 LIMIT 1', [tradeRequestId]);
     return res.rows.length ? this.row(res.rows[0]) : null;
   }
 
   async getBySignature(txSignature: string): Promise<StoredExecution | null> {
-    const res = await this.pool.query('SELECT * FROM executions WHERE tx_signature = $1', [txSignature]);
+    const res = await this.pool.query<ExecutionRow>('SELECT * FROM executions WHERE tx_signature = $1', [txSignature]);
+    return res.rows.length ? this.row(res.rows[0]) : null;
+  }
+
+  async getById(id: string): Promise<StoredExecution | null> {
+    const res = await this.pool.query<ExecutionRow>('SELECT * FROM executions WHERE id = $1', [id]);
     return res.rows.length ? this.row(res.rows[0]) : null;
   }
 
@@ -93,14 +382,146 @@ export class PostgresExecutionStore implements ExecutionStore {
   }
 
   async listUnresolved(limit: number): Promise<StoredExecution[]> {
-    const res = await this.pool.query(
+    const res = await this.pool.query<ExecutionRow>(
       "SELECT * FROM executions WHERE status IN ('SUBMITTED','UNKNOWN') ORDER BY executed_at ASC LIMIT $1",
       [limit],
     );
     return res.rows.map((r) => this.row(r));
   }
 
+  async listPendingBookings(limit: number): Promise<StoredExecution[]> {
+    // MB-00A: the repair queue is CONFIRMED + never canonically booked +
+    // not yet classified. booking_state='BOOKED'/'BOOKED_LEGACY' rows carry
+    // verified booking evidence; 'UNKNOWN' rows are historical quarantines —
+    // none of them may ever be re-booked automatically.
+    const res = await this.pool.query<ExecutionRow>(
+      `SELECT * FROM executions
+       WHERE status = 'CONFIRMED' AND booked_at IS NULL AND booking_state IS NULL
+       ORDER BY executed_at ASC LIMIT $1`,
+      [limit],
+    );
+    return res.rows.map((r) => this.row(r));
+  }
+
+  /**
+   * MB-00A (acceptance item A-02): canonical booking finalization with
+   * evidence-conflict detection, race-safe by construction.
+   *
+   * The row is locked (SELECT ... FOR UPDATE) inside an explicit
+   * transaction, so concurrent identical replays serialize: the first
+   * writes, the rest observe the committed evidence and become no-ops.
+   * A contradictory replay observes the recorded evidence and rejects with
+   * BookingEvidenceConflictError BEFORE any write — the original evidence
+   * is preserved verbatim (the UPDATE below is COALESCE-only on top of
+   * that). Quarantined (UNKNOWN) rows are silently immutable, and the
+   * quarantine check happens on the LOCKED row, so it cannot race with a
+   * concurrent quarantine write either.
+   */
+  async markBooked(id: string, evidence: ExecutionFillEvidence, bookedAt: number): Promise<void> {
+    const client = await this.pool.connect();
+    let finished = false;
+    try {
+      await client.query('BEGIN');
+
+      // Lock the row first: concurrent replays of the same execution queue
+      // up here and each re-reads the committed state of its predecessor.
+      const cur = await client.query<ExecutionRow>(
+        'SELECT * FROM executions WHERE id = $1 FOR UPDATE',
+        [id],
+      );
+      if (cur.rows.length === 0) {
+        // Unknown execution: nothing to book, nothing to contradict.
+        await client.query('COMMIT');
+        finished = true;
+        return;
+      }
+      const existing = this.row(cur.rows[0]);
+
+      // Quarantined rows (UNKNOWN) are immutable until a human resolves them
+      // — no store method may un-quarantine a row or attach fresh booking
+      // evidence to it (Rule 30: never fabricate financial evidence).
+      if (existing.bookingState === 'UNKNOWN') {
+        await client.query('COMMIT');
+        finished = true;
+        return;
+      }
+
+      // Acceptance item A-02: contradictory immutable evidence → typed
+      // error, ROLLBACK, no write. Original evidence preserved verbatim.
+      const conflicts = detectBookingEvidenceConflicts(existing, evidence);
+      if (conflicts.length > 0) {
+        throw new BookingEvidenceConflictError(id, conflicts);
+      }
+
+      // COALESCE semantics: identical replay is a no-op; existing evidence,
+      // timestamp and classification are never overwritten.
+      await client.query(
+        `UPDATE executions
+           SET status = 'CONFIRMED',
+               error = NULL,
+               booked_at = COALESCE(booked_at, to_timestamp($2/1000.0)),
+               booking_state = COALESCE(booking_state, 'BOOKED'),
+               filled_amount_sol = COALESCE(filled_amount_sol, $3),
+               filled_token_amount = COALESCE(filled_token_amount, $4),
+               filled_token_amount_raw = COALESCE(filled_token_amount_raw, $5),
+               fill_side = COALESCE(fill_side, $6)
+         WHERE id = $1`,
+        [
+          id,
+          bookedAt,
+          evidence.filledAmountSol,
+          evidence.filledTokenAmount,
+          evidence.filledTokenAmountRaw ?? null,
+          evidence.fillSide,
+        ],
+      );
+
+      await client.query('COMMIT');
+      finished = true;
+    } finally {
+      if (!finished) {
+        // ROLLBACK outside an active transaction is a harmless no-op, so
+        // this is safe even when the failure was already a ROLLBACK.
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          /* connection already broken — release below still runs */
+        }
+      }
+      client.release();
+    }
+  }
+
+  async markLegacyBooked(id: string): Promise<void> {
+    // Classification only — no booking timestamp is fabricated here.
+    // Quarantined rows stay untouched (same immutability rule as markBooked).
+    await this.pool.query(
+      `UPDATE executions SET booking_state = COALESCE(booking_state, 'BOOKED_LEGACY')
+       WHERE id = $1 AND (booking_state IS NULL OR booking_state <> 'UNKNOWN')`,
+      [id],
+    );
+  }
+
+  async listBookingQuarantine(limit: number): Promise<StoredExecution[]> {
+    const res = await this.pool.query<ExecutionRow>(
+      `SELECT * FROM executions WHERE booking_state = 'UNKNOWN' ORDER BY executed_at ASC LIMIT $1`,
+      [limit],
+    );
+    return res.rows.map((r) => this.row(r));
+  }
+
   private row(r: ExecutionRow): StoredExecution {
+    const fillEvidence: ExecutionFillEvidence | null =
+      r.filled_amount_sol !== null &&
+      r.filled_token_amount !== null &&
+      (r.fill_side === 'BUY' || r.fill_side === 'SELL')
+        ? {
+            filledAmountSol: r.filled_amount_sol,
+            filledTokenAmount: r.filled_token_amount,
+            filledTokenAmountRaw: r.filled_token_amount_raw ?? undefined,
+            fillSide: r.fill_side,
+          }
+        : null;
     return {
       id: r.id,
       proposalId: r.proposal_id,
@@ -109,6 +530,9 @@ export class PostgresExecutionStore implements ExecutionStore {
       status: r.status,
       error: r.error ?? undefined,
       executedAt: r.executed_at.getTime(),
+      bookedAt: r.booked_at ? r.booked_at.getTime() : null,
+      bookingState: (r.booking_state as BookingState | null) ?? null,
+      fillEvidence,
     };
   }
 }
