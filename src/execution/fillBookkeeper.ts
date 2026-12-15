@@ -63,7 +63,7 @@ export interface FillBookkeeper {
   listPendingBookings(limit: number): Promise<Array<{ executionId: string }>>;
 }
 
-// ── shared validation ───────────────────────────────────────────────────────
+// ── shared validation ───────────────────────────────────────────────────
 
 export function validateBookingInput(input: FillBookingInput): void {
   if (!Number.isFinite(input.filledAmountSol) || input.filledAmountSol <= 0) {
@@ -83,7 +83,7 @@ export function validateBookingInput(input: FillBookingInput): void {
   }
 }
 
-// ── Postgres (manual/live + postgres-backed paper) ──────────────────────────
+// ── Postgres (manual/live + postgres-backed paper) ──────────────────────
 
 export class PostgresFillBookkeeper implements FillBookkeeper {
   readonly name = 'postgres';
