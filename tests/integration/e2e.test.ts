@@ -16,11 +16,22 @@ import { randomUUID } from 'crypto';
 const RUN = process.env.INTEGRATION === '1';
 const describeIf = RUN ? describe : describe.skip;
 
-const TEST_DB_URL =
+/**
+ * CI hardening: some runners resolve `localhost` to ::1 (IPv6) while Docker
+ * service port mappings are published on IPv4 only — ECONNREFUSED on every
+ * connection. Normalize the loopback host to explicit IPv4 (no-op where
+ * localhost already resolved to 127.0.0.1).
+ */
+const toIpv4Loopback = (url: string): string =>
+  url.replace(/(\/\/|@)localhost(?=:|\/|$)/g, '$1127.0.0.1');
+
+const TEST_DB_URL = toIpv4Loopback(
   process.env.TEST_DATABASE_URL
-  ?? 'postgresql://user:pass@localhost:5432/meme_bot_test';
-const TEST_REDIS_URL =
-  process.env.TEST_REDIS_URL ?? 'redis://localhost:6379/1';
+  ?? 'postgresql://user:pass@localhost:5432/meme_bot_test',
+);
+const TEST_REDIS_URL = toIpv4Loopback(
+  process.env.TEST_REDIS_URL ?? 'redis://localhost:6379/1',
+);
 
 // Point config at the test DB/Redis BEFORE any src module loads.
 process.env.DATABASE_URL = TEST_DB_URL;
