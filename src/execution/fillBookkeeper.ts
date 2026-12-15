@@ -46,6 +46,14 @@ export interface FillBookingInput {
 export interface FillBookingResult {
   /** true when this fill had ALREADY been booked (idempotent re-run). */
   alreadyBooked: boolean;
+  /**
+   * MB-00A: what proves the earlier booking.
+   *   CANONICAL — booked_at was set by a previous applyConfirmedFill run.
+   *   LEDGER    — a position_fills row already exists for this
+   *               trade_request_id (legacy confirm path). The caller uses
+   *               this to classify the execution as BOOKED_LEGACY.
+   */
+  evidence?: 'CANONICAL' | 'LEDGER';
 }
 
 export interface FillBookkeeper {
@@ -55,7 +63,7 @@ export interface FillBookkeeper {
   listPendingBookings(limit: number): Promise<Array<{ executionId: string }>>;
 }
 
-// ── shared validation ───────────────────────────────────────────────────
+// ── shared validation ───────────────────────────────────────────────────────
 
 export function validateBookingInput(input: FillBookingInput): void {
   if (!Number.isFinite(input.filledAmountSol) || input.filledAmountSol <= 0) {
@@ -75,7 +83,7 @@ export function validateBookingInput(input: FillBookingInput): void {
   }
 }
 
-// ── Postgres (manual/live + postgres-backed paper) ──────────────────────
+// ── Postgres (manual/live + postgres-backed paper) ──────────────────────────
 
 export class PostgresFillBookkeeper implements FillBookkeeper {
   readonly name = 'postgres';
@@ -102,7 +110,21 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
       if (exec.status === 'FAILED') throw new Error('EXECUTION_ALREADY_FAILED');
       if (exec.booked_at !== null) {
         await client.query('COMMIT');
-        return { alreadyBooked: true };
+        return { alreadyBooked: true, evidence: 'CANONICAL' };
+      }
+
+      // MB-00A: ledger-evidence idempotency gate. A fill that already exists
+      // in position_fills (booked by the legacy confirm path) is NEVER booked
+      // again — a second insert would either crash on the UNIQUE constraint
+      // or double-count positions/PnL. We report the evidence so the caller
+      // can classify the execution as BOOKED_LEGACY instead of guessing.
+      const existingFill = await client.query<{ id: string }>(
+        'SELECT id FROM position_fills WHERE trade_request_id = $1 LIMIT 1',
+        [input.tradeRequestId],
+      );
+      if (existingFill.rows.length > 0) {
+        await client.query('COMMIT');
+        return { alreadyBooked: true, evidence: 'LEDGER' };
       }
 
       // 2. Lock the position row (same ordering as PostgresPositionLedger).
@@ -116,6 +138,12 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
       const position = posRes.rows[0] ?? null;
 
       // Exact quantity text (Gate 2): prefer the bigint-precise raw string.
+      // ⚠ MB-00B BLOCKER (recorded, NOT fixed here): this writes RAW base
+      // units into positions.quantity, while the SELL branch below does its
+      // math in DISPLAY units (input.filledTokenAmount). The position ledger
+      // is therefore unit-inconsistent across sides whenever a raw amount is
+      // provided. MB-00A deliberately freezes the financial math — fixing
+      // this is MB-00B's entry criterion (see docs/audits/MB-00A).
       const qtyText = input.filledTokenAmountRaw ?? String(input.filledTokenAmount);
       const priceSol = input.filledAmountSol / input.filledTokenAmount;
       const priceText = String(priceSol);
@@ -151,6 +179,8 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
           throw new Error('BOOKING_SELL_NO_POSITION');
         }
         const held = Number(position.quantity);
+        // ⚠ MB-00B BLOCKER: display-unit math against a quantity that the BUY
+        // branch may have written in RAW base units (see the BUY comment).
         const qty = Math.min(input.filledTokenAmount, held);
         const costBasisSol = qty * Number(position.avg_cost_sol);
         const proceedsSol = qty * priceSol;
@@ -173,9 +203,12 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
       }
 
       // 3. Mark the execution booked (status CONFIRMED + real fills).
+      // MB-00A: booking_state='BOOKED' records the VERIFIED canonical
+      // classification in the same transaction as the evidence itself.
       await client.query(
         `UPDATE executions
            SET status = 'CONFIRMED', booked_at = NOW(), error = NULL,
+               booking_state = 'BOOKED',
                filled_amount_sol = $2, filled_token_amount = $3,
                filled_token_amount_raw = $4, fill_side = $5
          WHERE id = $1`,
@@ -256,7 +289,11 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
 
   async applyConfirmedFill(input: FillBookingInput): Promise<FillBookingResult> {
     validateBookingInput(input);
-    if (this.booked.has(input.executionId)) return { alreadyBooked: true };
+    // The booked set IS the in-memory ledger evidence: a re-run can never
+    // produce a second position fill or double-counted PnL.
+    if (this.booked.has(input.executionId)) {
+      return { alreadyBooked: true, evidence: 'CANONICAL' };
+    }
 
     if (input.side === 'BUY') {
       await this.positions.open({

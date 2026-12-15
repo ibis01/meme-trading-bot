@@ -42,15 +42,45 @@ export class TelegramTradeHandler {
       return { ok: false, message: 'Invalid token mint.' };
     }
 
-    let amountSol = 0;
+    // MB-00A (audit C4): side-discriminated sizing. Exactly one sizing
+    // dimension per side; zero SOL is never a sizing instruction; malformed
+    // or contradictory requests are rejected before any pipeline work.
+    let amountSol: number | undefined;
+    let sellPercentBps: number | undefined;
     if (request.kind === 'BUY') {
-      amountSol = request.amountSol ?? 0.05;
-      if (amountSol <= 0) {
+      if (request.sellPercentBps !== undefined) {
+        return { ok: false, message: 'BUY must not carry a sell percentage.' };
+      }
+      const amount = request.amountSol ?? 0.05;
+      if (!Number.isFinite(amount) || amount <= 0) {
         return { ok: false, message: 'Amount must be positive.' };
+      }
+      amountSol = amount;
+    } else {
+      if (request.amountSol !== undefined) {
+        return {
+          ok: false,
+          message: 'SELL is sized by sell percentage, not by a SOL amount.',
+        };
+      }
+      if (request.sellPercentBps !== undefined) {
+        const bps = request.sellPercentBps;
+        if (!Number.isInteger(bps) || bps < 1 || bps > 10_000) {
+          return {
+            ok: false,
+            message: 'sellPercentBps must be an integer between 1 and 10000.',
+          };
+        }
+        sellPercentBps = bps;
+      } else {
+        // Explicit boundary default: a manual SELL without a fraction closes
+        // the FULL position (10000 bps). The sizing contract itself still
+        // requires the value — it is set here, visibly, never inferred later.
+        sellPercentBps = 10_000;
       }
     }
 
-    const signal = this.buildSignal(request, amountSol);
+    const signal = this.buildSignal(request, amountSol, sellPercentBps);
     const orchResult = await this.deps.orchestrator.process(signal);
 
     if (orchResult.kind === 'REJECTED') {
@@ -160,7 +190,11 @@ export class TelegramTradeHandler {
    * snapshot; token-quality gating happens in the orchestrator via the
    * security provider (real RugCheck data), which is the authoritative path.
    */
-  private buildSignal(request: TradeRequest, amountSol: number): Signal {
+  private buildSignal(
+    request: TradeRequest,
+    amountSol: number | undefined,
+    sellPercentBps: number | undefined,
+  ): Signal {
     return {
       id: randomUUID(),
       tokenMint: request.tokenMint,
@@ -169,10 +203,12 @@ export class TelegramTradeHandler {
       createdAt: Date.now(),
       side: request.kind,
       score: 0,
+      // MB-00A: amountSol is BUY sizing only; SELL carries sellPercentBps.
+      // No fabricated zero — absence is the honest representation (Rule 30).
       proposedAmountSol: amountSol,
       proposedSlippageBps: 150,
       proposedPriceImpactBps: 200,
-      sellPercentBps: request.sellPercentBps,
+      sellPercentBps,
       evidence: {
         indicators: {},
         entryReason: `telegram /${request.kind.toLowerCase()} by user ${request.userId} (manual — no market snapshot)`,
