@@ -1,0 +1,740 @@
+/**
+ * MB-00A §7: storage-integrity suite against REAL PostgreSQL.
+ *
+ * The identical storage-contract suite that runs against the in-memory
+ * backends in tests/storageContracts.test.ts runs here against the
+ * Postgres stores — the two implementations must stay semantically
+ * indistinguishable (PG / in-memory contract consistency).
+ *
+ * Additionally this file proves, against a real server:
+ *   - fresh-init migration path (001 → 016 on an empty database),
+ *   - forward upgrade path (013-era schema + historical rows → 014/015/016),
+ *   - booking classification & quarantine of ambiguous historical rows,
+ *   - the canonical booking round trip through PostgresFillBookkeeper and
+ *     the ReconciliationRunner (positions, position_fills, daily_pnl,
+ *     booked_at, booking_state, fill evidence),
+ *   - database-level CHECK enforcement of the side-discriminated sizing
+ *     contract (defense in depth behind the store boundary).
+ *
+ * Run with: npm run test:integration  (requires INTEGRATION=1 and a real
+ * PostgreSQL reachable at TEST_DATABASE_URL). Without INTEGRATION=1 every
+ * suite skips so `npm test` stays fast and hermetic.
+ */
+import fs from 'fs';
+import path from 'path';
+import { Pool } from 'pg';
+import { randomUUID } from 'crypto';
+import {
+  PostgresProposalStore,
+  StoredProposal,
+} from '../../src/state/proposals';
+import { PostgresExecutionStore, StoredExecution } from '../../src/state/executions';
+import { PostgresFillBookkeeper, FillBookingInput } from '../../src/execution/fillBookkeeper';
+import { ReconciliationRunner, RunnerResult } from '../../src/execution/reconciliationRunner';
+import { Reconciler, ReconciliationResult } from '../../src/execution/reconciliation';
+import {
+  defineProposalStoreContract,
+  defineExecutionStoreContract,
+  mkBuyProposal,
+  mkSellProposal,
+} from '../helpers/storageContract';
+
+const RUN = process.env.INTEGRATION === '1';
+const describeIf = RUN ? describe : describe.skip;
+
+const TEST_DB_URL =
+  process.env.TEST_DATABASE_URL ?? 'postgresql://user:pass@127.0.0.1:5432/meme_bot_test';
+const ADMIN_DB_URL =
+  process.env.ADMIN_DATABASE_URL ?? 'postgresql://user:pass@127.0.0.1:5432/postgres';
+
+const MIGRATIONS_DIR = path.join(process.cwd(), 'db', 'migrations');
+const ALL_FILES = fs.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.sql')).sort();
+const PRE_014 = ALL_FILES.filter((f) => parseInt(f.slice(0, 3), 10) <= 13);
+
+async function applyMigrations(pool: Pool, files: string[]): Promise<void> {
+  for (const f of files) {
+    await pool.query(fs.readFileSync(path.join(MIGRATIONS_DIR, f), 'utf8'));
+  }
+}
+
+const execRow = (o: Partial<StoredExecution> = {}): StoredExecution => ({
+  id: o.id ?? randomUUID(),
+  proposalId: o.proposalId ?? randomUUID(),
+  tradeRequestId: o.tradeRequestId ?? `tr:${randomUUID()}`,
+  txSignature: o.txSignature ?? `sig:${randomUUID()}`,
+  status: o.status ?? 'SUBMITTED',
+  error: o.error,
+  executedAt: o.executedAt ?? Date.now(),
+  bookingState: o.bookingState,
+});
+
+describeIf('MB-00A storage integrity (real PostgreSQL)', () => {
+  let pool: Pool;
+  let proposals: PostgresProposalStore;
+  let executions: PostgresExecutionStore;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: TEST_DB_URL });
+    proposals = new PostgresProposalStore(pool);
+    executions = new PostgresExecutionStore(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  const reset = async (): Promise<void> => {
+    await pool.query(
+      'TRUNCATE executions, position_fills, positions, trade_proposals, signals, daily_pnl, tokens',
+    );
+    await pool.query(
+      "INSERT INTO tokens (mint) VALUES ('mint-buy'), ('mint-sell'), ('mint-ref') ON CONFLICT DO NOTHING",
+    );
+  };
+
+  const ensureSignalRef = async (signalId: string): Promise<void> => {
+    await pool.query(
+      `INSERT INTO signals (id, token_mint, strategy, strategy_version, payload)
+       VALUES ($1, 'mint-ref', 'contract', '1', '{}') ON CONFLICT (id) DO NOTHING`,
+      [signalId],
+    );
+  };
+
+  const ensureProposalRef = async (proposalId: string, tradeRequestId: string): Promise<void> => {
+    await pool.query(
+      `INSERT INTO trade_proposals
+         (id, trade_request_id, signal_id, token_mint, side, amount_sol, sell_percent_bps, risk_decision, status)
+       VALUES ($1, $2, NULL, 'mint-ref', 'BUY', 0.05, NULL, '{}', 'APPROVED')
+       ON CONFLICT (id) DO NOTHING`,
+      [proposalId, tradeRequestId],
+    );
+  };
+
+  // ── the SAME contract suite as the in-memory backend ──────────────────
+  defineProposalStoreContract('postgres', async () => {
+    await reset();
+    return { store: proposals, ensureSignalRef };
+  });
+
+  defineExecutionStoreContract('postgres', async () => {
+    await reset();
+    return { store: executions, ensureProposalRef };
+  });
+
+  // ── database-level CHECK enforcement (defense in depth, MB-00A §5) ────
+  describe('trade_proposals side-discriminated CHECK (DB level)', () => {
+    beforeEach(reset);
+
+    const nextTr = () => `tr:${randomUUID()}`;
+    const insertProposal = (side: string, amountSol: string | null, bps: number | null) =>
+      pool.query(
+        `INSERT INTO trade_proposals
+           (trade_request_id, signal_id, token_mint, side, amount_sol, sell_percent_bps, risk_decision, status)
+         VALUES ($1, NULL, 'mint-buy', $2, $3, $4, '{}', 'APPROVED')`,
+        [nextTr(), side, amountSol, bps],
+      );
+
+    it('rejects a SELL row carrying an SOL amount', async () => {
+      await expect(insertProposal('SELL', '0.02', null)).rejects.toMatchObject({ code: '23514' });
+    });
+
+    it('rejects a BUY row carrying a sell fraction', async () => {
+      await expect(insertProposal('BUY', '0.05', 5_000)).rejects.toMatchObject({ code: '23514' });
+    });
+
+    it('rejects a zero-SOL BUY row (zero is never a sizing instruction)', async () => {
+      await expect(insertProposal('BUY', '0', null)).rejects.toMatchObject({ code: '23514' });
+    });
+
+    it('rejects SELL rows with bps outside [1,10000]', async () => {
+      await expect(insertProposal('SELL', null, 0)).rejects.toMatchObject({ code: '23514' });
+      await expect(insertProposal('SELL', null, 10_001)).rejects.toMatchObject({ code: '23514' });
+    });
+
+    it('rejects an invalid booking_state value on executions', async () => {
+      const p = await pool.query(
+        `INSERT INTO trade_proposals
+           (trade_request_id, signal_id, token_mint, side, amount_sol, sell_percent_bps, risk_decision, status)
+         VALUES ($1, NULL, 'mint-buy', 'BUY', 0.05, NULL, '{}', 'APPROVED') RETURNING id`,
+        [nextTr()],
+      );
+      await expect(
+        pool.query(
+          `INSERT INTO executions (proposal_id, trade_request_id, tx_signature, status, booking_state)
+           VALUES ($1, $2, $3, 'CONFIRMED', 'NOT_A_STATE')`,
+          [p.rows[0].id, `ex:${randomUUID()}`, `sig:${randomUUID()}`],
+        ),
+      ).rejects.toMatchObject({ code: '23514' });
+    });
+  });
+});
+
+// ── migration paths on scratch databases ─────────────────────────────────
+
+describeIf('migration: fresh initialization 001 → 016 (empty database)', () => {
+  let admin: Pool;
+  let pool: Pool;
+  let dbName: string;
+
+  beforeAll(async () => {
+    admin = new Pool({ connectionString: ADMIN_DB_URL });
+    dbName = `mb00a_fresh_${randomUUID().slice(0, 8)}`;
+    await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
+    await admin.query(`CREATE DATABASE ${dbName}`);
+    await admin.end();
+    pool = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, `/${dbName}`) });
+    await applyMigrations(pool, ALL_FILES);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+    admin = new Pool({ connectionString: ADMIN_DB_URL });
+    await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
+    await admin.end();
+  });
+
+  it('applies every migration in order on an empty database', async () => {
+    const tables = await pool.query(
+      `SELECT table_name FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name IN
+        ('tokens','signals','trade_proposals','executions','positions','position_fills','daily_pnl')`,
+    );
+    expect(tables.rows.map((r) => r.table_name).sort()).toEqual([
+      'daily_pnl', 'executions', 'position_fills', 'positions', 'signals', 'tokens', 'trade_proposals',
+    ]);
+  });
+
+  it('produces the full side-discriminated schema columns', async () => {
+    const p = await pool.query(
+      `SELECT column_name FROM information_schema.columns WHERE table_name = 'trade_proposals'`,
+    );
+    const pCols = p.rows.map((r) => r.column_name);
+    expect(pCols).toContain('sell_percent_bps');
+    expect(pCols).toContain('amount_sol');
+
+    const e = await pool.query(
+      `SELECT column_name FROM information_schema.columns WHERE table_name = 'executions'`,
+    );
+    const eCols = e.rows.map((r) => r.column_name);
+    expect(eCols).toEqual(
+      expect.arrayContaining(['booked_at', 'booking_state', 'filled_amount_sol', 'filled_token_amount', 'filled_token_amount_raw', 'fill_side']),
+    );
+  });
+
+  it('accepts and round-trips a canonical BUY through the stores', async () => {
+    await pool.query("INSERT INTO tokens (mint) VALUES ('mint-buy') ON CONFLICT DO NOTHING");
+    const store = new PostgresProposalStore(pool);
+    const id = randomUUID();
+    // signal_id is nullable in the schema (REFERENCES signals(id)); the store
+    // passes it through, so NULL round-trips fine for contract purposes.
+    const sp: StoredProposal = {
+      id,
+      tradeRequestId: `tr:${id}`,
+      signalId: null as unknown as string,
+      proposal: mkBuyProposal('mint-buy'),
+      decision: { allowed: true },
+      status: 'APPROVED',
+      createdAt: Date.now(),
+    };
+    await store.save(sp);
+    const loaded = await store.getById(id);
+    expect(loaded).not.toBeNull();
+    expect(loaded!.proposal.side).toBe('BUY');
+    expect(loaded!.proposal.amountSol).toBeCloseTo(0.05, 12);
+    expect(loaded!.proposal.sellPercentBps).toBeUndefined();
+  });
+
+  it('accepts and round-trips a canonical SELL (NULL SOL, integer bps)', async () => {
+    await pool.query("INSERT INTO tokens (mint) VALUES ('mint-sell') ON CONFLICT DO NOTHING");
+    const store = new PostgresProposalStore(pool);
+    const id = randomUUID();
+    await store.save({
+      id,
+      tradeRequestId: `tr:${id}`,
+      signalId: null as unknown as string,
+      proposal: mkSellProposal('mint-sell', 4_200),
+      decision: { allowed: true },
+      status: 'APPROVED',
+      createdAt: Date.now(),
+    });
+    const raw = await pool.query(
+      'SELECT amount_sol, sell_percent_bps FROM trade_proposals WHERE id = $1', [id],
+    );
+    expect(raw.rows[0].amount_sol).toBeNull();
+    expect(raw.rows[0].sell_percent_bps).toBe(4_200);
+
+    const loaded = await store.getById(id);
+    expect(loaded!.proposal.amountSol).toBeUndefined();
+    expect(loaded!.proposal.sellPercentBps).toBe(4_200);
+  });
+
+  it('enforces the sizing contract at the database level', async () => {
+    await pool.query("INSERT INTO tokens (mint) VALUES ('mint-buy') ON CONFLICT DO NOTHING");
+    const tr = () => `tr:${randomUUID()}`;
+    await expect(
+      pool.query(
+        `INSERT INTO trade_proposals (trade_request_id, token_mint, side, amount_sol, sell_percent_bps, risk_decision, status)
+         VALUES ($1, 'mint-buy', 'SELL', 0.02, NULL, '{}', 'APPROVED')`,
+        [tr()],
+      ),
+    ).rejects.toMatchObject({ code: '23514' });
+    await expect(
+      pool.query(
+        `INSERT INTO trade_proposals (trade_request_id, token_mint, side, amount_sol, sell_percent_bps, risk_decision, status)
+         VALUES ($1, 'mint-buy', 'SELL', NULL, 10001, '{}', 'APPROVED')`,
+        [tr()],
+      ),
+    ).rejects.toMatchObject({ code: '23514' });
+  });
+});
+
+describeIf('migration: forward upgrade with historical rows (013 → 016)', () => {
+  let admin: Pool;
+  let pool: Pool;
+  let dbName: string;
+
+  // Row ids captured during setup for classification assertions.
+  let eCanonical: string;
+  let eLegacy: string;
+  let eUnknown: string;
+  let eContra: string;
+  let eSubmitted: string;
+
+  beforeAll(async () => {
+    admin = new Pool({ connectionString: ADMIN_DB_URL });
+    dbName = `mb00a_upg_${randomUUID().slice(0, 8)}`;
+    await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
+    await admin.query(`CREATE DATABASE ${dbName}`);
+    await admin.end();
+    pool = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, `/${dbName}`) });
+
+    // 1. Schema as of 013 (pre-014): the layout persistent environments had.
+    await applyMigrations(pool, PRE_014);
+
+    // 2. Representative historical rows in the OLD model.
+    await pool.query(`INSERT INTO tokens (mint) VALUES ('MINT_HIST')`);
+    const sig = (
+      await pool.query(
+        `INSERT INTO signals (token_mint, strategy, strategy_version, payload)
+         VALUES ('MINT_HIST', 'S', '1', '{}') RETURNING id`,
+      )
+    ).rows[0].id;
+    // Historical BUY: amount_sol > 0 (the only shape 001 allowed).
+    const buyId = (
+      await pool.query(
+        `INSERT INTO trade_proposals (trade_request_id, signal_id, token_mint, side, amount_sol, risk_decision, status)
+         VALUES ('tr_hist_buy', $1, 'MINT_HIST', 'BUY', 0.05, '{}', 'EXECUTED') RETURNING id`,
+        [sig],
+      )
+    ).rows[0].id;
+    // Historical SELL: amount_sol > 0, NO bps (the C4 defect shape).
+    await pool.query(
+      `INSERT INTO trade_proposals (trade_request_id, signal_id, token_mint, side, amount_sol, risk_decision, status)
+       VALUES ('tr_hist_sell', $1, 'MINT_HIST', 'SELL', 0.03, '{}', 'EXECUTED')`,
+      [sig],
+    );
+
+    // Historical executions spanning every evidence class.
+    const insExec = async (trId: string, sigText: string, status: string): Promise<string> =>
+      (
+        await pool.query(
+          `INSERT INTO executions (proposal_id, trade_request_id, tx_signature, status)
+           VALUES ($1, $2, $3, $4) RETURNING id`,
+          [buyId, trId, sigText, status],
+        )
+      ).rows[0].id;
+
+    eCanonical = await insExec('tr_hist_canonical', 'sig_hist_canonical', 'CONFIRMED');
+    eLegacy = await insExec('tr_hist_buy', 'sig_hist_legacy', 'CONFIRMED');
+    eUnknown = await insExec('tr_hist_unknown', 'sig_hist_unknown', 'CONFIRMED');
+    eContra = await insExec('tr_hist_contra', 'sig_hist_contra', 'CONFIRMED');
+    eSubmitted = await insExec('tr_hist_pending', 'sig_hist_pending', 'SUBMITTED');
+
+    // 3. Apply 014 + 015, then simulate ONE canonical booking (booked_at was
+    //    written by the old bookkeeper inside its transaction) BEFORE 016
+    //    classifies the rest.
+    await applyMigrations(pool, ['014_sell_amount_model.sql', '015_fill_reconciliation.sql']);
+    await pool.query(
+      `UPDATE executions SET booked_at = NOW()
+        WHERE tx_signature = 'sig_hist_canonical'`,
+    );
+
+    // Legacy ledger evidence: a position + fill from the old confirm path.
+    await pool.query(
+      `INSERT INTO positions (token_mint, quantity, avg_cost_sol)
+       VALUES ('MINT_HIST', 100, 0.0005)`,
+    );
+    const posId = (await pool.query(`SELECT id FROM positions WHERE token_mint = 'MINT_HIST'`)).rows[0].id;
+    await pool.query(
+      `INSERT INTO position_fills (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature)
+       VALUES ($1, 'tr_hist_buy', 'BUY', 100, 0.0005, 0.05, 'sig_hist_legacy')`,
+      [posId],
+    );
+    // Contradictory-signature "evidence" for tr_hist_contra: must NOT count.
+    await pool.query(
+      `INSERT INTO position_fills (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature)
+       VALUES ($1, 'tr_hist_contra', 'BUY', 100, 0.0005, 0.05, 'sig_completely_different')`,
+      [posId],
+    );
+
+    // 4. The corrective forward migration.
+    await applyMigrations(pool, ['016_mb00a_booking_classification.sql']);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+    admin = new Pool({ connectionString: ADMIN_DB_URL });
+    await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
+    await admin.end();
+  });
+
+  const stateOf = async (id: string) =>
+    (
+      await pool.query(
+        'SELECT booking_state, booked_at FROM executions WHERE id = $1', [id],
+      )
+    ).rows[0];
+
+  it('normalizes the historical SELL row to NULL amount_sol + 10000 bps default', async () => {
+    const r = (
+      await pool.query(
+        `SELECT amount_sol, sell_percent_bps FROM trade_proposals WHERE trade_request_id = 'tr_hist_sell'`,
+      )
+    ).rows[0];
+    expect(r.amount_sol).toBeNull(); // historical amount NOT preserved as sizing — normalized
+    expect(r.sell_percent_bps).toBe(10_000); // 014's documented default, reused verbatim
+  });
+
+  it('leaves the historical BUY row untouched', async () => {
+    const r = (
+      await pool.query(
+        `SELECT amount_sol, sell_percent_bps FROM trade_proposals WHERE trade_request_id = 'tr_hist_buy'`,
+      )
+    ).rows[0];
+    expect(Number(r.amount_sol)).toBeCloseTo(0.05, 12);
+    expect(r.sell_percent_bps).toBeNull();
+  });
+
+  it('classifies the verifiably-booked row as BOOKED', async () => {
+    const r = await stateOf(eCanonical);
+    expect(r.booking_state).toBe('BOOKED');
+    expect(r.booked_at).not.toBeNull(); // the REAL timestamp — never rewritten
+  });
+
+  it('classifies ledger-evidenced rows as BOOKED_LEGACY', async () => {
+    const r = await stateOf(eLegacy);
+    expect(r.booking_state).toBe('BOOKED_LEGACY');
+    expect(r.booked_at).toBeNull(); // classification only — no fabricated timestamp
+  });
+
+  it('quarantines unverifiable CONFIRMED rows as UNKNOWN', async () => {
+    expect((await stateOf(eUnknown)).booking_state).toBe('UNKNOWN');
+  });
+
+  it('quarantines contradictory-signature rows as UNKNOWN (evidence must agree)', async () => {
+    expect((await stateOf(eContra)).booking_state).toBe('UNKNOWN');
+  });
+
+  it('leaves non-CONFIRMED rows unclassified', async () => {
+    expect((await stateOf(eSubmitted)).booking_state).toBeNull();
+  });
+
+  it('repair queue is EMPTY after classification — no historical row is rebookable', async () => {
+    const store = new PostgresExecutionStore(pool);
+    expect(await store.listPendingBookings(100)).toEqual([]);
+  });
+
+  it('quarantine listing surfaces exactly the UNKNOWN rows (bounded, ordered)', async () => {
+    const store = new PostgresExecutionStore(pool);
+    const q = await store.listBookingQuarantine(100);
+    expect(q.map((x) => x.id).sort()).toEqual([eUnknown, eContra].sort());
+  });
+
+  it('re-applying migration 016 is idempotent — no evidence is mutated', async () => {
+    const before = await pool.query(
+      'SELECT id, booking_state, booked_at FROM executions ORDER BY executed_at ASC',
+    );
+    await applyMigrations(pool, ['016_mb00a_booking_classification.sql']);
+    const after = await pool.query(
+      'SELECT id, booking_state, booked_at FROM executions ORDER BY executed_at ASC',
+    );
+    expect(after.rows).toEqual(before.rows);
+  });
+});
+
+// ── canonical booking end-to-end: runner + PostgresFillBookkeeper ────────
+
+describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', () => {
+  let pool: Pool;
+  let proposals: PostgresProposalStore;
+  let executions: PostgresExecutionStore;
+  let bookkeeper: PostgresFillBookkeeper;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: TEST_DB_URL });
+    proposals = new PostgresProposalStore(pool);
+    executions = new PostgresExecutionStore(pool);
+    bookkeeper = new PostgresFillBookkeeper(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  beforeEach(async () => {
+    await pool.query(
+      'TRUNCATE executions, position_fills, positions, trade_proposals, signals, daily_pnl, tokens',
+    );
+    await pool.query(
+      "INSERT INTO tokens (mint) VALUES ('R-mint-buy'), ('R-mint-sell'), ('R-mint-legacy'), ('R-mint-fail') ON CONFLICT DO NOTHING",
+    );
+  });
+
+  class StubReconciler implements Reconciler {
+    readonly name = 'stub';
+    constructor(private readonly result: ReconciliationResult) {}
+    async reconcile(): Promise<ReconciliationResult> {
+      return this.result;
+    }
+  }
+
+  const confirmed = (sol: number, tokens: number, raw?: string): ReconciliationResult => ({
+    status: 'CONFIRMED',
+    filledAmountSol: sol,
+    filledTokenAmount: tokens,
+    filledTokenAmountRaw: raw,
+  });
+
+  /** Persist a proposal + a CONFIRMED-but-unbooked execution referencing it. */
+  const seedUnbooked = async (
+    mint: string,
+    side: 'BUY' | 'SELL',
+    bps = 10_000,
+  ): Promise<{ exec: StoredExecution }> => {
+    const pid = randomUUID();
+    await proposals.save({
+      id: pid,
+      tradeRequestId: `tr:${pid}`,
+      signalId: null as unknown as string,
+      proposal: side === 'BUY' ? mkBuyProposal(mint) : mkSellProposal(mint, bps),
+      decision: { allowed: true },
+      status: 'SUBMITTED',
+      createdAt: Date.now(),
+    });
+    const e = execRow({
+      proposalId: pid,
+      tradeRequestId: `tr:${pid}`,
+      status: 'CONFIRMED',
+    });
+    await executions.save(e);
+    return { exec: e };
+  };
+
+  it('books a confirmed BUY via the canonical bookkeeper and records evidence', async () => {
+    const { exec } = await seedUnbooked('R-mint-buy', 'BUY');
+    const runner = new ReconciliationRunner(
+      executions, proposals, new StubReconciler(confirmed(0.05, 100, '100000000')), bookkeeper,
+    );
+
+    const r: RunnerResult = await runner.runOnce();
+    expect(r.scanned).toBe(1);
+    expect(r.resolved).toBe(1);
+    expect(r.booked).toBe(1);
+    expect(r.bookingFailures).toBe(0);
+
+    const row = (await pool.query(
+      `SELECT status, booked_at, booking_state, filled_amount_sol, filled_token_amount, filled_token_amount_raw, fill_side
+         FROM executions WHERE id = $1`, [exec.id],
+    )).rows[0];
+    expect(row.status).toBe('CONFIRMED');
+    expect(row.booked_at).not.toBeNull();
+    expect(row.booking_state).toBe('BOOKED');
+    expect(row.filled_amount_sol).toBe('0.05');
+    expect(row.filled_token_amount).toBe('100');
+    expect(row.filled_token_amount_raw).toBe('100000000');
+    expect(row.fill_side).toBe('BUY');
+
+    const pos = (await pool.query(
+      `SELECT quantity, avg_cost_sol FROM positions WHERE token_mint = 'R-mint-buy'`,
+    )).rows[0];
+    // ⚠ PINNED CURRENT BEHAVIOR — recorded MB-00B blocker: the bookkeeper
+    // writes the RAW base-unit string into positions.quantity while doing
+    // SELL math in DISPLAY units. MB-00A freezes the financial math; this
+    // assertion pins the defect verbatim so MB-00B's fix changes it visibly
+    // and deliberately, never silently.
+    expect(Number(pos.quantity)).toBe(100_000_000); // raw units of 100 display tokens
+    expect(Number(pos.avg_cost_sol)).toBeCloseTo(0.0005, 12); // display-unit price
+
+    const fill = (await pool.query(
+      `SELECT trade_request_id, side, signature FROM position_fills`,
+    )).rows;
+    expect(fill).toHaveLength(1);
+    expect(fill[0].trade_request_id).toBe(exec.tradeRequestId);
+    expect(fill[0].signature).toBe(exec.txSignature);
+
+    const prop = (await pool.query(
+      `SELECT status FROM trade_proposals WHERE id = $1`, [exec.proposalId],
+    )).rows[0];
+    expect(prop.status).toBe('EXECUTED');
+
+    // Repair queue drained.
+    expect(await executions.listPendingBookings(10)).toEqual([]);
+  });
+
+  it('re-booking the same fill is a no-op — never a second fill, never double PnL', async () => {
+    const { exec } = await seedUnbooked('R-mint-buy', 'BUY');
+    const runner = new ReconciliationRunner(
+      executions, proposals, new StubReconciler(confirmed(0.05, 100, '100000000')), bookkeeper,
+    );
+    await runner.runOnce();
+
+    const input: FillBookingInput = {
+      executionId: exec.id,
+      proposalId: exec.proposalId,
+      tradeRequestId: exec.tradeRequestId,
+      tokenMint: 'R-mint-buy',
+      side: 'BUY',
+      filledAmountSol: 0.05,
+      filledTokenAmount: 100,
+      filledTokenAmountRaw: '100000000',
+      txSignature: exec.txSignature,
+      executedAt: exec.executedAt,
+    };
+    const again = await bookkeeper.applyConfirmedFill(input);
+    expect(again.alreadyBooked).toBe(true);
+    expect(again.evidence).toBe('CANONICAL');
+
+    expect((await pool.query('SELECT count(*)::int AS n FROM position_fills')).rows[0].n).toBe(1);
+
+    // A second runner pass finds nothing to do.
+    const r2 = await runner.runOnce();
+    expect(r2.scanned).toBe(0);
+    expect(r2.booked).toBe(0);
+    expect((await pool.query('SELECT count(*)::int AS n FROM position_fills')).rows[0].n).toBe(1);
+  });
+
+  it('books a confirmed SELL with realized PnL committed in the same transaction', async () => {
+    // Establish the position through a booked BUY first.
+    const buy = await seedUnbooked('R-mint-sell', 'BUY');
+    const runner = new ReconciliationRunner(
+      executions, proposals, new StubReconciler(confirmed(0.05, 100, '100000000')), bookkeeper,
+    );
+    await runner.runOnce();
+
+    // The SELL: same position, partial proceeds.
+    const sell = await seedUnbooked('R-mint-sell', 'SELL', 10_000);
+    const sellRunner = new ReconciliationRunner(
+      executions, proposals, new StubReconciler(confirmed(0.06, 100, '100000000')), bookkeeper,
+    );
+    const r = await sellRunner.runOnce();
+    expect(r.booked).toBe(1);
+
+    // cost 100 × 0.0005 = 0.05; proceeds 100 × 0.0006 = 0.06 → PnL 0.01
+    const pnl = (await pool.query(
+      `SELECT realized_pnl_sol FROM daily_pnl ORDER BY date DESC LIMIT 1`,
+    )).rows[0];
+    expect(Number(pnl.realized_pnl_sol)).toBeCloseTo(0.01, 12);
+
+    const pos = (await pool.query(
+      `SELECT quantity, closed_at FROM positions WHERE token_mint = 'R-mint-sell'`,
+    )).rows[0];
+    // ⚠ PINNED CURRENT BEHAVIOR — the MB-00B unit-mixing blocker in action:
+    // BUY left quantity at 100000000 (raw), SELL subtracted 100 (display)
+    // → 99999900 raw units remain and the position is NOT closed. PnL itself
+    // was computed on display units below and IS asserted exact. MB-00A
+    // freezes the math; MB-00B owns the fix.
+    expect(Number(pos.quantity)).toBe(99_999_900);
+    expect(pos.closed_at).toBeNull();
+
+    const row = (await pool.query(
+      'SELECT booking_state, fill_side, filled_amount_sol FROM executions WHERE id = $1', [sell.exec.id],
+    )).rows[0];
+    expect(row.booking_state).toBe('BOOKED');
+    expect(row.fill_side).toBe('SELL');
+    expect(row.filled_amount_sol).toBe('0.06');
+
+    // The BUY booking evidence survived untouched (COALESCE semantics).
+    const buyRow = (await pool.query(
+      'SELECT booking_state, fill_side FROM executions WHERE id = $1', [buy.exec.id],
+    )).rows[0];
+    expect(buyRow.booking_state).toBe('BOOKED');
+    expect(buyRow.fill_side).toBe('BUY');
+  });
+
+  it('classifies ledger-evidenced fills as BOOKED_LEGACY without fabricating evidence', async () => {
+    // A position + fill written by the legacy confirm path; the execution
+    // row was never touched by the canonical bookkeeper.
+    await pool.query(
+      `INSERT INTO positions (token_mint, quantity, avg_cost_sol)
+       VALUES ('R-mint-legacy', 100, 0.0005)`,
+    );
+    const posId = (await pool.query(
+      `SELECT id FROM positions WHERE token_mint = 'R-mint-legacy'`,
+    )).rows[0].id;
+
+    const { exec } = await seedUnbooked('R-mint-legacy', 'BUY');
+    await pool.query(
+      `INSERT INTO position_fills (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature)
+       VALUES ($1, $2, 'BUY', 100, 0.0005, 0.05, $3)`,
+      [posId, exec.tradeRequestId, exec.txSignature],
+    );
+
+    const runner = new ReconciliationRunner(
+      executions, proposals, new StubReconciler(confirmed(0.05, 100, '100000000')), bookkeeper,
+    );
+    const r = await runner.runOnce();
+    expect(r.booked).toBe(0); // nothing newly booked — already in the ledger
+    expect(r.resolved).toBe(1);
+
+    const row = (await pool.query(
+      `SELECT booking_state, booked_at, filled_amount_sol, filled_token_amount FROM executions WHERE id = $1`,
+      [exec.id],
+    )).rows[0];
+    expect(row.booking_state).toBe('BOOKED_LEGACY');
+    expect(row.booked_at).toBeNull(); // no fabricated timestamp
+    expect(row.filled_amount_sol).toBeNull(); // no fabricated financial evidence
+    expect(row.filled_token_amount).toBeNull();
+
+    expect((await pool.query('SELECT count(*)::int AS n FROM position_fills')).rows[0].n).toBe(1);
+    expect(await executions.listPendingBookings(10)).toEqual([]);
+  });
+
+  it('never rebooks quarantined UNKNOWN rows', async () => {
+    const { exec } = await seedUnbooked('R-mint-buy', 'BUY');
+    await pool.query(
+      `UPDATE executions SET booking_state = 'UNKNOWN' WHERE id = $1`, [exec.id],
+    );
+
+    const runner = new ReconciliationRunner(
+      executions, proposals, new StubReconciler(confirmed(0.05, 100, '100000000')), bookkeeper,
+    );
+    const r = await runner.runOnce();
+    expect(r.scanned).toBe(0); // quarantined row invisible to every pass
+    expect(r.booked).toBe(0);
+
+    const row = (await pool.query(
+      'SELECT booking_state, booked_at FROM executions WHERE id = $1', [exec.id],
+    )).rows[0];
+    expect(row.booking_state).toBe('UNKNOWN');
+    expect(row.booked_at).toBeNull();
+    expect((await pool.query('SELECT count(*)::int AS n FROM position_fills')).rows[0].n).toBe(0);
+    expect((await executions.listBookingQuarantine(10)).map((x) => x.id)).toContain(exec.id);
+  });
+
+  it('keeps a failed booking in the persistent repair queue (fail closed)', async () => {
+    // SELL with no open position → the canonical bookkeeper must refuse.
+    const { exec } = await seedUnbooked('R-mint-fail', 'SELL', 10_000);
+    const runner = new ReconciliationRunner(
+      executions, proposals, new StubReconciler(confirmed(0.06, 100, '100000000')), bookkeeper,
+    );
+    const r = await runner.runOnce();
+    expect(r.bookingFailures).toBe(1);
+    expect(r.errors).toBe(1);
+    expect(r.booked).toBe(0);
+
+    const pending = await executions.listPendingBookings(10);
+    expect(pending.map((x) => x.id)).toContain(exec.id); // stays queued, not lost
+    expect((await pool.query('SELECT count(*)::int AS n FROM position_fills')).rows[0].n).toBe(0);
+    expect((await pool.query('SELECT count(*)::int AS n FROM daily_pnl')).rows[0].n).toBe(0);
+  });
+});
