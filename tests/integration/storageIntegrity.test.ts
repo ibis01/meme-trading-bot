@@ -59,6 +59,20 @@ const ADMIN_DB_URL = toIpv4Loopback(
   process.env.ADMIN_DATABASE_URL ?? 'postgresql://user:pass@127.0.0.1:5432/postgres',
 );
 
+/**
+ * Emit the REAL setup failure as a CI annotation (visible on the checks
+ * page) before rethrowing — the raw jest log is often truncated in the UI,
+ * and a red integration job must be diagnosable from annotations alone.
+ */
+function annotateSetup(stage: string, err: unknown): never {
+  const e = err as { code?: string; message?: string };
+  // eslint-disable-next-line no-console
+  console.error(
+    `::error::MB00A_SETUP_FAILED stage=${stage} code=${e.code ?? 'N/A'} :: ${e.message ?? String(err)}`,
+  );
+  throw err;
+}
+
 const MIGRATIONS_DIR = path.join(process.cwd(), 'db', 'migrations');
 const ALL_FILES = fs.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.sql')).sort();
 const PRE_014 = ALL_FILES.filter((f) => parseInt(f.slice(0, 3), 10) <= 13);
@@ -86,9 +100,14 @@ describeIf('MB-00A storage integrity (real PostgreSQL)', () => {
   let executions: PostgresExecutionStore;
 
   beforeAll(async () => {
-    pool = new Pool({ connectionString: TEST_DB_URL });
-    proposals = new PostgresProposalStore(pool);
-    executions = new PostgresExecutionStore(pool);
+    try {
+      pool = new Pool({ connectionString: TEST_DB_URL });
+      proposals = new PostgresProposalStore(pool);
+      executions = new PostgresExecutionStore(pool);
+      await pool.query('SELECT 1'); // fail fast with an annotated error
+    } catch (err) {
+      annotateSetup('contract-suite-connect', err);
+    }
   });
 
   afterAll(async () => {
@@ -189,13 +208,17 @@ describeIf('migration: fresh initialization 001 → 016 (empty database)', () =>
   let dbName: string;
 
   beforeAll(async () => {
-    admin = new Pool({ connectionString: ADMIN_DB_URL });
-    dbName = `mb00a_fresh_${randomUUID().slice(0, 8)}`;
-    await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
-    await admin.query(`CREATE DATABASE ${dbName}`);
-    await admin.end();
-    pool = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, `/${dbName}`) });
-    await applyMigrations(pool, ALL_FILES);
+    try {
+      admin = new Pool({ connectionString: ADMIN_DB_URL });
+      dbName = `mb00a_fresh_${randomUUID().slice(0, 8)}`;
+      await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
+      await admin.query(`CREATE DATABASE ${dbName}`);
+      await admin.end();
+      pool = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, `/${dbName}`) });
+      await applyMigrations(pool, ALL_FILES);
+    } catch (err) {
+      annotateSetup('fresh-init-migrations', err);
+    }
   });
 
   afterAll(async () => {
@@ -313,84 +336,88 @@ describeIf('migration: forward upgrade with historical rows (013 → 016)', () =
   let eSubmitted: string;
 
   beforeAll(async () => {
-    admin = new Pool({ connectionString: ADMIN_DB_URL });
-    dbName = `mb00a_upg_${randomUUID().slice(0, 8)}`;
-    await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
-    await admin.query(`CREATE DATABASE ${dbName}`);
-    await admin.end();
-    pool = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, `/${dbName}`) });
+    try {
+      admin = new Pool({ connectionString: ADMIN_DB_URL });
+      dbName = `mb00a_upg_${randomUUID().slice(0, 8)}`;
+      await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
+      await admin.query(`CREATE DATABASE ${dbName}`);
+      await admin.end();
+      pool = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, `/${dbName}`) });
 
-    // 1. Schema as of 013 (pre-014): the layout persistent environments had.
-    await applyMigrations(pool, PRE_014);
+      // 1. Schema as of 013 (pre-014): the layout persistent environments had.
+      await applyMigrations(pool, PRE_014);
 
-    // 2. Representative historical rows in the OLD model.
-    await pool.query(`INSERT INTO tokens (mint) VALUES ('MINT_HIST')`);
-    const sig = (
-      await pool.query(
-        `INSERT INTO signals (token_mint, strategy, strategy_version, payload)
-         VALUES ('MINT_HIST', 'S', '1', '{}') RETURNING id`,
-      )
-    ).rows[0].id;
-    // Historical BUY: amount_sol > 0 (the only shape 001 allowed).
-    const buyId = (
-      await pool.query(
-        `INSERT INTO trade_proposals (trade_request_id, signal_id, token_mint, side, amount_sol, risk_decision, status)
-         VALUES ('tr_hist_buy', $1, 'MINT_HIST', 'BUY', 0.05, '{}', 'EXECUTED') RETURNING id`,
-        [sig],
-      )
-    ).rows[0].id;
-    // Historical SELL: amount_sol > 0, NO bps (the C4 defect shape).
-    await pool.query(
-      `INSERT INTO trade_proposals (trade_request_id, signal_id, token_mint, side, amount_sol, risk_decision, status)
-       VALUES ('tr_hist_sell', $1, 'MINT_HIST', 'SELL', 0.03, '{}', 'EXECUTED')`,
-      [sig],
-    );
-
-    // Historical executions spanning every evidence class.
-    const insExec = async (trId: string, sigText: string, status: string): Promise<string> =>
-      (
+      // 2. Representative historical rows in the OLD model.
+      await pool.query(`INSERT INTO tokens (mint) VALUES ('MINT_HIST')`);
+      const sig = (
         await pool.query(
-          `INSERT INTO executions (proposal_id, trade_request_id, tx_signature, status)
-           VALUES ($1, $2, $3, $4) RETURNING id`,
-          [buyId, trId, sigText, status],
+          `INSERT INTO signals (token_mint, strategy, strategy_version, payload)
+           VALUES ('MINT_HIST', 'S', '1', '{}') RETURNING id`,
         )
       ).rows[0].id;
+      // Historical BUY: amount_sol > 0 (the only shape 001 allowed).
+      const buyId = (
+        await pool.query(
+          `INSERT INTO trade_proposals (trade_request_id, signal_id, token_mint, side, amount_sol, risk_decision, status)
+           VALUES ('tr_hist_buy', $1, 'MINT_HIST', 'BUY', 0.05, '{}', 'EXECUTED') RETURNING id`,
+          [sig],
+        )
+      ).rows[0].id;
+      // Historical SELL: amount_sol > 0, NO bps (the C4 defect shape).
+      await pool.query(
+        `INSERT INTO trade_proposals (trade_request_id, signal_id, token_mint, side, amount_sol, risk_decision, status)
+         VALUES ('tr_hist_sell', $1, 'MINT_HIST', 'SELL', 0.03, '{}', 'EXECUTED')`,
+        [sig],
+      );
 
-    eCanonical = await insExec('tr_hist_canonical', 'sig_hist_canonical', 'CONFIRMED');
-    eLegacy = await insExec('tr_hist_buy', 'sig_hist_legacy', 'CONFIRMED');
-    eUnknown = await insExec('tr_hist_unknown', 'sig_hist_unknown', 'CONFIRMED');
-    eContra = await insExec('tr_hist_contra', 'sig_hist_contra', 'CONFIRMED');
-    eSubmitted = await insExec('tr_hist_pending', 'sig_hist_pending', 'SUBMITTED');
+      // Historical executions spanning every evidence class.
+      const insExec = async (trId: string, sigText: string, status: string): Promise<string> =>
+        (
+          await pool.query(
+            `INSERT INTO executions (proposal_id, trade_request_id, tx_signature, status)
+             VALUES ($1, $2, $3, $4) RETURNING id`,
+            [buyId, trId, sigText, status],
+          )
+        ).rows[0].id;
 
-    // 3. Apply 014 + 015, then simulate ONE canonical booking (booked_at was
-    //    written by the old bookkeeper inside its transaction) BEFORE 016
-    //    classifies the rest.
-    await applyMigrations(pool, ['014_sell_amount_model.sql', '015_fill_reconciliation.sql']);
-    await pool.query(
-      `UPDATE executions SET booked_at = NOW()
-        WHERE tx_signature = 'sig_hist_canonical'`,
-    );
+      eCanonical = await insExec('tr_hist_canonical', 'sig_hist_canonical', 'CONFIRMED');
+      eLegacy = await insExec('tr_hist_buy', 'sig_hist_legacy', 'CONFIRMED');
+      eUnknown = await insExec('tr_hist_unknown', 'sig_hist_unknown', 'CONFIRMED');
+      eContra = await insExec('tr_hist_contra', 'sig_hist_contra', 'CONFIRMED');
+      eSubmitted = await insExec('tr_hist_pending', 'sig_hist_pending', 'SUBMITTED');
 
-    // Legacy ledger evidence: a position + fill from the old confirm path.
-    await pool.query(
-      `INSERT INTO positions (token_mint, quantity, avg_cost_sol)
-       VALUES ('MINT_HIST', 100, 0.0005)`,
-    );
-    const posId = (await pool.query(`SELECT id FROM positions WHERE token_mint = 'MINT_HIST'`)).rows[0].id;
-    await pool.query(
-      `INSERT INTO position_fills (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature)
-       VALUES ($1, 'tr_hist_buy', 'BUY', 100, 0.0005, 0.05, 'sig_hist_legacy')`,
-      [posId],
-    );
-    // Contradictory-signature "evidence" for tr_hist_contra: must NOT count.
-    await pool.query(
-      `INSERT INTO position_fills (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature)
-       VALUES ($1, 'tr_hist_contra', 'BUY', 100, 0.0005, 0.05, 'sig_completely_different')`,
-      [posId],
-    );
+      // 3. Apply 014 + 015, then simulate ONE canonical booking (booked_at was
+      //    written by the old bookkeeper inside its transaction) BEFORE 016
+      //    classifies the rest.
+      await applyMigrations(pool, ['014_sell_amount_model.sql', '015_fill_reconciliation.sql']);
+      await pool.query(
+        `UPDATE executions SET booked_at = NOW()
+          WHERE tx_signature = 'sig_hist_canonical'`,
+      );
 
-    // 4. The corrective forward migration.
-    await applyMigrations(pool, ['016_mb00a_booking_classification.sql']);
+      // Legacy ledger evidence: a position + fill from the old confirm path.
+      await pool.query(
+        `INSERT INTO positions (token_mint, quantity, avg_cost_sol)
+         VALUES ('MINT_HIST', 100, 0.0005)`,
+      );
+      const posId = (await pool.query(`SELECT id FROM positions WHERE token_mint = 'MINT_HIST'`)).rows[0].id;
+      await pool.query(
+        `INSERT INTO position_fills (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature)
+         VALUES ($1, 'tr_hist_buy', 'BUY', 100, 0.0005, 0.05, 'sig_hist_legacy')`,
+        [posId],
+      );
+      // Contradictory-signature "evidence" for tr_hist_contra: must NOT count.
+      await pool.query(
+        `INSERT INTO position_fills (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature)
+         VALUES ($1, 'tr_hist_contra', 'BUY', 100, 0.0005, 0.05, 'sig_completely_different')`,
+        [posId],
+      );
+
+      // 4. The corrective forward migration.
+      await applyMigrations(pool, ['016_mb00a_booking_classification.sql']);
+    } catch (err) {
+      annotateSetup('upgrade-migrations-classification', err);
+    }
   });
 
   afterAll(async () => {
@@ -483,10 +510,15 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
   let bookkeeper: PostgresFillBookkeeper;
 
   beforeAll(async () => {
-    pool = new Pool({ connectionString: TEST_DB_URL });
-    proposals = new PostgresProposalStore(pool);
-    executions = new PostgresExecutionStore(pool);
-    bookkeeper = new PostgresFillBookkeeper(pool);
+    try {
+      pool = new Pool({ connectionString: TEST_DB_URL });
+      proposals = new PostgresProposalStore(pool);
+      executions = new PostgresExecutionStore(pool);
+      bookkeeper = new PostgresFillBookkeeper(pool);
+      await pool.query('SELECT 1'); // fail fast with an annotated error
+    } catch (err) {
+      annotateSetup('runner-suite-connect', err);
+    }
   });
 
   afterAll(async () => {
