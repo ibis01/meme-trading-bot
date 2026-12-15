@@ -149,12 +149,52 @@ export class ReconciliationRunner {
       await this.proposals.updateStatus(exec.proposalId, 'EXECUTED');
       result.resolved += 1;
       if (applied.alreadyBooked) {
+        // MB-00A: converge the classification with the evidence the
+        // bookkeeper just verified.
+        //   LEDGER    — a position_fills row from the legacy confirm path:
+        //               record BOOKED_LEGACY WITHOUT any fabricated booking
+        //               timestamp or financial data.
+        //   CANONICAL — the bookkeeper had already booked this fill. The
+        //               Postgres bookkeeper wrote booked_at + fill evidence
+        //               inside its own transaction; markBooked mirrors that
+        //               onto the execution row with COALESCE semantics, so
+        //               the original evidence is preserved verbatim and the
+        //               in-memory bookkeeper (which does not own the stores)
+        //               still lands on the execution record.
+        if (applied.evidence === 'LEDGER') {
+          await this.executions.markLegacyBooked(exec.id);
+        } else {
+          await this.executions.markBooked(
+            exec.id,
+            {
+              filledAmountSol: String(r.filledAmountSol!),
+              filledTokenAmount: String(r.filledTokenAmount!),
+              filledTokenAmountRaw: r.filledTokenAmountRaw,
+              fillSide: booking.side,
+            },
+            Date.now(),
+          );
+        }
         logger.info(
-          { event: 'RECONCILE_BOOKING_IDEMPOTENT_SKIP', tradeRequestId: exec.tradeRequestId },
+          { event: 'RECONCILE_BOOKING_IDEMPOTENT_SKIP', tradeRequestId: exec.tradeRequestId, evidence: applied.evidence },
           'Fill already booked — idempotent re-run, nothing double-counted',
         );
         return;
       }
+      // MB-00A: record the canonical booking evidence on the execution row
+      // (the in-memory bookkeeper does not own the stores; the Postgres
+      // bookkeeper wrote the same values inside its transaction — markBooked
+      // uses COALESCE semantics and never overwrites real evidence).
+      await this.executions.markBooked(
+        exec.id,
+        {
+          filledAmountSol: String(r.filledAmountSol!),
+          filledTokenAmount: String(r.filledTokenAmount!),
+          filledTokenAmountRaw: r.filledTokenAmountRaw,
+          fillSide: booking.side,
+        },
+        Date.now(),
+      );
       result.booked += 1;
       logger.info(
         {
