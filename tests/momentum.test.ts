@@ -61,7 +61,11 @@ describe('MomentumStrategy (Rule 28 — deterministic)', () => {
     const a = strategy.evaluate(baseMarket(), ctx)!;
     const b = strategy.evaluate(baseMarket(), ctx)!;
     expect(a.score).toBe(b.score);
-    expect(a.proposedAmountSol).toBeCloseTo(b.proposedAmountSol, 10);
+    // MB-00A: BUY sizing is optional at the type level now; the momentum
+    // strategy (BUY-only) always sets it, and determinism must hold.
+    expect(a.proposedAmountSol).toBeDefined();
+    expect(b.proposedAmountSol).toBeDefined();
+    expect(a.proposedAmountSol!).toBeCloseTo(b.proposedAmountSol!, 10);
     expect(a.evidence.entryReason).toBe(b.evidence.entryReason);
   });
 

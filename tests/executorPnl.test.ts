@@ -73,10 +73,12 @@ const proposal = (
   proposal: {
     tokenMint: MINT,
     side,
-    amountSol: 0.05,
+    // MB-00A side-discriminated contract: BUY carries the SOL amount,
+    // SELL carries ONLY the sell fraction (never both, never zero SOL).
+    amountSol: side === 'BUY' ? 0.05 : undefined,
     expectedSlippageBps: 100,
     expectedPriceImpactBps: 150,
-    sellPercentBps,
+    sellPercentBps: side === 'SELL' ? (sellPercentBps ?? 10_000) : undefined,
     quoteFetchedAt: Date.now(),
     security: {
       tokenMint: MINT,

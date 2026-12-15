@@ -163,7 +163,14 @@ describe('TradeExecutor (Rules 11, 14, 24, 25, 34)', () => {
       id: 'prop_sell',
       tradeRequestId: 'sig:sell_1',
       signalId: 'sig_sell',
-      proposal: { ...safeProposal().proposal, side: 'SELL', tokenMint: 'mint' },
+      // MB-00A: SELL carries only the sell fraction — no SOL amount.
+      proposal: {
+        ...safeProposal().proposal,
+        side: 'SELL',
+        tokenMint: 'mint',
+        amountSol: undefined,
+        sellPercentBps: 10_000,
+      },
     });
     const r = await executor.execute(sell);
     expect(r.kind).toBe('CONFIRMED');
