@@ -10,9 +10,16 @@
  *   - fresh-init migration path (001 → 016 on an empty database),
  *   - forward upgrade path (013-era schema + historical rows → 014/015/016),
  *   - booking classification & quarantine of ambiguous historical rows,
+ *   - A-01: migration REPLAY safety — the durable one-time classification
+ *     marker keeps post-upgrade pending bookings out of the quarantiner,
  *   - the canonical booking round trip through PostgresFillBookkeeper and
  *     the ReconciliationRunner (positions, position_fills, daily_pnl,
  *     booked_at, booking_state, fill evidence),
+ *   - A-02: markBooked replay semantics — identical replay idempotent,
+ *     contradictory replay rejected with a typed conflict (also under real
+ *     concurrency), quarantined rows immutable,
+ *   - A-03: the fail-closed booking authorization boundary — the default
+ *     runner never books; only explicitly authorized fixtures do,
  *   - database-level CHECK enforcement of the side-discriminated sizing
  *     contract (defense in depth behind the store boundary).
  *
@@ -28,7 +35,7 @@ import {
   PostgresProposalStore,
   StoredProposal,
 } from '../../src/state/proposals';
-import { PostgresExecutionStore, StoredExecution } from '../../src/state/executions';
+import { PostgresExecutionStore, StoredExecution, BookingEvidenceConflictError } from '../../src/state/executions';
 import { PostgresFillBookkeeper, FillBookingInput } from '../../src/execution/fillBookkeeper';
 import { ReconciliationRunner, RunnerResult } from '../../src/execution/reconciliationRunner';
 import { Reconciler, ReconciliationResult } from '../../src/execution/reconciliation';
@@ -205,7 +212,7 @@ describeIf('MB-00A storage integrity (real PostgreSQL)', () => {
   });
 });
 
-// ── migration paths on scratch databases ─────────────────────────────────
+// ── migration paths on scratch databases ─────────────────────────────
 
 describeIf('migration: fresh initialization 001 → 016 (empty database)', () => {
   let admin: Pool;
@@ -506,6 +513,163 @@ describeIf('migration: forward upgrade with historical rows (013 → 016)', () =
   });
 });
 
+// ── A-01 regression: migration replay must never re-classify ───────────
+
+describeIf('A-01 regression: replay safety of the one-time historical classification', () => {
+  let admin: Pool;
+  let pool: Pool;
+  let dbName: string;
+
+  let eHistCanonical: string;
+  let eHistLegacy: string;
+  let eHistUnknown: string;
+  let eNewLegit: string;
+
+  beforeAll(async () => {
+    try {
+      admin = new Pool({ connectionString: ADMIN_DB_URL });
+      dbName = `mb00a_replay_${randomUUID().slice(0, 8)}`;
+      await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
+      await admin.query(`CREATE DATABASE ${dbName}`);
+      await admin.end();
+      pool = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, `/${dbName}`) });
+
+      // 1. The forward-upgrade path: 013-era schema + historical rows.
+      await applyMigrations(pool, PRE_014);
+      await pool.query(`INSERT INTO tokens (mint) VALUES ('MINT_REPLAY')`);
+      const sigId = (
+        await pool.query(
+          `INSERT INTO signals (token_mint, strategy, strategy_version, payload)
+           VALUES ('MINT_REPLAY', 'S', '1', '{}') RETURNING id`,
+        )
+      ).rows[0].id;
+      const histBuyProposal = (
+        await pool.query(
+          `INSERT INTO trade_proposals (trade_request_id, signal_id, token_mint, side, amount_sol, risk_decision, status)
+           VALUES ('tr_replay_hist', $1, 'MINT_REPLAY', 'BUY', 0.05, '{}', 'EXECUTED') RETURNING id`,
+          [sigId],
+        )
+      ).rows[0].id;
+
+      const insExec = async (trId: string, sigText: string): Promise<string> =>
+        (
+          await pool.query(
+            `INSERT INTO executions (proposal_id, trade_request_id, tx_signature, status)
+             VALUES ($1, $2, $3, 'CONFIRMED') RETURNING id`,
+            [histBuyProposal, trId, sigText],
+          )
+        ).rows[0].id;
+      eHistCanonical = await insExec('tr_replay_canonical', 'sig_replay_canonical');
+      eHistLegacy = await insExec('tr_replay_hist', 'sig_replay_legacy');
+      eHistUnknown = await insExec('tr_replay_unknown', 'sig_replay_unknown');
+
+      await applyMigrations(pool, ['014_sell_amount_model.sql', '015_fill_reconciliation.sql']);
+      // One verifiably canonical booking from the old bookkeeper, one legacy
+      // ledger row — the rest stays unverifiable.
+      await pool.query(
+        `UPDATE executions SET booked_at = NOW() WHERE tx_signature = 'sig_replay_canonical'`,
+      );
+      await pool.query(
+        `INSERT INTO positions (token_mint, quantity, avg_cost_sol) VALUES ('MINT_REPLAY', 100, 0.0005)`,
+      );
+      const posId = (
+        await pool.query(`SELECT id FROM positions WHERE token_mint = 'MINT_REPLAY'`)
+      ).rows[0].id;
+      await pool.query(
+        `INSERT INTO position_fills (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature)
+         VALUES ($1, 'tr_replay_hist', 'BUY', 100, 0.0005, 0.05, 'sig_replay_legacy')`,
+        [posId],
+      );
+
+      // 2. FIRST application of 016 — the historical classification runs
+      //    exactly once and stamps the durable marker.
+      await applyMigrations(pool, ['016_mb00a_booking_classification.sql']);
+
+      // 3. The post-upgrade regime: the bot creates a NEW legitimate
+      //    CONFIRMED execution — canonically unbooked (repair queue).
+      //    This is the row a naive replay would wrongly quarantine.
+      const newProposalId = (
+        await pool.query(
+          `INSERT INTO trade_proposals (trade_request_id, signal_id, token_mint, side, amount_sol, sell_percent_bps, risk_decision, status)
+           VALUES ('tr_replay_new', $1, 'MINT_REPLAY', 'BUY', 0.05, NULL, '{}', 'APPROVED') RETURNING id`,
+          [sigId],
+        )
+      ).rows[0].id;
+      eNewLegit = (
+        await pool.query(
+          `INSERT INTO executions (proposal_id, trade_request_id, tx_signature, status)
+           VALUES ($1, 'tr_replay_new', 'sig_replay_new', 'CONFIRMED') RETURNING id`,
+          [newProposalId],
+        )
+      ).rows[0].id;
+    } catch (err) {
+      annotateSetup('replay-safety-migrations', err);
+    }
+  });
+
+  afterAll(async () => {
+    await pool.end();
+    admin = new Pool({ connectionString: ADMIN_DB_URL });
+    await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
+    await admin.end();
+  });
+
+  const stateOf = async (id: string) =>
+    (
+      await pool.query(
+        'SELECT booking_state, booked_at FROM executions WHERE id = $1', [id],
+      )
+    ).rows[0];
+
+  it('first application classified the historical rows from verifiable evidence', async () => {
+    expect((await stateOf(eHistCanonical)).booking_state).toBe('BOOKED');
+    expect((await stateOf(eHistLegacy)).booking_state).toBe('BOOKED_LEGACY');
+    expect((await stateOf(eHistUnknown)).booking_state).toBe('UNKNOWN');
+    expect((await stateOf(eNewLegit)).booking_state).toBeNull(); // pending booking
+  });
+
+  it('reapplying the FULL migration runner keeps the new pending booking in the repair queue', async () => {
+    // migrate.ts replays EVERY file on EVERY invocation — do exactly that.
+    await applyMigrations(pool, ALL_FILES);
+
+    // (4) The new legitimate execution is NOT quarantined: it stays
+    // unclassified (booking_state NULL) and remains in the pending-booking
+    // queue the repair runner consumes.
+    const st = await stateOf(eNewLegit);
+    expect(st.booking_state).toBeNull();
+    expect(st.booked_at).toBeNull();
+    const store = new PostgresExecutionStore(pool);
+    const pending = await store.listPendingBookings(100);
+    expect(pending.map((x) => x.id)).toContain(eNewLegit);
+
+    // (5) The historical quarantined executions remain unchanged.
+    expect((await stateOf(eHistUnknown)).booking_state).toBe('UNKNOWN');
+    expect((await stateOf(eHistUnknown)).booked_at).toBeNull();
+    expect((await stateOf(eHistCanonical)).booking_state).toBe('BOOKED');
+    expect((await stateOf(eHistLegacy)).booking_state).toBe('BOOKED_LEGACY');
+    // The whole quarantine is untouched.
+    const quarantine = await store.listBookingQuarantine(100);
+    expect(quarantine.map((x) => x.id)).toEqual([eHistUnknown]);
+  });
+
+  it('a SECOND replay is equally inert — the marker, not a wall clock, guards the classification', async () => {
+    await applyMigrations(pool, ALL_FILES);
+    await applyMigrations(pool, ALL_FILES);
+    expect((await stateOf(eNewLegit)).booking_state).toBeNull();
+    const store = new PostgresExecutionStore(pool);
+    expect((await store.listPendingBookings(100)).map((x) => x.id)).toContain(eNewLegit);
+    expect((await stateOf(eHistUnknown)).booking_state).toBe('UNKNOWN');
+  });
+
+  it('the durable marker exists exactly once — classification can never run twice', async () => {
+    const r = await pool.query(
+      `SELECT count(*)::int AS n FROM mb00a_migration_ledger
+        WHERE id = '016_mb00a_booking_classification'`,
+    );
+    expect(r.rows[0].n).toBe(1);
+  });
+});
+
 // ── canonical booking end-to-end: runner + PostgresFillBookkeeper ────────
 
 describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', () => {
@@ -584,8 +748,11 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
 
   it('books a confirmed BUY via the canonical bookkeeper and records evidence', async () => {
     const { exec } = await seedUnbooked('R-mint-buy', 'BUY');
+    // MB-00A acceptance A-03: tests explicitly enable isolated fixture
+    // execution — the default runner refuses to book (see the A-03 test).
     const runner = new ReconciliationRunner(
       executions, proposals, new StubReconciler(confirmed(0.05, 100, '100000000')), bookkeeper,
+      { bookingAuthorized: true },
     );
 
     const r: RunnerResult = await runner.runOnce();
@@ -637,6 +804,7 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
     const { exec } = await seedUnbooked('R-mint-buy', 'BUY');
     const runner = new ReconciliationRunner(
       executions, proposals, new StubReconciler(confirmed(0.05, 100, '100000000')), bookkeeper,
+      { bookingAuthorized: true },
     );
     await runner.runOnce();
 
@@ -670,6 +838,7 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
     const buy = await seedUnbooked('R-mint-sell', 'BUY');
     const runner = new ReconciliationRunner(
       executions, proposals, new StubReconciler(confirmed(0.05, 100, '100000000')), bookkeeper,
+      { bookingAuthorized: true },
     );
     await runner.runOnce();
 
@@ -677,6 +846,7 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
     const sell = await seedUnbooked('R-mint-sell', 'SELL', 10_000);
     const sellRunner = new ReconciliationRunner(
       executions, proposals, new StubReconciler(confirmed(0.06, 100, '100000000')), bookkeeper,
+      { bookingAuthorized: true },
     );
     const r = await sellRunner.runOnce();
     expect(r.booked).toBe(1);
@@ -733,6 +903,7 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
 
     const runner = new ReconciliationRunner(
       executions, proposals, new StubReconciler(confirmed(0.05, 100, '100000000')), bookkeeper,
+      { bookingAuthorized: true },
     );
     const r = await runner.runOnce();
     expect(r.booked).toBe(0); // nothing newly booked — already in the ledger
@@ -759,6 +930,7 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
 
     const runner = new ReconciliationRunner(
       executions, proposals, new StubReconciler(confirmed(0.05, 100, '100000000')), bookkeeper,
+      { bookingAuthorized: true },
     );
     const r = await runner.runOnce();
     expect(r.scanned).toBe(0); // quarantined row invisible to every pass
@@ -778,6 +950,7 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
     const { exec } = await seedUnbooked('R-mint-fail', 'SELL', 10_000);
     const runner = new ReconciliationRunner(
       executions, proposals, new StubReconciler(confirmed(0.06, 100, '100000000')), bookkeeper,
+      { bookingAuthorized: true },
     );
     const r = await runner.runOnce();
     expect(r.bookingFailures).toBe(1);
@@ -788,5 +961,208 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
     expect(pending.map((x) => x.id)).toContain(exec.id); // stays queued, not lost
     expect((await pool.query('SELECT count(*)::int AS n FROM position_fills')).rows[0].n).toBe(0);
     expect((await pool.query('SELECT count(*)::int AS n FROM daily_pnl')).rows[0].n).toBe(0);
+  });
+
+  // ── A-02: markBooked replay semantics under a REAL server ─────────────
+
+  it('markBooked identical replay is idempotent — recorded evidence never moves (A-02)', async () => {
+    const { exec } = await seedUnbooked('R-mint-buy', 'BUY');
+    const evidence = {
+      filledAmountSol: '0.05',
+      filledTokenAmount: '100',
+      filledTokenAmountRaw: '100000000',
+      fillSide: 'BUY' as const,
+    };
+    const bookedAt = Date.now() - 1_000;
+    await executions.markBooked(exec.id, evidence, bookedAt);
+    const afterFirst = (await pool.query(
+      'SELECT booked_at, booking_state, filled_amount_sol, filled_token_amount, filled_token_amount_raw, fill_side FROM executions WHERE id = $1',
+      [exec.id],
+    )).rows[0];
+
+    await expect(executions.markBooked(exec.id, evidence, bookedAt)).resolves.toBeUndefined();
+    await expect(executions.markBooked(exec.id, evidence, Date.now())).resolves.toBeUndefined();
+
+    const afterReplay = (await pool.query(
+      'SELECT booked_at, booking_state, filled_amount_sol, filled_token_amount, filled_token_amount_raw, fill_side FROM executions WHERE id = $1',
+      [exec.id],
+    )).rows[0];
+    expect(afterReplay).toEqual(afterFirst); // byte-identical row state
+    expect(afterReplay.booking_state).toBe('BOOKED');
+    expect(afterReplay.filled_amount_sol).toBe('0.05');
+  });
+
+  it('markBooked contradictory replay rejects with a typed conflict, original evidence preserved (A-02)', async () => {
+    const { exec } = await seedUnbooked('R-mint-buy', 'BUY');
+    await executions.markBooked(
+      exec.id,
+      {
+        filledAmountSol: '0.05',
+        filledTokenAmount: '100',
+        filledTokenAmountRaw: '100000000',
+        fillSide: 'BUY',
+      },
+      Date.now() - 1_000,
+    );
+
+    await expect(
+      executions.markBooked(
+        exec.id,
+        { filledAmountSol: '0.99', filledTokenAmount: '999', fillSide: 'SELL' },
+        Date.now(),
+      ),
+    ).rejects.toThrow(BookingEvidenceConflictError);
+
+    const row = (await pool.query(
+      'SELECT booked_at, booking_state, filled_amount_sol, filled_token_amount, filled_token_amount_raw, fill_side FROM executions WHERE id = $1',
+      [exec.id],
+    )).rows[0];
+    // Original evidence preserved verbatim — nothing overwritten.
+    expect(row.filled_amount_sol).toBe('0.05');
+    expect(row.filled_token_amount).toBe('100');
+    expect(row.filled_token_amount_raw).toBe('100000000');
+    expect(row.fill_side).toBe('BUY');
+    expect(row.booking_state).toBe('BOOKED');
+  });
+
+  it('markBooked on a quarantined UNKNOWN row is a silent no-op even for contradictory evidence (A-02)', async () => {
+    const { exec } = await seedUnbooked('R-mint-buy', 'BUY');
+    await pool.query(`UPDATE executions SET booking_state = 'UNKNOWN' WHERE id = $1`, [exec.id]);
+
+    await expect(
+      executions.markBooked(
+        exec.id,
+        { filledAmountSol: '0.99', filledTokenAmount: '999', fillSide: 'SELL' },
+        Date.now(),
+      ),
+    ).resolves.toBeUndefined();
+
+    const row = (await pool.query(
+      'SELECT booking_state, booked_at, filled_amount_sol FROM executions WHERE id = $1',
+      [exec.id],
+    )).rows[0];
+    expect(row.booking_state).toBe('UNKNOWN');
+    expect(row.booked_at).toBeNull();
+    expect(row.filled_amount_sol).toBeNull();
+  });
+
+  it('concurrent identical markBooked replays serialize — evidence written exactly once (A-02)', async () => {
+    const { exec } = await seedUnbooked('R-mint-buy', 'BUY');
+    const evidence = {
+      filledAmountSol: '0.05',
+      filledTokenAmount: '100',
+      filledTokenAmountRaw: '100000000',
+      fillSide: 'BUY' as const,
+    };
+    await executions.markBooked(exec.id, evidence, Date.now());
+
+    // Five racing identical replays across pool connections: every one must
+    // resolve, and none may disturb the recorded evidence.
+    const replays = await Promise.all(
+      Array.from({ length: 5 }, () => executions.markBooked(exec.id, evidence, Date.now())),
+    );
+    for (const r of replays) expect(r).toBeUndefined();
+
+    const row = (await pool.query(
+      'SELECT booking_state, filled_amount_sol, filled_token_amount, filled_token_amount_raw, fill_side FROM executions WHERE id = $1',
+      [exec.id],
+    )).rows[0];
+    expect(row.booking_state).toBe('BOOKED');
+    expect(row.filled_amount_sol).toBe('0.05');
+    expect(row.filled_token_amount).toBe('100');
+    expect(row.filled_token_amount_raw).toBe('100000000');
+    expect(row.fill_side).toBe('BUY');
+  });
+
+  it('concurrent contradictory markBooked replays: exactly one wins, the loser gets the typed conflict (A-02)', async () => {
+    const { exec } = await seedUnbooked('R-mint-buy', 'BUY');
+    const a = {
+      filledAmountSol: '0.05',
+      filledTokenAmount: '100',
+      filledTokenAmountRaw: '100000000',
+      fillSide: 'BUY' as const,
+    };
+    const b = {
+      filledAmountSol: '0.99',
+      filledTokenAmount: '999',
+      filledTokenAmountRaw: '999000000',
+      fillSide: 'SELL' as const,
+    };
+
+    // Two racing claims on the same execution — the FOR UPDATE lock inside
+    // markBooked serializes them, so exactly one commits and the other
+    // observes committed evidence and rejects with the typed conflict.
+    const results = await Promise.allSettled([
+      executions.markBooked(exec.id, a, Date.now()),
+      executions.markBooked(exec.id, b, Date.now()),
+    ]);
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(BookingEvidenceConflictError);
+
+    // The stored evidence is exactly ONE of the two claims — never a mix,
+    // never both, never overwritten afterwards.
+    const row = (await pool.query(
+      'SELECT booking_state, filled_amount_sol, filled_token_amount, filled_token_amount_raw, fill_side FROM executions WHERE id = $1',
+      [exec.id],
+    )).rows[0];
+    expect(row.booking_state).toBe('BOOKED');
+    const isA = row.filled_amount_sol === '0.05' && row.filled_token_amount === '100' && row.fill_side === 'BUY';
+    const isB = row.filled_amount_sol === '0.99' && row.filled_token_amount === '999' && row.fill_side === 'SELL';
+    expect(isA !== isB).toBe(true); // exactly one claim owns the row
+
+    // The losing claim stays contradictory forever: a sequential replay of
+    // it now conflicts against the recorded evidence.
+    await expect(executions.markBooked(exec.id, isA ? b : a, Date.now())).rejects.toThrow(
+      BookingEvidenceConflictError,
+    );
+  });
+
+  // ── A-03: fail-closed booking authorization boundary, end to end ──────
+
+  it('default ReconciliationRunner refuses to book; only the explicitly authorized fixture books (A-03)', async () => {
+    const { exec } = await seedUnbooked('R-mint-buy', 'BUY');
+
+    // NO options — exactly how an unsupervised production instantiation
+    // would be constructed. Canonical accounting must be refused.
+    const unauthorized = new ReconciliationRunner(
+      executions, proposals, new StubReconciler(confirmed(0.05, 100, '100000000')), bookkeeper,
+    );
+    const r = await unauthorized.runOnce();
+    expect(r.scanned).toBe(1);
+    expect(r.booked).toBe(0);
+    expect(r.bookingUnauthorized).toBe(1);
+    expect(r.bookingFailures).toBe(0);
+
+    let row = (await pool.query(
+      'SELECT booked_at, booking_state, filled_amount_sol FROM executions WHERE id = $1',
+      [exec.id],
+    )).rows[0];
+    expect(row.booked_at).toBeNull(); // no booking evidence written
+    expect(row.booking_state).toBeNull();
+    expect(row.filled_amount_sol).toBeNull();
+    expect((await pool.query('SELECT count(*)::int AS n FROM position_fills')).rows[0].n).toBe(0);
+    expect((await pool.query('SELECT count(*)::int AS n FROM daily_pnl')).rows[0].n).toBe(0);
+    expect((await executions.listPendingBookings(10)).map((x) => x.id)).toContain(exec.id);
+
+    // The SAME fixture, explicitly authorized for isolated test execution,
+    // proceeds through the canonical bookkeeper.
+    const authorized = new ReconciliationRunner(
+      executions, proposals, new StubReconciler(confirmed(0.05, 100, '100000000')), bookkeeper,
+      { bookingAuthorized: true },
+    );
+    const r2 = await authorized.runOnce();
+    expect(r2.booked).toBe(1);
+    expect(r2.bookingUnauthorized).toBe(0);
+
+    row = (await pool.query(
+      'SELECT booked_at, booking_state, filled_amount_sol FROM executions WHERE id = $1',
+      [exec.id],
+    )).rows[0];
+    expect(row.booking_state).toBe('BOOKED');
+    expect(row.filled_amount_sol).toBe('0.05');
+    expect((await pool.query('SELECT count(*)::int AS n FROM position_fills')).rows[0].n).toBe(1);
   });
 });
