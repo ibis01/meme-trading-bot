@@ -213,6 +213,15 @@ export async function handleSell(
       };
     }
     sellPercentBps = Math.round(pct * 100);
+    // MB-00A (audit C4): the contract requires an integer 1..10000 — a
+    // percentage that rounds down to 0 bps (e.g. 0.004%) is malformed and
+    // rejected, never stored as 0 (zero is not a sizing instruction).
+    if (!Number.isInteger(sellPercentBps) || sellPercentBps < 1 || sellPercentBps > 10_000) {
+      return {
+        ok: false,
+        message: 'percent is too small to express in basis points (minimum 0.01%).',
+      };
+    }
   }
 
   const required = 'confirm';

@@ -144,7 +144,14 @@ export class PositionAwareBacktester {
       if (!signal) { equityCurveSol.push(equity); continue; }
       if (!hasKnownLiquidity(bar.liquidityUsd)) { equityCurveSol.push(equity); continue; }
 
-      const notional = Math.min(signal.proposedAmountSol, equity);
+      // MB-00A: BUY signals must carry explicit positive sizing — a signal
+      // without proposedAmountSol is unusable and is skipped, never sized as 0.
+      const proposed = signal.proposedAmountSol;
+      if (proposed === undefined || !Number.isFinite(proposed) || proposed <= 0) {
+        equityCurveSol.push(equity);
+        continue;
+      }
+      const notional = Math.min(proposed, equity);
       if (notional <= 0 || bar.priceUsd <= 0) { equityCurveSol.push(equity); continue; }
 
       position = {
