@@ -104,6 +104,11 @@ describeIf('MB-00A storage integrity (real PostgreSQL)', () => {
       pool = new Pool({ connectionString: TEST_DB_URL });
       proposals = new PostgresProposalStore(pool);
       executions = new PostgresExecutionStore(pool);
+      // The TEST_DATABASE_URL database may be EMPTY on a fresh CI runner:
+      // the create-test-db step only runs CREATE DATABASE. Apply the full
+      // migration set here (idempotent — every file is IF NOT EXISTS-based)
+      // so the contract suites never assume a pre-migrated database.
+      await applyMigrations(pool, ALL_FILES);
       await pool.query('SELECT 1'); // fail fast with an annotated error
     } catch (err) {
       annotateSetup('contract-suite-connect', err);
@@ -515,6 +520,9 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
       proposals = new PostgresProposalStore(pool);
       executions = new PostgresExecutionStore(pool);
       bookkeeper = new PostgresFillBookkeeper(pool);
+      // Idempotent: makes this describe independent of execution order and
+      // of any prior migration state in the test database.
+      await applyMigrations(pool, ALL_FILES);
       await pool.query('SELECT 1'); // fail fast with an annotated error
     } catch (err) {
       annotateSetup('runner-suite-connect', err);
