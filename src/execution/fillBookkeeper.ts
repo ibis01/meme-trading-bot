@@ -549,10 +549,31 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
         if (f.token_mint !== null && f.token_mint !== input.tokenMint) {
           conflicts.push({ field: 'tokenMint', existing: f.token_mint, incoming: input.tokenMint });
         }
-        if (f.accounting_date !== null && String(f.accounting_date) !== accountingDate) {
+        // MB-00B-R2 (B-08-R): accounting_date and executed_at describe the
+        // same event only when both sides were written on the same
+        // authoritative time basis. A CANONICAL fill was written by this
+        // bookkeeper from input.executedAt — which the BOOKING_TIMESTAMP_
+        // CONFLICT check pins to the execution row's submission time — so
+        // the comparison is a genuine integrity check (crash-window
+        // replays). A LEGACY/NULL-provenance fill carries the legacy confirm
+        // path's write time and its derived date — a different basis from
+        // the reconciliation input's submission time, explicitly uncertain
+        // under B-08-R (submission ≠ verified execution; the date without a
+        // verified time could sit either side of a UTC midnight). Comparing
+        // across bases would refuse legitimate legacy convergence, so the
+        // time fields bind only on CANONICAL provenance.
+        if (
+          f.booking_provenance === 'CANONICAL' &&
+          f.accounting_date !== null &&
+          String(f.accounting_date) !== accountingDate
+        ) {
           conflicts.push({ field: 'accountingDate', existing: String(f.accounting_date), incoming: accountingDate });
         }
-        if (f.executed_at !== null && f.executed_at.getTime() !== input.executedAt) {
+        if (
+          f.booking_provenance === 'CANONICAL' &&
+          f.executed_at !== null &&
+          f.executed_at.getTime() !== input.executedAt
+        ) {
           conflicts.push({
             field: 'executedAt',
             existing: String(f.executed_at.getTime()),
@@ -1194,10 +1215,22 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
       if (existingFill.tokenMint !== undefined && existingFill.tokenMint !== input.tokenMint) {
         conflicts.push({ field: 'tokenMint', existing: existingFill.tokenMint, incoming: input.tokenMint });
       }
-      if (existingFill.accountingDate !== undefined && existingFill.accountingDate !== accountingDate) {
+      // MB-00B-R2 (B-08-R): time-basis fields bind only on CANONICAL
+      // provenance — a legacy fill's executedAt/accountingDate were written
+      // on the legacy confirm path's clock, not the execution row's
+      // submission-time basis (see the Postgres bookkeeper for the full
+      // rationale).
+      if (
+        existingFill.bookingProvenance === 'CANONICAL' &&
+        existingFill.accountingDate !== undefined &&
+        existingFill.accountingDate !== accountingDate
+      ) {
         conflicts.push({ field: 'accountingDate', existing: existingFill.accountingDate, incoming: accountingDate });
       }
-      if (existingFill.executedAt !== input.executedAt) {
+      if (
+        existingFill.bookingProvenance === 'CANONICAL' &&
+        existingFill.executedAt !== input.executedAt
+      ) {
         conflicts.push({
           field: 'executedAt',
           existing: String(existingFill.executedAt),

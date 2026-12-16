@@ -242,11 +242,27 @@ export function defineProposalStoreContract(
   });
 }
 
+/**
+ * MB-00B-R2 (B-13): a canonical booking carries EVERY authoritative field —
+ * the store contract (and migration 019's database boundary) refuses partial
+ * canonical evidence, so the fixture mirrors exactly what the canonical
+ * bookkeeper writes (buildExecutionEvidence): BUY of 0.05 SOL trade
+ * consideration for 100 tokens (6 decimals → 100000000 base units), zero
+ * fee/rent, signed wallet delta.
+ */
 export const BOOKED_BUY_EVIDENCE: ExecutionFillEvidence = {
   filledAmountSol: '0.05',
   filledTokenAmount: '100',
   filledTokenAmountRaw: '100000000',
   fillSide: 'BUY',
+  filledLamports: '50000000',
+  feeLamports: '0',
+  tokenDecimals: 6,
+  considerationLamports: '50000000',
+  rentLamports: '0',
+  walletDeltaLamports: '-50000000',
+  otherFlowLamports: '0',
+  tokenDeltaRaw: '100000000',
 };
 
 export function defineExecutionStoreContract(

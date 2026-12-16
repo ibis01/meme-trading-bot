@@ -321,7 +321,14 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
     // booking must converge to LEDGER evidence instead of double-booking.
     const executions = new InMemoryExecutionStore();
     const proposals = new InMemoryProposalStore();
-    await executions.save(mkExec({ status: 'CONFIRMED' }));
+    // MB-00B-R2 (B-03-R/B-08-R): the ledger fill and the execution row are
+    // the SAME event — the fixture derives both timestamps from ONE value
+    // (the execution row's authoritative submission time), exactly what a
+    // production booking written from the execution row carries. Two
+    // independent Date.now() calls would make the CANONICAL-fill executedAt
+    // comparison flaky at millisecond boundaries.
+    const executedAt = Date.now();
+    await executions.save(mkExec({ status: 'CONFIRMED', executedAt }));
     await proposals.save(mkProp());
 
     const positions = new InMemoryPositionLedger();
@@ -336,7 +343,7 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
       otherAttributedNetFlowLamports: CONFIRMED_BUY.otherAttributedNetFlowLamports,
       tokenDeltaRaw: CONFIRMED_BUY.tokenDeltaRaw,
       tokenDecimals: CONFIRMED_BUY.tokenDecimals,
-      signature: 'sig_xyz', executedAt: Date.now(),
+      signature: 'sig_xyz', executedAt,
     });
 
     const runner = new ReconciliationRunner(
@@ -387,8 +394,11 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
 
     // The ORIGINAL fill exists in the ledger (unbooked row — the legacy
     // confirm-path shape whose convergence path a conflicting replay hits).
+    // MB-00B-R2 (B-03-R/B-08-R): one shared timestamp for the execution row
+    // and the ledger fill (same event, same authoritative basis).
     const positions = new InMemoryPositionLedger();
     const pnl = new InMemoryPnlStore();
+    const executedAt = (await executions.getByRequestId('sig:1'))!.executedAt;
     await positions.openExact({
       tokenMint: 'mint', tradeRequestId: 'sig:1',
       quantityRaw: CONFIRMED_BUY.tokenQuantityRaw,
@@ -399,7 +409,7 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
       otherAttributedNetFlowLamports: CONFIRMED_BUY.otherAttributedNetFlowLamports,
       tokenDeltaRaw: CONFIRMED_BUY.tokenDeltaRaw,
       tokenDecimals: CONFIRMED_BUY.tokenDecimals,
-      signature: 'sig_xyz', executedAt: Date.now(),
+      signature: 'sig_xyz', executedAt,
     });
 
     // A later reconciliation pass re-derives a DIFFERENT fill for the same

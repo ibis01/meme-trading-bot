@@ -1029,10 +1029,20 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
   it('markBooked identical replay is idempotent — recorded evidence never moves (A-02)', async () => {
     const { exec } = await seedUnbooked('R-mint-buy', 'BUY');
     const evidence = {
+      // MB-00B-R2 (B-13): complete canonical evidence — partial canonical
+      // evidence is refused at the database boundary (migration 019).
       filledAmountSol: '0.05',
       filledTokenAmount: '100',
       filledTokenAmountRaw: '100000000',
       fillSide: 'BUY' as const,
+      filledLamports: '50000000',
+      feeLamports: '0',
+      tokenDecimals: 6,
+      considerationLamports: '50000000',
+      rentLamports: '0',
+      walletDeltaLamports: '-50000000',
+      otherFlowLamports: '0',
+      tokenDeltaRaw: '100000000',
     };
     const bookedAt = Date.now() - 1_000;
     await executions.markBooked(exec.id, evidence, bookedAt);
@@ -1062,6 +1072,14 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
         filledTokenAmount: '100',
         filledTokenAmountRaw: '100000000',
         fillSide: 'BUY',
+        filledLamports: '50000000',
+        feeLamports: '0',
+        tokenDecimals: 6,
+        considerationLamports: '50000000',
+        rentLamports: '0',
+        walletDeltaLamports: '-50000000',
+        otherFlowLamports: '0',
+        tokenDeltaRaw: '100000000',
       },
       Date.now() - 1_000,
     );
@@ -1110,10 +1128,19 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
   it('concurrent identical markBooked replays serialize — evidence written exactly once (A-02)', async () => {
     const { exec } = await seedUnbooked('R-mint-buy', 'BUY');
     const evidence = {
+      // MB-00B-R2 (B-13): complete canonical evidence (database boundary).
       filledAmountSol: '0.05',
       filledTokenAmount: '100',
       filledTokenAmountRaw: '100000000',
       fillSide: 'BUY' as const,
+      filledLamports: '50000000',
+      feeLamports: '0',
+      tokenDecimals: 6,
+      considerationLamports: '50000000',
+      rentLamports: '0',
+      walletDeltaLamports: '-50000000',
+      otherFlowLamports: '0',
+      tokenDeltaRaw: '100000000',
     };
     await executions.markBooked(exec.id, evidence, Date.now());
 
@@ -1142,12 +1169,28 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
       filledTokenAmount: '100',
       filledTokenAmountRaw: '100000000',
       fillSide: 'BUY' as const,
+      filledLamports: '50000000',
+      feeLamports: '0',
+      tokenDecimals: 6,
+      considerationLamports: '50000000',
+      rentLamports: '0',
+      walletDeltaLamports: '-50000000',
+      otherFlowLamports: '0',
+      tokenDeltaRaw: '100000000',
     };
     const b = {
       filledAmountSol: '0.99',
       filledTokenAmount: '999',
       filledTokenAmountRaw: '999000000',
       fillSide: 'SELL' as const,
+      filledLamports: '99000000',
+      feeLamports: '5000',
+      tokenDecimals: 6,
+      considerationLamports: '99000000',
+      rentLamports: '0',
+      walletDeltaLamports: '98995000',
+      otherFlowLamports: '0',
+      tokenDeltaRaw: '-999000000',
     };
 
     // Two racing claims on the same execution — the FOR UPDATE lock inside

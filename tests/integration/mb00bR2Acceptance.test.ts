@@ -176,6 +176,24 @@ describeIf('MB-00B-R2 acceptance closure (real PostgreSQL)', () => {
     return { proposalId: original.proposalId, executionId, tradeRequestId: original.tradeRequestId };
   };
 
+  /**
+   * MB-00B-R2 (B-15 crash window): the fill is committed in the ledger but
+   * the execution row's booking stamp was lost — the exact pre-state the
+   * LEDGER convergence branch exists for. Clears ONLY the execution row's
+   * booking stamp (the fill itself is untouched).
+   */
+  const clearBookingStamp = async (executionId: string): Promise<void> => {
+    await pool.query(
+      `UPDATE executions SET booked_at = NULL, booking_state = NULL,
+         filled_amount_sol = NULL, filled_token_amount = NULL, filled_token_amount_raw = NULL,
+         fill_side = NULL, filled_lamports = NULL, fee_lamports = NULL, token_decimals = NULL,
+         consideration_lamports = NULL, rent_lamports = NULL, wallet_delta_lamports = NULL,
+         other_flow_lamports = NULL, token_delta_raw = NULL, verified_executed_at = NULL
+       WHERE id = $1`,
+      [executionId],
+    );
+  };
+
   // ── B-13: the DATABASE boundary refuses invalid direct SQL writes ──────
 
   describe('B-13 — database constraints enforce canonical records (direct SQL writes)', () => {
@@ -387,8 +405,12 @@ describeIf('MB-00B-R2 acceptance closure (real PostgreSQL)', () => {
         `UPDATE position_fills SET booking_provenance = 'LEGACY', wallet_delta_lamports = NULL, token_delta_raw = NULL WHERE execution_id = $1`,
         [s.executionId],
       );
-      const s2 = await seedSecondExecution(s, t);
-      const r = await bookkeeper.applyConfirmedFill(bookingFor(s2, { side: 'BUY', considerationLamports: '50000000', feeLamports: '5000', tokenQuantityRaw: '100000000', executedAt: t }));
+      // The replay arrives through the SAME execution row whose booking
+      // stamp was lost (the B-15 crash-window pre-state) — a second
+      // execution row with a different id would be a genuine executionId
+      // conflict (the R1-accepted fail-closed rule).
+      await clearBookingStamp(s.executionId);
+      const r = await bookkeeper.applyConfirmedFill(bookingFor(s, { side: 'BUY', considerationLamports: '50000000', feeLamports: '5000', tokenQuantityRaw: '100000000', executedAt: t }));
       expect(r.alreadyBooked).toBe(true);
       expect(r.evidence).toBe('LEDGER');
     });
@@ -398,8 +420,13 @@ describeIf('MB-00B-R2 acceptance closure (real PostgreSQL)', () => {
       const t = Date.UTC(2026, 11, 15, 12, 0, 0);
       const s = await seed('BUY', t);
       await bookkeeper.applyConfirmedFill(bookingFor(s, { side: 'BUY', considerationLamports: '50000000', feeLamports: '5000', tokenQuantityRaw: '100000000', executedAt: t }));
-      const s2 = await seedSecondExecution(s, t);
-      const r = await bookkeeper.applyConfirmedFill(bookingFor(s2, { side: 'BUY', considerationLamports: '50000000', feeLamports: '5000', tokenQuantityRaw: '100000000', executedAt: t }));
+      // The replay arrives through the SAME execution row whose booking
+      // stamp was lost (the B-15 crash-window pre-state): the fill is in the
+      // ledger, the execution row is unbooked again. A second execution row
+      // with a different id would contradict the fill's execution_id — the
+      // R1-accepted typed conflict — not an identical replay.
+      await clearBookingStamp(s.executionId);
+      const r = await bookkeeper.applyConfirmedFill(bookingFor(s, { side: 'BUY', considerationLamports: '50000000', feeLamports: '5000', tokenQuantityRaw: '100000000', executedAt: t }));
       expect(r.alreadyBooked).toBe(true);
       expect(r.evidence).toBe('LEDGER');
       const pos = await pool.query(`SELECT quantity_raw FROM positions WHERE token_mint = $1`, [MINT]);
@@ -476,10 +503,25 @@ describeIf('MB-00B-R2 acceptance closure (real PostgreSQL)', () => {
       const status = await pnl.getDayAccountingStatus(date);
       expect(status.state).toBe('RECORDED_COMPLETE');
       expect(status.fillSums?.grossProceedsLamports).toBe(42_000_000n);
-      expect(status.fillSums?.netRealizedLamports).toBe(9_991_000n);
+      // Basis: BUY 100000000 tokens, consideration 50000000 + fee 5000
+      // capitalized → 50005000; SELL 60% allocates 30003000; proceeds
+      // 42000000 → GROSS realized 11997000; net = gross − 5000 fee
+      // = 11992000 (identical to the accepted MB-00B scenario in
+      // mb00bExactAccounting.test.ts — no rent in THIS fixture, unlike the
+      // golden fixture whose inputs carry rent).
+      expect(status.fillSums?.netRealizedLamports).toBe(11_992_000n);
 
-      // Tamper the day row → INCOMPLETE (the repair/gate signal).
-      await pool.query(`UPDATE daily_pnl SET net_realized_lamports = net_realized_lamports + 1 WHERE date = $1`, [date]);
+      // MB-00B-R2 (B-13): the day row's financial definition is bound at the
+      // database boundary — the definitional tamper cannot even be written.
+      await expect(
+        pool.query(`UPDATE daily_pnl SET net_realized_lamports = net_realized_lamports + 1 WHERE date = $1`, [date]),
+      ).rejects.toMatchObject({ code: '23514' });
+      // Tamper an UNBOUND aggregate column (gross proceeds) → the probe
+      // still detects the corrupted day (INCOMPLETE — the repair/gate
+      // signal). The database constraint and the probe are independent
+      // layers: the constraint makes the definition unwritable, the probe
+      // reconciles the day row against its booked inputs.
+      await pool.query(`UPDATE daily_pnl SET gross_proceeds_lamports = gross_proceeds_lamports + 1_000_000 WHERE date = $1`, [date]);
       expect((await pnl.getDayAccountingStatus(date)).state).toBe('INCOMPLETE');
     });
 

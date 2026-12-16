@@ -22,8 +22,9 @@
 --   • TOKEN DIRECTION binds on canonical rows: BUY deltas positive, SELL
 --     deltas negative, and the booked quantity is exactly |delta|;
 --   • daily_pnl binds the financial definition net = gross realized − fees;
---   • executions with a canonical booking (booked_at + booking_state
---     BOOKED) must carry complete fill evidence.
+--   • executions fill evidence is ALL-OR-NOTHING: a row carries either no
+--     canonical evidence (the explicit historical shape) or every
+--     authoritative field (partial canonical evidence is unwritable).
 -- LEGACY rows keep their nullable historical classification (they are the
 -- explicit historical classes; their exact amounts were never derivable and
 -- are never guessed). Constraints are written so they validate cleanly on
@@ -223,16 +224,39 @@ ALTER TABLE position_fills
     )
   );
 
--- ── (6) executions: canonical bookings carry complete evidence (B-13) ──
--- Scoped to booking_state = 'BOOKED' (the canonical bookkeeper's own
--- bookings); rows classified BOOKED_LEGACY or unclassified historical rows
--- keep their explicit legacy classification (nullable evidence, never
--- guessed).
+-- ── (6) executions: canonical fill evidence is ALL-OR-NOTHING (B-13) ──
+-- A row carries either NO canonical fill evidence at all (the explicit
+-- historical/legacy shape — the amounts were never derivable and are never
+-- guessed) or ALL of it (canonical completeness). PARTIAL evidence is
+-- unwritable at the database boundary: an incomplete canonical claim cannot
+-- corrupt the accounting, and a complete record cannot be stripped field by
+-- field.
+--
+-- The binding deliberately does NOT key on booking_state='BOOKED': migration
+-- 016's one-time historical classification legitimately stamps booked rows
+-- WITHOUT evidence (the old bookkeeper wrote only booked_at), and migration
+-- 017/018 added the evidence columns without backfilling them. Keying on
+-- BOOKED would make this migration fail on databases carrying those
+-- historical rows — violating the accepted MB-00A A-01 replay-safety
+-- contract (re-applying the FULL migration runner must stay inert). NOT
+-- VALID keeps that guarantee: the constraint binds EVERY INSERT/UPDATE from
+-- the moment it exists (a partial-evidence write is refused with 23514)
+-- while pre-existing rows are never re-scanned and replays stay inert.
 ALTER TABLE executions DROP CONSTRAINT IF EXISTS executions_canonical_booking_complete_check;
 ALTER TABLE executions
   ADD CONSTRAINT executions_canonical_booking_complete_check CHECK (
-    booked_at IS NULL
-    OR booking_state IS DISTINCT FROM 'BOOKED'
+    (
+      fill_side IS NULL
+      AND filled_token_amount_raw IS NULL
+      AND filled_lamports IS NULL
+      AND fee_lamports IS NULL
+      AND token_decimals IS NULL
+      AND consideration_lamports IS NULL
+      AND rent_lamports IS NULL
+      AND wallet_delta_lamports IS NULL
+      AND other_flow_lamports IS NULL
+      AND token_delta_raw IS NULL
+    )
     OR (
       fill_side IN ('BUY','SELL')
       AND filled_token_amount_raw IS NOT NULL
@@ -245,7 +269,7 @@ ALTER TABLE executions
       AND other_flow_lamports IS NOT NULL
       AND token_delta_raw IS NOT NULL
     )
-  );
+  ) NOT VALID;
 
 -- ── (7) ONE-TIME ledger marker (guarded, replay-safe) ──
 DO $mb00b_r2_marker$

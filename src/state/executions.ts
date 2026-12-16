@@ -872,17 +872,22 @@ export class PostgresFailedTxExpenseStore implements FailedTxExpenseStore {
   async recordFailedTxExpense(rec: FailedTxExpenseRecord): Promise<void> {
     // MB-00B-R2 (B-14): the immutable expense row AND the day's expense
     // aggregate are written in ONE transaction — the accounting day and the
-    // expense ledger can never disagree.
+    // expense ledger can never disagree. Idempotent by tx signature (the
+    // interface contract, mirrored from the in-memory store): the day
+    // aggregate moves ONLY when the expense row was actually inserted — a
+    // re-observed failure (duplicate signature) writes nothing, so a replay
+    // can never double-count the day's expense.
     const client = await this.pool.connect();
     let finished = false;
     try {
       await client.query('BEGIN');
-      await client.query(
+      const inserted = await client.query(
         `INSERT INTO failed_transaction_expenses
            (execution_id, proposal_id, trade_request_id, tx_signature,
             fee_lamports, verified_at, accounting_date)
          VALUES ($1, $2, $3, $4, $5, to_timestamp($6/1000.0), $7::date)
-         ON CONFLICT (tx_signature) DO NOTHING`,
+         ON CONFLICT (tx_signature) DO NOTHING
+         RETURNING id`,
         [
           rec.executionId,
           rec.proposalId,
@@ -893,14 +898,16 @@ export class PostgresFailedTxExpenseStore implements FailedTxExpenseStore {
           rec.accountingDate,
         ],
       );
-      await client.query(
-        `INSERT INTO daily_pnl (date, failed_tx_fees_lamports)
-         VALUES ($1::date, $2)
-         ON CONFLICT (date)
-         DO UPDATE SET failed_tx_fees_lamports = daily_pnl.failed_tx_fees_lamports + $2,
-                       updated_at = NOW()`,
-        [rec.accountingDate, BigInt(rec.feeLamports).toString()],
-      );
+      if (inserted.rowCount === 1) {
+        await client.query(
+          `INSERT INTO daily_pnl (date, failed_tx_fees_lamports)
+           VALUES ($1::date, $2)
+           ON CONFLICT (date)
+           DO UPDATE SET failed_tx_fees_lamports = daily_pnl.failed_tx_fees_lamports + $2,
+                         updated_at = NOW()`,
+          [rec.accountingDate, BigInt(rec.feeLamports).toString()],
+        );
+      }
       await client.query('COMMIT');
       finished = true;
     } finally {
