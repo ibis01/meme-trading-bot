@@ -7,6 +7,7 @@ import { ExecutionStore, StoredExecution } from '../state/executions';
 import { PnlStore } from '../state/dailyPnl';
 import { IdempotencyService } from '../infra/idempotency';
 import { ExecutionProvider } from './types';
+import { FillBookkeeper, FillBookingInput } from './fillBookkeeper';
 import { logger } from '../utils/logger';
 
 export interface TradeExecutorDeps {
@@ -18,6 +19,12 @@ export interface TradeExecutorDeps {
   idempotency: IdempotencyService;
   provider: ExecutionProvider;
   pnl: PnlStore;
+  /**
+   * MB-00B: THE canonical fill bookkeeper — the immediate confirm path
+   * books through the SAME accounting engine as the reconciliation runner
+   * (one atomic transaction, identity binding, exact integers).
+   */
+  bookkeeper: FillBookkeeper;
 }
 
 export type ExecuteResult =
@@ -145,9 +152,21 @@ export class TradeExecutor {
       // pre-submit rejection (safe to retry later, unlike a fill with no
       // position on record).
       let sellTokenAmount: number | undefined;
+      let sellTokenAmountRaw: string | undefined;
       if (proposal.proposal.side === 'SELL') {
-        const held = await this.deps.positions.get(proposal.proposal.tokenMint);
-        if (!held || held.quantity <= 0) {
+        // MB-00B: sizing is computed from the AUTHORITATIVE exact position
+        // (integer base units) by exact bps arithmetic — floor, never
+        // oversell. A position whose units cannot be established
+        // (LEGACY_AMBIGUOUS) refuses to trade rather than being sized from
+        // a float of unknown unit.
+        const exactPosition = await this.deps.positions.getExact(
+          proposal.proposal.tokenMint,
+        );
+        if (
+          !exactPosition ||
+          exactPosition.costBasisState !== 'EXACT' ||
+          BigInt(exactPosition.quantityRaw) <= 0n
+        ) {
           await this.deps.idempotency.release(
             this.execKey(proposal.tradeRequestId),
           );
@@ -156,10 +175,16 @@ export class TradeExecutor {
               event: 'SELL_NO_POSITION',
               tradeRequestId: proposal.tradeRequestId,
               tokenMint: proposal.proposal.tokenMint,
+              ambiguous: exactPosition ? exactPosition.costBasisState : null,
             },
-            'Sell rejected — no open position on record',
+            'Sell rejected — no open position on record (or units ambiguous)',
           );
-          return { kind: 'REJECTED', reason: 'NO_OPEN_POSITION' };
+          return {
+            kind: 'REJECTED',
+            reason: exactPosition && exactPosition.costBasisState !== 'EXACT'
+              ? 'POSITION_UNITS_AMBIGUOUS'
+              : 'NO_OPEN_POSITION',
+          };
         }
         // MB-00A (audit C4): fail closed. The sizing contract guarantees an
         // integer 1..10000 sellPercentBps on every SELL proposal; a missing
@@ -181,7 +206,14 @@ export class TradeExecutor {
           );
           return { kind: 'REJECTED', reason: 'INVALID_SELL_PERCENT_BPS' };
         }
-        sellTokenAmount = held.quantity * (pct / 10_000);
+        const heldRaw = BigInt(exactPosition.quantityRaw);
+        sellTokenAmountRaw = ((heldRaw * BigInt(pct)) / 10_000n).toString();
+        // Display float for the legacy provider interface (derived, exact
+        // raw remains authoritative via tokenAmountRaw).
+        sellTokenAmount =
+          Number(exactPosition.quantityRaw) > Number.MAX_SAFE_INTEGER
+            ? undefined
+            : Number(sellTokenAmountRaw) / 10 ** exactPosition.tokenDecimals;
       }
 
       // Stage 5: provider safety gate (Rule 34)
@@ -204,6 +236,9 @@ export class TradeExecutor {
             ? proposal.proposal.amountSol
             : undefined,
         tokenAmount: sellTokenAmount,
+        // MB-00B: EXACT integer base units when the position is EXACT —
+        // providers must prefer this over the float tokenAmount.
+        tokenAmountRaw: sellTokenAmountRaw,
         maxSlippageBps: proposal.proposal.expectedSlippageBps,
         maxPriceImpactBps: proposal.proposal.expectedPriceImpactBps,
         quoteFetchedAt: proposal.proposal.quoteFetchedAt,
@@ -243,7 +278,7 @@ export class TradeExecutor {
 
       if (outcome.status === 'CONFIRMED') {
         await this.deps.proposals.updateStatus(proposal.id, 'EXECUTED');
-        await this.bookConfirmedFill(proposal, outcome);
+        await this.bookConfirmedFill(proposal, stored, outcome);
         logger.info(
           {
             event: 'EXECUTION_CONFIRMED',
@@ -346,61 +381,102 @@ export class TradeExecutor {
     }
   }
 
+  /**
+   * MB-00B: the confirm path books through THE canonical FillBookkeeper —
+   * the same atomic, identity-bound, exact-integer accounting engine the
+   * reconciliation runner uses. There is no competing ledger write anymore.
+   *
+   * Failure model: a booking failure (including a CONFIRMED outcome without
+   * exact amounts — never booked from floats) leaves the execution
+   * CONFIRMED-but-unbooked: the persistent repair queue. Nothing is
+   * clamped, nothing is fabricated.
+   */
   private async bookConfirmedFill(
     proposal: StoredProposal,
+    execution: StoredExecution,
     outcome: {
-      filledAmountSol: number;
-      filledTokenAmount: number;
       txSignature: string;
+      considerationLamports?: string;
+      feeLamports?: string;
+      rentLamports?: string;
+      filledLamports?: string;
+      tokenQuantityRaw?: string;
+      tokenDecimals?: number;
+      status: string;
     },
   ): Promise<void> {
     try {
-      const tokens = outcome.filledTokenAmount;
-      const sol = outcome.filledAmountSol;
-      if (!(tokens > 0) || !(sol > 0)) {
+      if (
+        outcome.considerationLamports === undefined ||
+        outcome.feeLamports === undefined ||
+        outcome.rentLamports === undefined ||
+        outcome.tokenQuantityRaw === undefined ||
+        outcome.tokenDecimals === undefined ||
+        BigInt(outcome.considerationLamports) <= 0n ||
+        BigInt(outcome.tokenQuantityRaw) <= 0n
+      ) {
+        // Fail-closed: a CONFIRMED fill without exact amounts cannot be
+        // booked — it stays in the repair queue instead of a fabricated
+        // position.
         throw new Error(
-          `UNUSABLE_FILL_AMOUNTS(tokens=${tokens}, sol=${sol}) — refusing to book a fabricated position`,
+          'UNUSABLE_FILL_AMOUNTS(exact amounts missing) — refusing to book a fabricated position',
         );
       }
 
-      if (proposal.proposal.side === 'BUY') {
-        await this.deps.positions.open({
-          tokenMint: proposal.proposal.tokenMint,
-          tradeRequestId: proposal.tradeRequestId,
-          quantity: tokens,
-          priceSol: sol / tokens,
-          signature: outcome.txSignature,
-        });
-      } else {
-        const held = await this.deps.positions.get(proposal.proposal.tokenMint);
-        if (!held || held.quantity <= 0) {
-          logger.warn(
-            {
-              event: 'SELL_WITHOUT_POSITION',
-              tradeRequestId: proposal.tradeRequestId,
-            },
-            'Sell filled but no position was on record',
-          );
-          return;
+      // Total wallet SOL delta magnitude: providers with a NON-ZERO (signed)
+      // rent effect MUST supply it; rent-zero providers (paper) may derive
+      // it exactly as consideration + fee.
+      const filledLamports =
+        outcome.filledLamports ??
+        (
+          BigInt(outcome.considerationLamports) +
+          BigInt(outcome.feeLamports)
+        ).toString();
+
+      const booking: FillBookingInput = {
+        executionId: execution.id,
+        proposalId: proposal.id,
+        tradeRequestId: proposal.tradeRequestId,
+        tokenMint: proposal.proposal.tokenMint,
+        side: proposal.proposal.side,
+        considerationLamports: outcome.considerationLamports,
+        feeLamports: outcome.feeLamports,
+        rentLamports: outcome.rentLamports,
+        filledLamports,
+        tokenQuantityRaw: outcome.tokenQuantityRaw,
+        tokenDecimals: outcome.tokenDecimals,
+        txSignature: outcome.txSignature || execution.txSignature,
+        executedAt: execution.executedAt,
+      };
+
+      const applied = await this.deps.bookkeeper.applyConfirmedFill(booking);
+      if (applied.alreadyBooked) {
+        // MB-00A evidence convergence: a pre-existing position_fills row
+        // (legacy confirm path) classifies as BOOKED_LEGACY — no timestamp
+        // is fabricated. A canonical booking is already on the row.
+        if (applied.evidence === 'LEDGER') {
+          await this.deps.executions.markLegacyBooked(execution.id);
         }
-        const qty = Math.min(tokens, held.quantity);
-        const closeResult = await this.deps.positions.close({
-          tokenMint: proposal.proposal.tokenMint,
-          tradeRequestId: proposal.tradeRequestId,
-          quantity: qty,
-          priceSol: sol / qty,
-          signature: outcome.txSignature,
-        });
-        await this.deps.pnl.addSol(closeResult.realizedPnlSol);
         logger.info(
           {
-            event: 'PNL_RECORDED',
+            event: 'BOOKING_IDEMPOTENT_SKIP',
             tradeRequestId: proposal.tradeRequestId,
-            realizedSol: closeResult.realizedPnlSol,
+            evidence: applied.evidence,
           },
-          'Realized PnL recorded',
+          'Fill already booked — idempotent re-run, nothing double-counted',
         );
+        return;
       }
+      logger.info(
+        {
+          event: 'FILL_BOOKED',
+          tradeRequestId: proposal.tradeRequestId,
+          side: proposal.proposal.side,
+          considerationLamports: booking.considerationLamports,
+          tokenQuantityRaw: booking.tokenQuantityRaw,
+        },
+        'Confirmed fill booked via canonical bookkeeper (exact accounting)',
+      );
     } catch (err) {
       logger.error(
         {
@@ -408,7 +484,7 @@ export class TradeExecutor {
           tradeRequestId: proposal.tradeRequestId,
           err,
         },
-        'Failed to reconcile position/PnL — gate will be stale until corrected',
+        'Booking failed — execution stays CONFIRMED-but-unbooked (persistent repair queue; new BUYs blocked until drained)',
       );
     }
   }
