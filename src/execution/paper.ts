@@ -177,6 +177,10 @@ export class PaperExecutionProvider implements ExecutionProvider {
         // MB-00B-R1 (B-04): signed token delta — a BUY receives tokens.
         tokenDeltaRaw: raw.toString(),
         tokenDecimals: decimals,
+        // MB-00B-R2 (B-08-R): the simulation IS the authoritative chain for
+        // paper mode — its execution time is chain-verified by construction,
+        // so paper bookings never carry accounting-date uncertainty.
+        verifiedExecutedAtMs: Date.now(),
       };
     }
 
@@ -239,6 +243,9 @@ export class PaperExecutionProvider implements ExecutionProvider {
       // MB-00B-R1 (B-04): signed token delta — a SELL pays out tokens.
       tokenDeltaRaw: (-soldRaw).toString(),
       tokenDecimals: decimals,
+      // MB-00B-R2 (B-08-R): the simulation IS the authoritative chain for
+      // paper mode — its execution time is chain-verified by construction.
+      verifiedExecutedAtMs: Date.now(),
     };
   }
 }

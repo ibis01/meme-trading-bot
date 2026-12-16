@@ -18,6 +18,15 @@ import { exactLamportsFromDisplay } from '../financial/exact';
  * sanity limits still applied) so a paused/emergency bot can still flatten.
  * The daily-loss limit switches the engine into FLATTEN mode: no new buys,
  * sells allowed.
+ *
+ * MB-00B-R2 (B-09-R) — corrected exit claim: the kill switch and the entry
+ * gates are side-aware so POLICY can never trap an open position, but
+ * "exits can never be blocked" is NOT absolute: exits still depend on
+ * authoritative state reads (kill-switch store, position ledger, risk
+ * snapshot) and on the provider. Any of those failing fails the exit — the
+ * correct statement is: policy gates never BLOCK an exit by decision,
+ * while infrastructure failures can still FAIL one (fail closed, retried
+ * by the operator/monitor).
  */
 export function evaluateRisk(
   proposal: TradeProposal,
@@ -110,6 +119,10 @@ export function evaluateRisk(
     // (SUBMITTED/UNKNOWN outcome or CONFIRMED-but-unbooked repair row).
     // Risk-reducing EXITS are never blocked by this gate (flatten-mode
     // parity with the daily-loss gate). Missing state fails CLOSED.
+    //
+    // MB-00B-R2 (B-09-R): an empty repair queue is NOT complete financial
+    // state — the two additional gates below (accounting completeness and
+    // uncertain timing) protect the exposures the repair queue cannot see.
     if (snapshot.unresolvedAccountingCount === undefined) {
       return { allowed: false, reason: 'ACCOUNTING_GATE_UNAVAILABLE', evidence };
     }
@@ -118,6 +131,41 @@ export function evaluateRisk(
         allowed: false,
         reason: 'UNRESOLVED_ACCOUNTING_BLOCKED',
         evidence: { ...evidence, unresolvedAccountingCount: snapshot.unresolvedAccountingCount },
+      };
+    }
+
+    // MB-00B-R2 (B-11) — accounting completeness protection: the day's PnL
+    // must be VERIFIED (zero or complete) before new exposure is added.
+    // A day record that disagrees with its booked fills, a day whose exact
+    // amounts are unverifiable (LEGACY), or an unavailable probe all block
+    // new BUYs — unknown PnL is never treated as safe PnL.
+    if (snapshot.dayAccountingStatus === undefined) {
+      return { allowed: false, reason: 'ACCOUNTING_STATE_UNAVAILABLE', evidence };
+    }
+    if (
+      snapshot.dayAccountingStatus.state === 'INCOMPLETE' ||
+      snapshot.dayAccountingStatus.state === 'UNKNOWN'
+    ) {
+      return {
+        allowed: false,
+        reason: 'ACCOUNTING_INCOMPLETE',
+        evidence: { ...evidence, dayAccountingState: snapshot.dayAccountingStatus.state },
+      };
+    }
+
+    // MB-00B-R2 (B-08-R) — uncertain accounting timing: a SELL booked
+    // without chain-verified execution time inside the applicable risk
+    // period (today/yesterday) could straddle UTC midnight and conceal its
+    // loss from the daily-loss gate. New exposure waits until the timing
+    // uncertainty leaves the window (or verified chain time arrives).
+    if (snapshot.uncertainTimingCount === undefined) {
+      return { allowed: false, reason: 'ACCOUNTING_GATE_UNAVAILABLE', evidence };
+    }
+    if (snapshot.uncertainTimingCount > 0) {
+      return {
+        allowed: false,
+        reason: 'ACCOUNTING_TIMING_UNCERTAIN',
+        evidence: { ...evidence, uncertainTimingCount: snapshot.uncertainTimingCount },
       };
     }
 
