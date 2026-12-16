@@ -5,18 +5,30 @@ import {
 } from '../../src/execution/fillDerivation';
 
 /**
- * MB-00B-R1 — derivation-level evidence integrity regression suite:
+ * MB-00B-R2 — derivation-level evidence integrity regression suite
+ * (independent financial acceptance closure):
  *
- *   B-02 — authoritative SIGNED wallet-delta evidence and the signed balance
- *          equation (BUY/SELL, zero delta, negative delta, contradictions).
- *   B-04 — signed token delta preserved; direction validated before the
- *          absolute booked quantity is derived.
- *   B-05 — rent attribution from instruction + balance evidence (lifecycle,
- *          funding source, rent recipient, wallet attribution, rent vs
- *          trade vs other transfers); typed unresolved-evidence results.
- *   B-06 — missing / zero / malformed balance evidence are DISTINCT; zero
- *          substitution only with account-lifecycle evidence.
- *   B-10 — safe-integer boundary validation before any BigInt conversion.
+ *   B-02-R — consideration established from INDEPENDENT parsed-transfer
+ *            evidence; the signed wallet equation is a separate consistency
+ *            check; the global balance-conservation identity is restored.
+ *   B-04   — signed token delta preserved; direction validated before the
+ *            absolute booked quantity is derived (R1-accepted, unchanged).
+ *   B-05-R — rent attribution from instruction evidence ONLY (the
+ *            unique-deficit/unique-surplus heuristics are REMOVED); actual
+ *            rent components established independently; wrapped-SOL
+ *            principal distinguished from refundable rent; unexplained
+ *            account movements rejected.
+ *   B-06-R — token entries bound to account indexes, mint, owner, decimals
+ *            and lifecycle; zero substitution requires affirmative
+ *            lifecycle evidence; duplicate/malformed/inconsistent entries
+ *            rejected (false-acquisition regression included).
+ *   B-10   — safe-integer boundary validation before any BigInt conversion
+ *            (R1-accepted, unchanged).
+ *
+ * All fixtures are REALISTIC sanitized transaction structures: the trade
+ * SOL leg is evidenced by parsed System transfers (inner CPI), the balance
+ * arrays satisfy conservation exactly (Σpost − Σpre = −fee), and swap
+ * programs identify their accounts.
  */
 
 const SYSTEM_PROGRAM = '11111111111111111111111111111111';
@@ -31,6 +43,7 @@ const MINT = 'Mint11111111111111111111111111111111111111111';
 const UNRELATED = 'Unrelated11111111111111111111111111111111111';
 const EXTERNAL_FUNDER = 'ExtFunder1111111111111111111111111111111111';
 const TRANSFER_PEER = 'TransferPeer1111111111111111111111111111111';
+const TEMP_WSOL = 'TempWsol11111111111111111111111111111111111';
 
 const FEE = 5_000;
 const RENT = 2_039_280; // rent-exempt minimum for a token account
@@ -47,6 +60,9 @@ interface MockTokenEntry {
   pre: number | string | null; // null = verified account absence at that boundary
   post: number | string | null;
   mint?: string;
+  decimals?: number;
+  /** Explicit index for ALT-loaded accounts (not present in the static keys). */
+  accountIndex?: number;
 }
 
 interface MockTxSpec {
@@ -54,36 +70,53 @@ interface MockTxSpec {
   fee?: number;
   tokens?: MockTokenEntry[];
   instructions?: DerivableInstruction[];
+  /** CPI instructions — parsed System transfers inside them ARE evidence. */
+  innerInstructions?: DerivableInstruction[];
+  /** Simulate a versioned transaction's ALT-loaded addresses. */
+  loadedAddresses?: Array<string>;
 }
 
-function txEntry(e: MockTokenEntry, side: 'pre' | 'post') {
+function txEntry(e: MockTokenEntry, side: 'pre' | 'post', accounts: MockAccount[]) {
   const raw = e[side];
+  if (raw === null) return null;
+  const idx = e.accountIndex ?? accounts.findIndex((a) => a.address === e.address);
+  if (idx < 0) throw new Error(`fixture error: token account ${e.address} not in accountKeys`);
   return {
-    accountIndex: 0,
+    accountIndex: idx,
     mint: e.mint ?? MINT,
     owner: e.owner,
-    uiTokenAmount: { amount: raw === null ? undefined : String(raw) },
+    uiTokenAmount: {
+      amount: String(raw),
+      ...(e.decimals !== undefined ? { decimals: e.decimals } : {}),
+    },
   };
 }
 
 /**
  * Builds a DerivableTransaction. Token entries with `null` at a boundary are
- * OMITTED from that boundary's array (verified account absence — the RPC
- * lists only extant token accounts); the ARRAY itself always exists (missing
- * metadata is a distinct B-06 case tested separately).
+ * OMITTED from that boundary's array (the RPC lists only extant token
+ * accounts); the ARRAY itself always exists (missing metadata is a distinct
+ * B-06 case tested separately).
  */
 function mockTx(spec: MockTxSpec, over: Partial<DerivableTransaction['meta']> = {}): DerivableTransaction {
   const fee = spec.fee ?? FEE;
   const tokens = spec.tokens ?? [];
   const accounts = spec.accounts;
+  const pre = tokens.map((t) => txEntry(t, 'pre', accounts)).filter((t) => t !== null);
+  const post = tokens.map((t) => txEntry(t, 'post', accounts)).filter((t) => t !== null);
+  const loaded = spec.loadedAddresses;
   return {
     meta: {
       err: null,
       fee,
-      preBalances: accounts.map((a) => a.pre),
-      postBalances: accounts.map((a) => a.post),
-      preTokenBalances: tokens.map((t) => txEntry(t, 'pre')).filter((t) => t.uiTokenAmount.amount !== undefined),
-      postTokenBalances: tokens.map((t) => txEntry(t, 'post')).filter((t) => t.uiTokenAmount.amount !== undefined),
+      preBalances: [...accounts.map((a) => a.pre), ...(loaded ?? []).map(() => RENT)],
+      postBalances: [...accounts.map((a) => a.post), ...(loaded ?? []).map(() => RENT)],
+      preTokenBalances: pre,
+      postTokenBalances: post,
+      ...(spec.innerInstructions !== undefined ? { innerInstructions: spec.innerInstructions.map((i) => ({ instructions: [i] })) } : {}),
+      ...(loaded !== undefined
+        ? { loadedAddresses: { writable: loaded.map((a) => ({ pubkey: a })) } }
+        : {}),
       ...over,
     },
     transaction: {
@@ -92,10 +125,48 @@ function mockTx(spec: MockTxSpec, over: Partial<DerivableTransaction['meta']> = 
         ...(spec.instructions !== undefined ? { instructions: spec.instructions } : {}),
       },
     },
+  } as DerivableTransaction;
+}
+
+function parsedSwap(extra: string[] = []): DerivableInstruction {
+  return { programId: SWAP_PROGRAM, accounts: [WALLET, POOL, ATA, ...extra] };
+}
+
+function parsedTransfer(from: string, to: string, lamports: number): DerivableInstruction {
+  return {
+    programId: SYSTEM_PROGRAM,
+    parsed: { type: 'transfer', info: { source: from, destination: to, lamports } },
   };
 }
 
-/** Balance-solver: computes pool deltas so the fixture is economically exact. */
+function ataCreate(payer: string, ataAddress: string): DerivableInstruction {
+  // Raw ATA-program layout: [payer, associatedToken, owner, mint, ...].
+  return { programId: ATA_PROGRAM, accounts: [payer, ataAddress, payer, MINT] };
+}
+
+function systemCreateAccount(source: string, destination: string, lamports: number): DerivableInstruction {
+  return {
+    programId: SYSTEM_PROGRAM,
+    parsed: { type: 'createAccount', info: { source, destination, lamports } },
+  };
+}
+
+function closeAccount(account: string, destination: string): DerivableInstruction {
+  // Parsed SPL closeAccount.
+  return {
+    programId: TOKEN_PROGRAM,
+    parsed: { type: 'closeAccount', info: { account, destination, owner: WALLET } },
+  };
+}
+
+const BUY_OPTS = { walletAddress: WALLET, tokenMint: MINT, isBuy: true, decimals: 6 };
+const SELL_OPTS = { walletAddress: WALLET, tokenMint: MINT, isBuy: false, decimals: 6 };
+
+/**
+ * Realistic BUY: the trade SOL leg is a parsed inner System transfer
+ * wallet → pool (the pool GAINS the consideration — conservation exact),
+ * the pool is referenced by the swap program (trade account).
+ */
 function buySpec(opts: {
   consideration: number;
   rent?: number; // created token account rent funded by the wallet
@@ -103,29 +174,32 @@ function buySpec(opts: {
 }): MockTxSpec {
   const rent = opts.rent ?? 0;
   const walletPost = 1_000_000_000 - opts.consideration - FEE - rent;
-  const poolDelta = opts.consideration;
   const ata = opts.ataCreated === false
     ? { address: ATA, pre: RENT, post: RENT }
     : { address: ATA, pre: 0, post: rent };
   return {
     accounts: [
       { address: WALLET, pre: 1_000_000_000, post: walletPost },
-      { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 + poolDelta },
+      { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 + opts.consideration },
       ata,
     ],
     tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000 }],
     instructions: opts.ataCreated === false
       ? [parsedSwap()]
       : [parsedSwap(), ataCreate(WALLET, ATA)],
+    innerInstructions: [parsedTransfer(WALLET, POOL, opts.consideration)],
   };
 }
 
+/** Realistic SELL: the pool pays out via a parsed inner transfer. */
 function sellSpec(opts: {
   consideration: number;
   rentReleased?: number; // token account closed, rent released TO the wallet
   ataClosed?: boolean;
 }): MockTxSpec {
-  const release = opts.rentReleased ?? 0;
+  // A closed trade ATA releases its rent back to the wallet (closeAccount
+  // destination = wallet) — the balances must reflect that refund.
+  const release = opts.rentReleased ?? (opts.ataClosed === false ? 0 : RENT);
   const walletPost = 1_000_000_000 + opts.consideration - FEE + release;
   const closing = opts.ataClosed === false
     ? { address: ATA, pre: RENT, post: RENT }
@@ -142,48 +216,26 @@ function sellSpec(opts: {
     instructions: opts.ataClosed === false
       ? [parsedSwap()]
       : [parsedSwap(), closeAccount(ATA, WALLET)],
+    innerInstructions: [parsedTransfer(POOL, WALLET, opts.consideration)],
   };
 }
 
-function parsedSwap(): DerivableInstruction {
-  return {
-    programId: SWAP_PROGRAM,
-    accounts: [WALLET, POOL, ATA],
-  };
-}
+// ── B-02-R: independent consideration evidence + restored conservation ───
 
-function ataCreate(payer: string, ataAddress: string): DerivableInstruction {
-  // Raw ATA-program layout: [payer, associatedToken, owner, mint, ...].
-  return { programId: ATA_PROGRAM, accounts: [payer, ataAddress, payer, MINT] };
-}
-
-function closeAccount(account: string, destination: string): DerivableInstruction {
-  // Parsed SPL closeAccount.
-  return {
-    programId: TOKEN_PROGRAM,
-    parsed: { type: 'closeAccount', info: { account, destination, owner: WALLET } },
-  };
-}
-
-const BUY_OPTS = { walletAddress: WALLET, tokenMint: MINT, isBuy: true, decimals: 6 };
-const SELL_OPTS = { walletAddress: WALLET, tokenMint: MINT, isBuy: false, decimals: 6 };
-
-// ── B-02: signed balance equation and authoritative wallet delta ──────────
-
-describe('B-02 — authoritative signed wallet-delta evidence', () => {
-  it('BUY with wallet-funded ATA creation: rent excluded from consideration, signed delta preserved', () => {
+describe('B-02-R — independent economic verification of consideration', () => {
+  it('BUY with wallet-funded ATA creation: consideration from TRANSFER evidence, rent excluded, signed delta preserved', () => {
     const spec = buySpec({ consideration: 50_000_000, rent: RENT });
     const r = deriveExactFillFromTransaction(mockTx(spec), BUY_OPTS);
     expect(r.ok).toBe(true);
     if (!r.ok) return;
-    expect(r.considerationLamports).toBe('50000000');
+    expect(r.considerationLamports).toBe('50000000'); // the transfer amount — independent evidence
     expect(r.feeLamports).toBe('5000');
     expect(r.rentLamports).toBe('2039280'); // wallet-funded created rent (signed +)
     expect(r.walletDeltaLamports).toBe('-52044280'); // −C − fee − rent, SIGNED
     expect(r.otherAttributedNetFlowLamports).toBe('0');
-    // The signed balance equation holds EXACTLY:
+    // The signed balance equation holds EXACTLY (separate consistency check):
     expect(BigInt(r.walletDeltaLamports)).toBe(
-      -BigInt(r.considerationLamports) - BigInt(r.feeLamports) + BigInt(r.rentLamports) * 0n - BigInt(r.rentLamports) + 0n - BigInt(r.otherAttributedNetFlowLamports) * 0n,
+      -BigInt(r.considerationLamports) - BigInt(r.feeLamports) - BigInt(r.rentLamports) + BigInt(r.otherAttributedNetFlowLamports),
     );
   });
 
@@ -199,7 +251,6 @@ describe('B-02 — authoritative signed wallet-delta evidence', () => {
 
   it('a ZERO wallet delta is valid evidence when the equation verifies (no fabricated magnitude)', () => {
     // SELL consideration 5000, fee 2000, rent created 3000 → delta = 0.
-    // Pool pays 5000; wallet delta = 5000 − 5000 = 0 with fee 2000 + rent 3000.
     const accounts = [
       { address: WALLET, pre: 1_000_000_000, post: 1_000_000_000 }, // net zero
       { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 - 5000 },
@@ -210,6 +261,7 @@ describe('B-02 — authoritative signed wallet-delta evidence', () => {
       fee: 2000,
       tokens: [{ address: ATA, owner: WALLET, pre: 100_000_000, post: 0 }],
       instructions: [parsedSwap(), ataCreate(WALLET, ATA)],
+      innerInstructions: [parsedTransfer(POOL, WALLET, 5000)],
     });
     const r = deriveExactFillFromTransaction(tx, SELL_OPTS);
     expect(r.ok).toBe(true);
@@ -231,6 +283,7 @@ describe('B-02 — authoritative signed wallet-delta evidence', () => {
       accounts,
       tokens: [{ address: ATA, owner: WALLET, pre: 100_000_000, post: 0 }],
       instructions: [parsedSwap(), ataCreate(WALLET, ATA)],
+      innerInstructions: [parsedTransfer(POOL, WALLET, 10_000_000)],
     });
     const r = deriveExactFillFromTransaction(tx, SELL_OPTS);
     expect(r.ok).toBe(true);
@@ -240,12 +293,59 @@ describe('B-02 — authoritative signed wallet-delta evidence', () => {
     expect(r.rentLamports).toBe('12000000');
   });
 
-  it('a fabricated wallet delta contradicts the equation at booking time (the bookkeeper rejects it)', async () => {
-    // The derivation always derives FROM the real delta — a fabricated one
-    // can only enter through the booking input, where the canonical
-    // bookkeeper validates the equation (covered by the booking-contract
-    // suite, BOOKING_WALLET_DELTA_CONFLICT). Here we prove the derivation
-    // output and the equation agree for both sides.
+  it('RESTORED integrity check: balance arrays violating conservation (Σpost − Σpre ≠ −fee) are refused', () => {
+    // The route "loses" the consideration from thin air — structurally
+    // impossible evidence, rejected BEFORE any amount is derived.
+    const spec = buySpec({ consideration: 50_000_000, rent: RENT });
+    const tx = mockTx(spec);
+    // Pool post balance loses its +C gain (the wallet's SOL vanishes).
+    (tx.meta as { postBalances: number[] }).postBalances[1] = 500_000_000_000;
+    const r = deriveExactFillFromTransaction(tx, BUY_OPTS);
+    expect(r.ok).toBe(false);
+    expect((r as { error: string }).error).toBe('VERIFY_BALANCES_INCONSISTENT');
+  });
+
+  it('NO transfer evidence for the trade SOL leg → typed CONSIDERATION_EVIDENCE_UNRESOLVED (the equation alone is never sufficient)', () => {
+    // Every account movement IS explained (the pool's SOL came from a
+    // third-party peer, not the wallet) — but no transfer corroborates a
+    // WALLET trade leg, so the consideration cannot be established from
+    // independent evidence (B-02-R). The wallet equation alone is never
+    // sufficient.
+    const spec: MockTxSpec = {
+      accounts: [
+        { address: WALLET, pre: 1_000_000_000, post: 1_000_000_000 - FEE - RENT },
+        { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 + 50_000_000 },
+        { address: ATA, pre: 0, post: RENT }, // wallet-funded ATA
+        { address: TRANSFER_PEER, pre: 2_000_000_000, post: 2_000_000_000 - 50_000_000 },
+      ],
+      tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000 }],
+      instructions: [parsedSwap(), ataCreate(WALLET, ATA)],
+      innerInstructions: [parsedTransfer(TRANSFER_PEER, POOL, 50_000_000)], // NOT wallet-side
+    };
+    const r = deriveExactFillFromTransaction(mockTx(spec), BUY_OPTS);
+    expect(r.ok).toBe(false);
+    expect((r as { error: string }).error).toBe('CONSIDERATION_EVIDENCE_UNRESOLVED');
+  });
+
+  it('transfer evidence contradicting the trade direction → CONSIDERATION_DIRECTION_CONFLICT', () => {
+    // A "SELL" whose transfer evidence shows the wallet PAYING the pool —
+    // structurally valid, economically contradictory.
+    const spec: MockTxSpec = {
+      accounts: [
+        { address: WALLET, pre: 1_000_000_000, post: 1_000_000_000 - 42_000_000 - FEE },
+        { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 + 42_000_000 },
+        { address: ATA, pre: RENT, post: RENT },
+      ],
+      tokens: [{ address: ATA, owner: WALLET, pre: 190_000_000, post: 100_000_000 }], // SELL token direction
+      instructions: [parsedSwap()],
+      innerInstructions: [parsedTransfer(WALLET, POOL, 42_000_000)], // wallet PAYS on a "SELL"
+    };
+    const r = deriveExactFillFromTransaction(mockTx(spec), SELL_OPTS);
+    expect(r.ok).toBe(false);
+    expect((r as { error: string }).error).toBe('CONSIDERATION_DIRECTION_CONFLICT');
+  });
+
+  it('derivation output and the signed equation agree for both sides (the bookkeeper re-validates)', () => {
     for (const [spec, opts, side] of [
       [buySpec({ consideration: 30_000_000, rent: RENT }), BUY_OPTS, 'BUY'],
       [sellSpec({ consideration: 40_000_000, rentReleased: RENT }), SELL_OPTS, 'SELL'],
@@ -294,6 +394,7 @@ describe('B-04 — token movement direction', () => {
       accounts,
       tokens: [{ address: ATA, owner: WALLET, pre: 50_000_000, post: 150_000_000 }], // +100M on a "SELL"
       instructions: [parsedSwap()],
+      innerInstructions: [parsedTransfer(POOL, WALLET, 42_000_000)],
     });
     const r = deriveExactFillFromTransaction(tx, SELL_OPTS);
     expect(r.ok).toBe(false);
@@ -310,6 +411,7 @@ describe('B-04 — token movement direction', () => {
       accounts,
       tokens: [{ address: ATA, owner: WALLET, pre: 100_000_000, post: 10_000_000 }], // negative on a BUY
       instructions: [parsedSwap()],
+      innerInstructions: [parsedTransfer(WALLET, POOL, 50_000_000)],
     });
     const r = deriveExactFillFromTransaction(tx, BUY_OPTS);
     expect(r.ok).toBe(false);
@@ -326,6 +428,7 @@ describe('B-04 — token movement direction', () => {
       accounts,
       tokens: [{ address: ATA, owner: WALLET, pre: 100_000_000, post: 100_000_000 }],
       instructions: [parsedSwap()],
+      innerInstructions: [],
     });
     const r = deriveExactFillFromTransaction(tx, BUY_OPTS);
     expect(r.ok).toBe(false);
@@ -333,9 +436,9 @@ describe('B-04 — token movement direction', () => {
   });
 });
 
-// ── B-05: rent attribution ────────────────────────────────────────────────
+// ── B-05-R: rent attribution from instruction evidence ONLY ──────────────
 
-describe('B-05 — rent attribution from instruction and balance evidence', () => {
+describe('B-05-R — rent attribution (heuristics removed)', () => {
   it('wallet-funded token account creation attributes the rent to the WALLET', () => {
     const spec = buySpec({ consideration: 50_000_000, rent: RENT });
     const r = deriveExactFillFromTransaction(mockTx(spec), BUY_OPTS);
@@ -354,14 +457,46 @@ describe('B-05 — rent attribution from instruction and balance evidence', () =
     expect(r.considerationLamports).toBe('42000000');
   });
 
-  it('UNRELATED account creation funded by a THIRD PARTY is NOT wallet rent', () => {
-    // A valid BUY swap + an unrelated account created with rent funded by
-    // an external account (createAccount evidence). The rent must stay out
-    // of the wallet equation AND out of the consideration.
+  it('the ACTUAL rent component comes from the createAccount lamports — wallet-funded principal never becomes rent', () => {
+    // Temp wSOL: created by System createAccount (lamports = RENT), funded
+    // with 50M principal via transfer, principal moves to the pool via the
+    // swap, account closed back to the wallet (rent returns). The rent
+    // contribution nets ZERO and the principal NEVER enters rentLamports.
+    const spec: MockTxSpec = {
+      accounts: [
+        { address: WALLET, pre: 1_000_000_000, post: 1_000_000_000 - 50_000_000 - FEE - RENT },
+        { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 + 50_000_000 },
+        { address: ATA, pre: 0, post: RENT }, // trade ATA (wallet-funded)
+        { address: TEMP_WSOL, pre: 0, post: 0 }, // created + closed in-tx
+      ],
+      tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000 }],
+      instructions: [
+        parsedSwap([TEMP_WSOL]),
+        ataCreate(WALLET, ATA),
+        systemCreateAccount(WALLET, TEMP_WSOL, RENT), // the ACTUAL rent: 2_039_280
+        closeAccount(TEMP_WSOL, WALLET),
+      ],
+      innerInstructions: [
+        parsedTransfer(WALLET, TEMP_WSOL, 50_000_000), // principal funding (internal)
+        parsedTransfer(TEMP_WSOL, POOL, 50_000_000), // the trade SOL leg
+      ],
+    };
+    const r = deriveExactFillFromTransaction(mockTx(spec), BUY_OPTS);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    // ONLY the trade ATA rent — the temp wSOL nets zero (created − released),
+    // and the 50M wrapped-SOL PRINCIPAL is never classified as rent.
+    expect(r.rentLamports).toBe('2039280');
+    expect(r.considerationLamports).toBe('50000000');
+    // wallet pays C + fee + its ATA rent; the temp wSOL rent returns at close
+    expect(r.walletDeltaLamports).toBe('-52044280');
+    expect(r.otherAttributedNetFlowLamports).toBe('0');
+  });
+
+  it('UNRELATED account creation funded by a THIRD PARTY is NOT wallet rent (funder established from createAccount evidence)', () => {
     const unrelatedRent = 1_000_000;
     const spec: MockTxSpec = {
       accounts: [
-        // The wallet pays C + fee + its OWN ATA rent — nothing else.
         { address: WALLET, pre: 1_000_000_000, post: 1_000_000_000 - 50_000_000 - FEE - RENT },
         { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 + 50_000_000 },
         { address: ATA, pre: 0, post: RENT }, // wallet-funded trade ATA
@@ -372,11 +507,9 @@ describe('B-05 — rent attribution from instruction and balance evidence', () =
       instructions: [
         parsedSwap(),
         ataCreate(WALLET, ATA),
-        {
-          programId: SYSTEM_PROGRAM,
-          parsed: { type: 'createAccount', info: { source: EXTERNAL_FUNDER, destination: UNRELATED, lamports: unrelatedRent } },
-        },
+        systemCreateAccount(EXTERNAL_FUNDER, UNRELATED, unrelatedRent),
       ],
+      innerInstructions: [parsedTransfer(WALLET, POOL, 50_000_000)],
     };
     const r = deriveExactFillFromTransaction(mockTx(spec), BUY_OPTS);
     expect(r.ok).toBe(true);
@@ -389,7 +522,6 @@ describe('B-05 — rent attribution from instruction and balance evidence', () =
   it('UNRELATED account closure releasing rent to a THIRD PARTY is NOT wallet rent', () => {
     const spec: MockTxSpec = {
       accounts: [
-        // The wallet receives C − fee + its OWN ATA release — nothing else.
         { address: WALLET, pre: 1_000_000_000, post: 1_000_000_000 + 42_000_000 - FEE + RENT },
         { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 - 42_000_000 },
         { address: ATA, pre: RENT, post: 0 }, // trade ATA closed, release → wallet
@@ -405,6 +537,7 @@ describe('B-05 — rent attribution from instruction and balance evidence', () =
           parsed: { type: 'closeAccount', info: { account: UNRELATED, destination: EXTERNAL_FUNDER, owner: EXTERNAL_FUNDER } },
         },
       ],
+      innerInstructions: [parsedTransfer(POOL, WALLET, 42_000_000)],
     };
     const r = deriveExactFillFromTransaction(mockTx(spec), SELL_OPTS);
     expect(r.ok).toBe(true);
@@ -414,39 +547,82 @@ describe('B-05 — rent attribution from instruction and balance evidence', () =
     expect(r.otherAttributedNetFlowLamports).toBe('0'); // the unrelated release never touched the wallet
   });
 
-  it('TEMPORARY wrapped SOL accounts (created and closed in the same tx) contribute NO rent', () => {
-    // A temp wSOL account: pre = 0, post = 0 — created and closed within
-    // the transaction; net rent zero. The SOL it held during the swap is
-    // trade plumbing (the account is referenced by the swap program).
+  it('HEURISTIC REMOVED: a created account with NO create-instruction evidence is refused — even when the wallet is the unique deficit', () => {
+    // Under the R1 policy the unique-deficit balance heuristic inferred
+    // wallet funding here; B-05-R removes that inference entirely.
     const spec: MockTxSpec = {
       accounts: [
-        // The wallet pays C + fee + its ATA rent; the wSOL funding transfer
-        // IS the trade SOL moving through the temp account.
         { address: WALLET, pre: 1_000_000_000, post: 1_000_000_000 - 50_000_000 - FEE - RENT },
         { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 + 50_000_000 },
-        { address: ATA, pre: 0, post: RENT }, // trade ATA (wallet-funded)
-        { address: UNRELATED, pre: 0, post: 0 }, // temp wSOL: created + closed in-tx
+        { address: ATA, pre: 0, post: RENT }, // created — funded by WHOM? NO evidence.
+      ],
+      tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000 }],
+      instructions: [parsedSwap()],
+      innerInstructions: [parsedTransfer(WALLET, POOL, 50_000_000)],
+    };
+    const r = deriveExactFillFromTransaction(mockTx(spec), BUY_OPTS);
+    expect(r.ok).toBe(false);
+    expect((r as { error: string }).error).toBe(`RENT_ATTRIBUTION_UNRESOLVED:created:${ATA}`);
+  });
+
+  it('HEURISTIC REMOVED: ambiguous funding (two deficit candidates, no instruction evidence) → typed unresolved result', () => {
+    const spec: MockTxSpec = {
+      accounts: [
+        { address: WALLET, pre: 1_000_000_000, post: 1_000_000_000 - 50_000_000 - FEE },
+        { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 + 50_000_000 },
+        { address: ATA, pre: 0, post: RENT }, // created — funded by WHOM?
+        { address: UNRELATED, pre: 2_000_000_000, post: 2_000_000_000 - RENT }, // also a deficit
+      ],
+      tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000 }],
+      instructions: [parsedSwap()],
+      innerInstructions: [parsedTransfer(WALLET, POOL, 50_000_000)],
+    };
+    const r = deriveExactFillFromTransaction(mockTx(spec), BUY_OPTS);
+    expect(r.ok).toBe(false);
+    expect((r as { error: string }).error).toMatch(/^RENT_ATTRIBUTION_UNRESOLVED:created:/);
+  });
+
+  it('UNEXPLAINED swap-account movement is rejected — a swap reference is NOT proof of trade consideration', () => {
+    // The pool gains 50M but NO parsed transfer explains it: under B-05-R
+    // the movement is unattributable → typed refusal (the R1 derivation
+    // silently absorbed it into the trade flow).
+    const spec: MockTxSpec = {
+      accounts: [
+        { address: WALLET, pre: 1_000_000_000, post: 1_000_000_000 - 50_000_000 - FEE - RENT - 1_000_000 },
+        { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 + 50_000_000 }, // UNEXPLAINED
+        { address: ATA, pre: 0, post: RENT },
+        { address: TRANSFER_PEER, pre: 5_000_000_000, post: 5_000_000_000 + 1_000_000 },
+      ],
+      tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000 }],
+      instructions: [parsedSwap(), ataCreate(WALLET, ATA)],
+      innerInstructions: [parsedTransfer(WALLET, TRANSFER_PEER, 1_000_000)], // explains only the peer
+    };
+    const r = deriveExactFillFromTransaction(mockTx(spec), BUY_OPTS);
+    expect(r.ok).toBe(false);
+    expect((r as { error: string }).error).toBe(`RENT_ATTRIBUTION_UNRESOLVED:unexplained:${POOL}`);
+  });
+
+  it('a wallet-involved transfer with UNVERIFIABLE amount evidence → typed unresolved result', () => {
+    const spec: MockTxSpec = {
+      accounts: [
+        { address: WALLET, pre: 1_000_000_000, post: 1_000_000_000 - 50_000_000 - FEE - RENT - 1_000_000 },
+        { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 + 50_000_000 },
+        { address: ATA, pre: 0, post: RENT },
+        { address: TRANSFER_PEER, pre: 5_000_000_000, post: 5_000_000_000 + 1_000_000 },
       ],
       tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000 }],
       instructions: [
-        // The swap references the temp account — it is trade plumbing.
-        { programId: SWAP_PROGRAM, accounts: [WALLET, POOL, ATA, UNRELATED] },
+        parsedSwap(),
         ataCreate(WALLET, ATA),
-        // System transfer INTO the temp account (wSOL funding) — trade-adjacent.
-        {
-          programId: SYSTEM_PROGRAM,
-          parsed: { type: 'transfer', info: { source: WALLET, destination: UNRELATED, lamports: 50_000_000 } },
-        },
+        { programId: SYSTEM_PROGRAM, parsed: null }, // opaque system instruction
       ],
+      innerInstructions: [parsedTransfer(WALLET, POOL, 50_000_000)],
     };
+    // No parsed transfer evidence for the peer's SOL movement — the peer's
+    // balance change is unattributable.
     const r = deriveExactFillFromTransaction(mockTx(spec), BUY_OPTS);
-    expect(r.ok).toBe(true);
-    if (!r.ok) return;
-    expect(r.rentLamports).toBe('2039280');
-    // The wSOL funding transfer touches a swap-program account → trade flow,
-    // NOT an attributed other-flow.
-    expect(r.otherAttributedNetFlowLamports).toBe('0');
-    expect(r.considerationLamports).toBe('50000000');
+    expect(r.ok).toBe(false);
+    expect((r as { error: string }).error).toMatch(/^RENT_ATTRIBUTION_UNRESOLVED/);
   });
 
   it('ADDITIONAL transfers: a non-trade System transfer is attributed as other flow and excluded from consideration', () => {
@@ -461,78 +637,70 @@ describe('B-05 — rent attribution from instruction and balance evidence', () =
         { address: TRANSFER_PEER, pre: 5_000_000_000, post: 5_000_000_000 + transfer },
       ],
       tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000 }],
-      instructions: [
-        parsedSwap(),
-        ataCreate(WALLET, ATA),
-        {
-          programId: SYSTEM_PROGRAM,
-          parsed: { type: 'transfer', info: { source: WALLET, destination: TRANSFER_PEER, lamports: transfer } },
-        },
+      instructions: [parsedSwap(), ataCreate(WALLET, ATA)],
+      innerInstructions: [
+        parsedTransfer(WALLET, POOL, 50_000_000),
+        parsedTransfer(WALLET, TRANSFER_PEER, transfer),
       ],
     };
     const r = deriveExactFillFromTransaction(mockTx(spec), BUY_OPTS);
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(r.otherAttributedNetFlowLamports).toBe('-1000000'); // OUT of the wallet
-    expect(r.considerationLamports).toBe('50000000'); // transfer excluded
+    expect(r.considerationLamports).toBe('50000000'); // trade transfer only
     // Equation: walletDelta = −C − fee − rent + other.
     expect(BigInt(r.walletDeltaLamports)).toBe(
       -BigInt(r.considerationLamports) - BigInt(r.feeLamports) - BigInt(r.rentLamports) + BigInt(r.otherAttributedNetFlowLamports),
     );
   });
 
-  it('a wallet-involved transfer with UNVERIFIABLE amount evidence → typed unresolved result', () => {
+  it('versioned transactions: ALT-loaded addresses merge in RPC order and bind balances and token indexes (B-05-R)', () => {
+    // accountKeys = [WALLET, POOL]; the trade ATA arrives via the ALT.
     const spec: MockTxSpec = {
       accounts: [
-        { address: WALLET, pre: 1_000_000_000, post: 1_000_000_000 - 50_000_000 - FEE },
+        { address: WALLET, pre: 1_000_000_000, post: 1_000_000_000 - 50_000_000 - FEE - RENT },
         { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 + 50_000_000 },
-        { address: ATA, pre: 0, post: RENT },
-        { address: TRANSFER_PEER, pre: 5_000_000_000, post: 5_000_000_000 + 1_000_000 },
       ],
-      tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000 }],
-      instructions: [
-        parsedSwap(),
-        ataCreate(WALLET, ATA),
-        { programId: SYSTEM_PROGRAM, parsed: null }, // opaque system instruction
-      ],
+      tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000, accountIndex: 2 }],
+      instructions: [parsedSwap(), ataCreate(WALLET, ATA)],
+      innerInstructions: [parsedTransfer(WALLET, POOL, 50_000_000)],
+      loadedAddresses: [ATA],
     };
-    // No parsed transfer evidence — the peer's SOL movement is unattributable.
-    const r = deriveExactFillFromTransaction(mockTx(spec), BUY_OPTS);
-    expect(r.ok).toBe(false);
-    expect((r as { error: string }).error).toMatch(/^RENT_ATTRIBUTION_UNRESOLVED/);
-  });
-
-  it('ambiguous funding (two deficit candidates, no instruction evidence) → typed unresolved result; nothing inferred', () => {
-    const spec: MockTxSpec = {
-      accounts: [
-        { address: WALLET, pre: 1_000_000_000, post: 1_000_000_000 - 50_000_000 - FEE },
-        { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 + 50_000_000 },
-        { address: ATA, pre: 0, post: RENT }, // created — funded by WHOM?
-        { address: UNRELATED, pre: 2_000_000_000, post: 2_000_000_000 - RENT }, // also a deficit
-      ],
-      tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000 }],
-      instructions: [parsedSwap()], // no create evidence for ATA
-    };
-    const r = deriveExactFillFromTransaction(mockTx(spec), BUY_OPTS);
-    expect(r.ok).toBe(false);
-    expect((r as { error: string }).error).toMatch(/^RENT_ATTRIBUTION_UNRESOLVED:created:/);
+    const tx = mockTx(spec);
+    // The loaded trade ATA is CREATED in this transaction: its lamport slot
+    // goes 0 → RENT (the wallet funded it), not RENT → RENT.
+    (tx.meta as { preBalances: number[] }).preBalances[2] = 0;
+    const r = deriveExactFillFromTransaction(tx, BUY_OPTS);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.considerationLamports).toBe('50000000');
+    expect(r.rentLamports).toBe('2039280');
+    expect(r.tokenQuantityRaw).toBe('100000000');
   });
 });
 
-// ── B-06: missing vs zero vs malformed balance evidence ───────────────────
+// ── B-06-R: index-bound token evidence with lifecycle-gated zero ─────────
 
-describe('B-06 — distinct missing / zero / malformed representations', () => {
+describe('B-06-R — distinct missing / zero / malformed / unevidenced representations', () => {
+  // ATA pre-existing (pre = post = RENT): the wallet pays only C + fee —
+  // conservation exact.
   const goodAccounts = [
     { address: WALLET, pre: 1_000_000_000, post: 949_995_000 },
     { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 + 50_000_000 },
-    { address: ATA, pre: 0, post: RENT },
+    { address: ATA, pre: RENT, post: RENT },
+  ];
+  const goodAccountsCreated = [
+    { address: WALLET, pre: 1_000_000_000, post: 1_000_000_000 - 50_000_000 - FEE - RENT },
+    { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 + 50_000_000 },
+    { address: ATA, pre: 0, post: RENT }, // created in-tx (needs create evidence)
   ];
 
   it('a WHOLLY missing preTokenBalances array is MISSING metadata — never coalesced into zero', () => {
     const tx = mockTx({
-      accounts: goodAccounts,
+      accounts: goodAccountsCreated,
       tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000 }],
       instructions: [parsedSwap(), ataCreate(WALLET, ATA)],
+      innerInstructions: [parsedTransfer(WALLET, POOL, 50_000_000)],
     });
     (tx.meta as { preTokenBalances?: unknown }).preTokenBalances = undefined;
     const r = deriveExactFillFromTransaction(tx, BUY_OPTS);
@@ -542,9 +710,10 @@ describe('B-06 — distinct missing / zero / malformed representations', () => {
 
   it('a WHOLLY missing postTokenBalances array is MISSING metadata', () => {
     const tx = mockTx({
-      accounts: goodAccounts,
+      accounts: goodAccountsCreated,
       tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000 }],
       instructions: [parsedSwap(), ataCreate(WALLET, ATA)],
+      innerInstructions: [parsedTransfer(WALLET, POOL, 50_000_000)],
     });
     (tx.meta as { postTokenBalances?: unknown }).postTokenBalances = undefined;
     const r = deriveExactFillFromTransaction(tx, BUY_OPTS);
@@ -554,17 +723,17 @@ describe('B-06 — distinct missing / zero / malformed representations', () => {
 
   it('a malformed raw token quantity is MALFORMED — never zero, never rounded', () => {
     const tx = mockTx({
-      accounts: goodAccounts,
+      accounts: goodAccountsCreated,
       tokens: [{ address: ATA, owner: WALLET, pre: null, post: '12.5' }],
       instructions: [parsedSwap(), ataCreate(WALLET, ATA)],
+      innerInstructions: [parsedTransfer(WALLET, POOL, 50_000_000)],
     });
     const r = deriveExactFillFromTransaction(tx, BUY_OPTS);
     expect(r.ok).toBe(false);
     expect((r as { error: string }).error).toBe('VERIFY_TOKEN_BALANCE_MALFORMED');
   });
 
-  it('VALID account creation: verified absence in a PRESENT pre-array substitutes zero legitimately', () => {
-    // The token account did not exist pre-tx (absent entry, array present).
+  it('VALID account creation: verified absence in a PRESENT pre-array substitutes zero legitimately (lifecycle evidence)', () => {
     const spec = buySpec({ consideration: 50_000_000, rent: RENT });
     const r = deriveExactFillFromTransaction(mockTx(spec), BUY_OPTS);
     expect(r.ok).toBe(true);
@@ -572,13 +741,133 @@ describe('B-06 — distinct missing / zero / malformed representations', () => {
     expect(r.tokenQuantityRaw).toBe('100000000');
   });
 
-  it('VALID account closure: verified absence in a PRESENT post-array substitutes zero legitimately', () => {
+  it('VALID account closure: verified absence in a PRESENT post-array substitutes zero legitimately (closeAccount evidence)', () => {
     const spec = sellSpec({ consideration: 42_000_000, rentReleased: RENT });
     const r = deriveExactFillFromTransaction(mockTx(spec), SELL_OPTS);
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(r.tokenQuantityRaw).toBe('100000000');
     expect(r.tokenDeltaRaw).toBe('-100000000');
+  });
+
+  it('REGRESSION (false acquisition): a present pre-array with NO matching entry and NO creation evidence refuses — incomplete metadata never fabricates a fill', () => {
+    // The wallet's token account EXISTED before the trade (holding 90M),
+    // but the pre-transaction metadata is incomplete and omits it. Under
+    // the previous policy the missing entry substituted zero → the whole
+    // post balance (190M) was "acquired" in this trade. B-06-R refuses.
+    const accounts = [
+      { address: WALLET, pre: 1_000_000_000, post: 949_995_000 },
+      { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 + 50_000_000 },
+      { address: ATA, pre: RENT, post: RENT }, // account existed pre-tx
+    ];
+    const tx = mockTx({
+      accounts,
+      tokens: [{ address: ATA, owner: WALLET, pre: null, post: 190_000_000 }], // pre OMITTED
+      instructions: [parsedSwap()], // NO creation instruction
+      innerInstructions: [parsedTransfer(WALLET, POOL, 50_000_000)],
+    });
+    const r = deriveExactFillFromTransaction(tx, BUY_OPTS);
+    expect(r.ok).toBe(false);
+    expect((r as { error: string }).error).toBe('VERIFY_TOKEN_ACCOUNT_UNEVIDENCED');
+  });
+
+  it('a present array with NO matching entry at either boundary is UNEVIDENCED — never a verified zero', () => {
+    const tx = mockTx({
+      accounts: goodAccounts, // ATA pre-existing — attribution clean
+      tokens: [],
+      instructions: [parsedSwap()],
+      innerInstructions: [parsedTransfer(WALLET, POOL, 50_000_000)],
+    });
+    const r = deriveExactFillFromTransaction(tx, BUY_OPTS);
+    expect(r.ok).toBe(false);
+    expect((r as { error: string }).error).toBe('VERIFY_TOKEN_ACCOUNT_UNEVIDENCED');
+  });
+
+  it('post-side absence without closeAccount evidence refuses (an account vanishing from metadata is not a verified closure)', () => {
+    const accounts = [
+      { address: WALLET, pre: 1_000_000_000, post: 1_000_000_000 + 42_000_000 - FEE },
+      { address: POOL, pre: 500_000_000_000, post: 500_000_000_000 - 42_000_000 },
+      { address: ATA, pre: RENT, post: RENT }, // account still extant
+    ];
+    const tx = mockTx({
+      accounts,
+      tokens: [{ address: ATA, owner: WALLET, pre: 100_000_000, post: null }], // post OMITTED
+      instructions: [parsedSwap()], // NO closeAccount instruction
+      innerInstructions: [parsedTransfer(POOL, WALLET, 42_000_000)],
+    });
+    const r = deriveExactFillFromTransaction(tx, SELL_OPTS);
+    expect(r.ok).toBe(false);
+    expect((r as { error: string }).error).toBe('VERIFY_TOKEN_ACCOUNT_UNEVIDENCED');
+  });
+
+  it('DUPLICATE entries for one account index are rejected — never summed', () => {
+    const tx = mockTx({
+      accounts: goodAccounts,
+      tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000 }],
+      instructions: [parsedSwap(), ataCreate(WALLET, ATA)],
+      innerInstructions: [parsedTransfer(WALLET, POOL, 50_000_000)],
+    });
+    (tx.meta as { postTokenBalances: unknown[] }).postTokenBalances = [
+      { accountIndex: 2, mint: MINT, owner: WALLET, uiTokenAmount: { amount: '100000000' } },
+      { accountIndex: 2, mint: MINT, owner: WALLET, uiTokenAmount: { amount: '90000000' } }, // conflicting duplicate
+    ];
+    const r = deriveExactFillFromTransaction(tx, BUY_OPTS);
+    expect(r.ok).toBe(false);
+    expect((r as { error: string }).error).toBe('VERIFY_TOKEN_BALANCE_DUPLICATE');
+  });
+
+  it('missing ownership evidence is rejected', () => {
+    const tx = mockTx({
+      accounts: goodAccounts,
+      tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000 }],
+      instructions: [parsedSwap(), ataCreate(WALLET, ATA)],
+      innerInstructions: [parsedTransfer(WALLET, POOL, 50_000_000)],
+    });
+    (tx.meta as { postTokenBalances: Array<Record<string, unknown>> }).postTokenBalances[0] = {
+      accountIndex: 2,
+      mint: MINT,
+      // owner omitted
+      uiTokenAmount: { amount: '100000000' },
+    };
+    const r = deriveExactFillFromTransaction(tx, BUY_OPTS);
+    expect(r.ok).toBe(false);
+    expect((r as { error: string }).error).toBe('VERIFY_TOKEN_BALANCE_MALFORMED');
+  });
+
+  it('a malformed accountIndex (beyond the key list) is rejected — entries bind to transaction accounts', () => {
+    const tx = mockTx({
+      accounts: goodAccounts,
+      tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000 }],
+      instructions: [parsedSwap(), ataCreate(WALLET, ATA)],
+      innerInstructions: [parsedTransfer(WALLET, POOL, 50_000_000)],
+    });
+    (tx.meta as { postTokenBalances: Array<Record<string, unknown>> }).postTokenBalances[0] = {
+      accountIndex: 99,
+      mint: MINT,
+      owner: WALLET,
+      uiTokenAmount: { amount: '100000000' },
+    };
+    const r = deriveExactFillFromTransaction(tx, BUY_OPTS);
+    expect(r.ok).toBe(false);
+    expect((r as { error: string }).error).toBe('VERIFY_TOKEN_BALANCE_MALFORMED');
+  });
+
+  it('inconsistent decimal metadata on a matching entry is rejected', () => {
+    const tx = mockTx({
+      accounts: goodAccounts,
+      tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000 }],
+      instructions: [parsedSwap(), ataCreate(WALLET, ATA)],
+      innerInstructions: [parsedTransfer(WALLET, POOL, 50_000_000)],
+    });
+    (tx.meta as { postTokenBalances: Array<Record<string, unknown>> }).postTokenBalances[0] = {
+      accountIndex: 2,
+      mint: MINT,
+      owner: WALLET,
+      uiTokenAmount: { amount: '100000000', decimals: 8 }, // chain says 6
+    };
+    const r = deriveExactFillFromTransaction(tx, BUY_OPTS);
+    expect(r.ok).toBe(false);
+    expect((r as { error: string }).error).toBe('VERIFY_TOKEN_BALANCE_MALFORMED');
   });
 
   it('SOL balance metadata missing (preBalances undefined) → VERIFY_BALANCES_MISSING', () => {
@@ -605,6 +894,7 @@ describe('B-10 — safe-integer numeric boundary validation', () => {
       ],
       tokens: [{ address: ATA, owner: WALLET, pre: null, post: 100_000_000 }],
       instructions: [parsedSwap(), ataCreate(WALLET, ATA)],
+      innerInstructions: [parsedTransfer(WALLET, POOL, c)],
     };
     const r = deriveExactFillFromTransaction(mockTx(spec), BUY_OPTS);
     expect(r.ok).toBe(true);
