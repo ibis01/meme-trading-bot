@@ -30,6 +30,7 @@ import {
   utcAccountingDate,
   Lamports,
 } from '../financial/exact';
+import { PositionFill } from '../state/positions/types';
 import { logger } from '../utils/logger';
 
 /**
@@ -92,24 +93,37 @@ export interface FillBookingInput {
   tokenMint: string;
   side: 'BUY' | 'SELL';
   /**
-   * Trade-only SOL: the wallet delta with fee and rent effects removed
-   * (lamports digit string, > 0). BUY = SOL spent on tokens; SELL = gross
-   * SOL proceeds. NEVER includes the fee or rent.
+   * Trade-only SOL: the wallet delta with fee, rent and attributed other
+   * flows removed (lamports digit string, > 0). BUY = SOL spent on tokens;
+   * SELL = gross sale proceeds. NEVER includes the fee or rent.
    */
   considerationLamports: string;
   /** Network + priority fee (lamports digit string, ≥ 0). */
   feeLamports: string;
-  /** Refundable rent balance change, created − released (SIGNED lamports string). */
+  /** Wallet-ATTRIBUTED refundable rent, created − released (SIGNED lamports string). */
   rentLamports: string;
-  /** Total wallet SOL delta magnitude for the tx (lamports digit string, > 0). */
-  filledLamports: string;
-  /** EXACT token quantity in integer base units (digit string, > 0). */
+  /**
+   * MB-00B-R1 (B-02): the AUTHORITATIVE actual wallet SOL delta, SIGNED
+   * lamports string. The signed balance equation
+   *   walletDelta = (BUY ? −consideration : +consideration) − fee − rent + other
+   * is validated HERE before any financial mutation; fabricated or
+   * inconsistent evidence is rejected.
+   */
+  walletDeltaLamports: string;
+  /** MB-00B-R1 (B-02): attributed non-trade wallet SOL movements (SIGNED). */
+  otherAttributedNetFlowLamports: string;
+  /** EXACT token quantity magnitude in integer base units (digit string, > 0). */
   tokenQuantityRaw: string;
+  /** MB-00B-R1 (B-04): SIGNED token base-unit delta (BUY > 0, SELL < 0). */
+  tokenDeltaRaw: string;
   /** Validated token decimals (integer 0..30). */
   tokenDecimals: number;
+  /** Transaction signature — REQUIRED (B-03): a missing signature never bypasses identity validation. */
   txSignature: string | null;
-  /** Execution timestamp (epoch ms) — drives the UTC accounting date. */
+  /** Execution timestamp (epoch ms) — must equal the persisted execution row (B-08). */
   executedAt: number;
+  /** MB-00B-R1 (B-08): chain-verified execution time (epoch ms) when available. */
+  verifiedExecutedAtMs?: number;
 }
 
 export interface FillBookingOptions {
@@ -144,6 +158,28 @@ export interface FillBookkeeper {
 
 const SIGNED_RE = /^-?\d+$/;
 
+/**
+ * The SIGNED BALANCE EQUATION (MB-00B-R1 B-02, authoritative definition):
+ *
+ *   BUY : walletDelta = −consideration − fee − rent + other
+ *   SELL: walletDelta = +consideration − fee − rent + other
+ *
+ * `rent` is the wallet-attributed refundable rent (created − released) and
+ * `other` the independently attributed non-trade wallet SOL movements.
+ * Every booking validates this equation EXACTLY (integer lamports) before
+ * any financial mutation; a contradiction is a typed rejection.
+ */
+export function expectedWalletDeltaLamports(
+  side: 'BUY' | 'SELL',
+  considerationLamports: string,
+  feeLamports: string,
+  rentLamports: string,
+  otherAttributedNetFlowLamports: string,
+): bigint {
+  const tradeFlow = (side === 'BUY' ? -1n : 1n) * BigInt(considerationLamports);
+  return tradeFlow - BigInt(feeLamports) - BigInt(rentLamports) + BigInt(otherAttributedNetFlowLamports);
+}
+
 export function validateBookingInput(input: FillBookingInput): void {
   const requirePositive = (v: string, what: string): void => {
     if (!isDigitString(v) || BigInt(v) <= 0n) {
@@ -155,16 +191,62 @@ export function validateBookingInput(input: FillBookingInput): void {
       throw new Error(`UNUSABLE_FILL_AMOUNTS(${what}=${JSON.stringify(v)})`);
     }
   };
+  const requireSigned = (v: string, what: string): void => {
+    if (!SIGNED_RE.test(v)) {
+      throw new Error(`UNUSABLE_FILL_AMOUNTS(${what}=${JSON.stringify(v)})`);
+    }
+  };
   requirePositive(input.considerationLamports, 'consideration');
   requireNonNegative(input.feeLamports, 'fee');
-  requirePositive(input.filledLamports, 'filledSol');
   requirePositive(input.tokenQuantityRaw, 'tokens');
-  if (!SIGNED_RE.test(input.rentLamports)) {
-    throw new Error(`UNUSABLE_FILL_AMOUNTS(rent=${JSON.stringify(input.rentLamports)})`);
+  requireSigned(input.rentLamports, 'rent');
+  requireSigned(input.walletDeltaLamports, 'walletDelta');
+  requireSigned(input.otherAttributedNetFlowLamports, 'otherFlow');
+  requireSigned(input.tokenDeltaRaw, 'tokenDelta');
+  // MB-00B-R1 (B-04): token movement direction — BUY receives tokens, SELL
+  // pays them out; the signed delta must agree with the side, and the booked
+  // quantity is its magnitude (never re-derived independently).
+  const tokenDelta = BigInt(input.tokenDeltaRaw);
+  if (input.side === 'BUY' && tokenDelta <= 0n) {
+    throw new Error(`BOOKING_TOKEN_DIRECTION_CONFLICT(BUY requires a positive token delta, got ${input.tokenDeltaRaw})`);
+  }
+  if (input.side === 'SELL' && tokenDelta >= 0n) {
+    throw new Error(`BOOKING_TOKEN_DIRECTION_CONFLICT(SELL requires a negative token delta, got ${input.tokenDeltaRaw})`);
+  }
+  const magnitude = (tokenDelta < 0n ? -tokenDelta : tokenDelta).toString();
+  if (magnitude !== input.tokenQuantityRaw) {
+    throw new Error(
+      `BOOKING_TOKEN_DELTA_CONFLICT(|tokenDelta|=${magnitude} != tokenQuantityRaw=${input.tokenQuantityRaw})`,
+    );
+  }
+  // MB-00B-R1 (B-02): the signed balance equation — the authoritative wallet
+  // delta must be exactly consistent with direction, consideration, fees,
+  // signed rent and attributed other flows. A ZERO wallet delta is valid
+  // when the equation verifies; fabricated evidence is rejected here, BEFORE
+  // any financial mutation.
+  const expectedDelta = expectedWalletDeltaLamports(
+    input.side,
+    input.considerationLamports,
+    input.feeLamports,
+    input.rentLamports,
+    input.otherAttributedNetFlowLamports,
+  );
+  const actualDelta = BigInt(input.walletDeltaLamports);
+  if (actualDelta !== expectedDelta) {
+    throw new Error(
+      `BOOKING_WALLET_DELTA_CONFLICT(walletDelta=${input.walletDeltaLamports} but the signed balance equation requires ${expectedDelta.toString()} ` +
+        `[${input.side}: tradeFlow=${(input.side === 'BUY' ? '-' : '+')}${input.considerationLamports}, fee=-${input.feeLamports}, rent=${input.rentLamports}, other=+${input.otherAttributedNetFlowLamports}])`,
+    );
   }
   brandDecimals(input.tokenDecimals); // throws FINANCIAL_DECIMALS_INVALID
   if (!input.executionId || !input.proposalId || !input.tradeRequestId || !input.tokenMint) {
     throw new Error('UNUSABLE_FILL_AMOUNTS(identity fields empty)');
+  }
+  // MB-00B-R1 (B-03): a booking without a transaction signature never
+  // bypasses identity validation — every provider (paper included) carries
+  // a signature.
+  if (!input.txSignature || input.txSignature.trim() === '') {
+    throw new Error('BOOKING_SIGNATURE_REQUIRED');
   }
   if (!Number.isFinite(input.executedAt) || input.executedAt < 0) {
     throw new Error(`UNUSABLE_FILL_AMOUNTS(executedAt=${input.executedAt})`);
@@ -178,19 +260,30 @@ export function validateBookingInput(input: FillBookingInput): void {
  * are byte-identical (A-02 conflict detection compares exact text).
  */
 export function buildExecutionEvidence(input: FillBookingInput): ExecutionFillEvidence {
+  const walletDelta = BigInt(input.walletDeltaLamports);
+  const walletDeltaMagnitude = (walletDelta < 0n ? -walletDelta : walletDelta).toString();
   return {
     // Legacy NUMERIC text columns carry the exact values, exact-string
     // serialized (never float-derived):
-    filledAmountSol: lamportsToSolString(lamports(input.filledLamports)),
+    filledAmountSol: lamportsToSolString(lamports(walletDeltaMagnitude)),
     filledTokenAmount: tokenUnitsToDisplayString(
       tokenUnits(input.tokenQuantityRaw),
       brandDecimals(input.tokenDecimals),
     ),
     filledTokenAmountRaw: input.tokenQuantityRaw,
     fillSide: input.side,
-    filledLamports: input.filledLamports,
+    filledLamports: walletDeltaMagnitude,
     feeLamports: input.feeLamports,
     tokenDecimals: input.tokenDecimals,
+    // MB-00B-R1 complete immutable evidence (B-03):
+    considerationLamports: input.considerationLamports,
+    rentLamports: input.rentLamports,
+    walletDeltaLamports: input.walletDeltaLamports,
+    otherFlowLamports: input.otherAttributedNetFlowLamports,
+    tokenDeltaRaw: input.tokenDeltaRaw,
+    ...(input.verifiedExecutedAtMs !== undefined
+      ? { verifiedExecutedAtMs: input.verifiedExecutedAtMs }
+      : {}),
   };
 }
 
@@ -208,6 +301,9 @@ interface ExecutionRowLocked {
   tx_signature: string | null;
   status: string;
   booked_at: Date | null;
+  booking_state: string | null;
+  executed_at: Date;
+  verified_executed_at: Date | null;
   filled_amount_sol: string | null;
   filled_token_amount: string | null;
   filled_token_amount_raw: string | null;
@@ -215,6 +311,11 @@ interface ExecutionRowLocked {
   filled_lamports: string | number | null;
   fee_lamports: string | number | null;
   token_decimals: number | null;
+  consideration_lamports: string | number | null;
+  rent_lamports: string | number | null;
+  wallet_delta_lamports: string | number | null;
+  other_flow_lamports: string | number | null;
+  token_delta_raw: string | null;
 }
 
 interface ProposalRowLocked {
@@ -238,7 +339,14 @@ interface FillRowLocked {
   quantity_raw: string | null;
   consideration_lamports: string | number | null;
   fee_lamports: string | number | null;
+  rent_lamports: string | number | null;
+  wallet_delta_lamports: string | number | null;
+  other_flow_lamports: string | number | null;
+  token_delta_raw: string | null;
+  token_decimals: number | null;
   execution_id: string | null;
+  accounting_date: string | Date | null;
+  executed_at: Date | null;
 }
 
 export class PostgresFillBookkeeper implements FillBookkeeper {
@@ -258,15 +366,64 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
       // ── Stage 1: execution identity validation + idempotency gate ──
       if (options?.faultAt === 'identity') throw new Error('FAULT_INJECTED:identity');
       const execRes = await client.query<ExecutionRowLocked>(
-        `SELECT id, proposal_id, trade_request_id, tx_signature, status, booked_at,
+        `SELECT id, proposal_id, trade_request_id, tx_signature, status, booked_at, booking_state,
+                executed_at, verified_executed_at,
                 filled_amount_sol, filled_token_amount, filled_token_amount_raw, fill_side,
-                filled_lamports, fee_lamports, token_decimals
+                filled_lamports, fee_lamports, token_decimals,
+                consideration_lamports, rent_lamports, wallet_delta_lamports, other_flow_lamports, token_delta_raw
            FROM executions WHERE id = $1 FOR UPDATE`,
         [input.executionId],
       );
       if (execRes.rows.length === 0) throw new Error('EXECUTION_NOT_FOUND');
       const exec = execRes.rows[0];
       if (exec.status === 'FAILED') throw new Error('EXECUTION_ALREADY_FAILED');
+      // MB-00B-R1 (B-07): canonical quarantine enforcement on the LOCKED row.
+      // A historical UNKNOWN booking classification is immutable until a
+      // human resolves it — booking MUST be refused before ANY mutation.
+      if (exec.booking_state === 'UNKNOWN') {
+        throw new Error('BOOKING_EXECUTION_QUARANTINED');
+      }
+      // MB-00B-R1 (B-07): a valid execution-state transition is required.
+      // Bookable states: CONFIRMED (the repair queue) and SUBMITTED/UNKNOWN
+      // (the reconciliation runner's resolve path books and THEN promotes
+      // the row to CONFIRMED). FAILED rows are already refused above, and
+      // quarantined (booking_state = UNKNOWN) rows are refused before ANY
+      // mutation — a direct bookkeeper invocation cannot bypass quarantine.
+      if (exec.status !== 'CONFIRMED' && exec.status !== 'SUBMITTED' && exec.status !== 'UNKNOWN') {
+        throw new Error(`BOOKING_INVALID_EXECUTION_STATE(status=${exec.status})`);
+      }
+      // MB-00B-R1 (B-08): the caller's execution timestamp must equal the
+      // PERSISTED execution row's submission time — callers can never shift
+      // realized PnL to another accounting day.
+      const persistedSubmittedMs = exec.executed_at.getTime();
+      if (input.executedAt !== persistedSubmittedMs) {
+        throw new Error(
+          `BOOKING_TIMESTAMP_CONFLICT(input.executedAt=${input.executedAt} but the persisted execution row carries ${persistedSubmittedMs})`,
+        );
+      }
+      // Chain-verified time: the row's value wins; a provider that claims a
+      // DIFFERENT verified time contradicts stored evidence (typed refusal).
+      // When the row has none, the provider's value (if any) is recorded at
+      // the evidence stage (COALESCE — an identical replay cannot re-date it).
+      if (
+        exec.verified_executed_at !== null &&
+        input.verifiedExecutedAtMs !== undefined &&
+        input.verifiedExecutedAtMs !== exec.verified_executed_at.getTime()
+      ) {
+        throw new Error(
+          `BOOKING_TIMESTAMP_CONFLICT(verifiedExecutedAtMs=${input.verifiedExecutedAtMs} but the persisted verified execution time is ${exec.verified_executed_at.getTime()})`,
+        );
+      }
+      // The accounting date derives from the AUTHORITATIVE execution-time
+      // policy: verified chain time when present (row or provider evidence),
+      // else the persisted submission time. Uncertainty stays explicit when
+      // no verified chain time exists — it is never fabricated.
+      const verifiedMs =
+        exec.verified_executed_at !== null
+          ? exec.verified_executed_at.getTime()
+          : input.verifiedExecutedAtMs;
+      const accountingTimeMs = verifiedMs ?? persistedSubmittedMs;
+      const accountingDate = utcAccountingDate(accountingTimeMs);
       if (exec.proposal_id !== input.proposalId) {
         throw new Error(
           `BOOKING_IDENTITY_MISMATCH:proposalId(exec=${exec.proposal_id} input=${input.proposalId})`,
@@ -322,7 +479,9 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
       // ── Stage 2: duplicate booking detection (ledger evidence) ──
       if (options?.faultAt === 'duplicate') throw new Error('FAULT_INJECTED:duplicate');
       const existingFill = await client.query<FillRowLocked>(
-        `SELECT id, token_mint, side, quantity_raw, consideration_lamports, fee_lamports, execution_id
+        `SELECT id, token_mint, side, quantity_raw, consideration_lamports, fee_lamports,
+                rent_lamports, wallet_delta_lamports, other_flow_lamports, token_delta_raw,
+                token_decimals, execution_id, accounting_date, executed_at
            FROM position_fills WHERE trade_request_id = $1 LIMIT 1`,
         [input.tradeRequestId],
       );
@@ -330,6 +489,9 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
         const f = existingFill.rows[0];
         // Same booking must carry identical evidence; anything else is a
         // conflicting claim — typed rejection, original evidence preserved.
+        // MB-00B-R1 (B-03): field-by-field comparison over EVERY authoritative
+        // financial field (both-present rule: a replay that cannot derive a
+        // field is less information, not a contradiction).
         const conflicts: BookingEvidenceConflict[] = [];
         if (f.side !== input.side) {
           conflicts.push({ field: 'fillSide', existing: f.side, incoming: input.side });
@@ -342,10 +504,28 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
           String(f.consideration_lamports) !== input.considerationLamports
         ) {
           conflicts.push({
-            field: 'filledAmountSol',
+            field: 'considerationLamports',
             existing: String(f.consideration_lamports),
             incoming: input.considerationLamports,
           });
+        }
+        if (f.fee_lamports !== null && String(f.fee_lamports) !== input.feeLamports) {
+          conflicts.push({ field: 'feeLamports', existing: String(f.fee_lamports), incoming: input.feeLamports });
+        }
+        if (f.rent_lamports !== null && String(f.rent_lamports) !== input.rentLamports) {
+          conflicts.push({ field: 'rentLamports', existing: String(f.rent_lamports), incoming: input.rentLamports });
+        }
+        if (f.wallet_delta_lamports !== null && String(f.wallet_delta_lamports) !== input.walletDeltaLamports) {
+          conflicts.push({ field: 'walletDeltaLamports', existing: String(f.wallet_delta_lamports), incoming: input.walletDeltaLamports });
+        }
+        if (f.other_flow_lamports !== null && String(f.other_flow_lamports) !== input.otherAttributedNetFlowLamports) {
+          conflicts.push({ field: 'otherFlowLamports', existing: String(f.other_flow_lamports), incoming: input.otherAttributedNetFlowLamports });
+        }
+        if (f.token_delta_raw !== null && f.token_delta_raw !== input.tokenDeltaRaw) {
+          conflicts.push({ field: 'tokenDeltaRaw', existing: f.token_delta_raw, incoming: input.tokenDeltaRaw });
+        }
+        if (f.token_decimals !== null && f.token_decimals !== input.tokenDecimals) {
+          conflicts.push({ field: 'tokenDecimals', existing: String(f.token_decimals), incoming: String(input.tokenDecimals) });
         }
         if (f.execution_id !== null && f.execution_id !== input.executionId) {
           conflicts.push({ field: 'executionId', existing: f.execution_id, incoming: input.executionId });
@@ -383,9 +563,9 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
       const consideration = lamports(input.considerationLamports);
       const fee = lamports(input.feeLamports);
       const qty = tokenUnits(input.tokenQuantityRaw);
-      const accountingDate = utcAccountingDate(input.executedAt);
       let allocated: Lamports | null = null;
       let netProceeds: Lamports | null = null;
+      let grossRealizedPnl: bigint | null = null;
       let realized: bigint | null = null;
 
       if (input.side === 'BUY') {
@@ -491,7 +671,14 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
           // the row lands in the repair queue for human inspection.
           throw new Error('BOOKING_SELL_PROCEEDS_BELOW_FEE');
         }
-        realized = netProceeds - allocated; // signed (losses negative)
+        // MB-00B-R1 (B-01): GROSS realized PnL and NET realized PnL are
+        // different quantities, both SIGNED integers:
+        //   gross realized PnL = consideration − allocated cost basis
+        //   net realized PnL   = gross realized PnL − selling fees
+        // Acquisition fees were capitalized into the basis at BUY time and
+        // are NEVER double-counted here.
+        grossRealizedPnl = consideration - allocated; // signed (losses negative)
+        realized = grossRealizedPnl - fee; // signed (losses negative)
 
         const remainingQty = held - qty;
         const remainingBasis = basis - allocated; // never negative by construction
@@ -527,8 +714,9 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
             execution_id, token_mint, token_decimals, quantity_raw,
             consideration_lamports, fee_lamports, rent_lamports,
             allocated_cost_basis_lamports, net_proceeds_lamports, realized_pnl_lamports,
+            gross_realized_pnl_lamports, token_delta_raw, wallet_delta_lamports, other_flow_lamports,
             booking_provenance, accounting_date, executed_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,'CANONICAL',$18, to_timestamp($19/1000.0))`,
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,'CANONICAL',$22, to_timestamp($23/1000.0))`,
         [
           positionId,
           input.tradeRequestId,
@@ -547,27 +735,35 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
           input.side === 'SELL' ? allocated!.toString() : null,
           input.side === 'SELL' ? netProceeds!.toString() : null,
           input.side === 'SELL' ? realized!.toString() : null,
+          input.side === 'SELL' ? grossRealizedPnl!.toString() : null,
+          input.tokenDeltaRaw,
+          input.walletDeltaLamports,
+          input.otherAttributedNetFlowLamports,
           accountingDate,
           input.executedAt,
         ],
       );
 
       // ── Stage 6: realized-PnL day update (SELL only; attributed to the
-      //    EXECUTION-time UTC date, never the booking/processing date) ──
+      //    EXECUTION-time UTC date per the B-08 policy, never the
+      //    booking/processing date). MB-00B-R1 (B-01): gross proceeds, gross
+      //    realized PnL (signed) and net realized PnL (signed) are separate
+      //    columns.
       if (options?.faultAt === 'pnl') throw new Error('FAULT_INJECTED:pnl');
       if (input.side === 'SELL') {
         await client.query(
           `INSERT INTO daily_pnl
-             (date, gross_realized_lamports, fees_lamports, net_realized_lamports, realized_pnl_sol)
-           VALUES ($1, $2, $3, $4, $5)
+             (date, gross_proceeds_lamports, gross_realized_pnl_lamports, fees_lamports, net_realized_lamports, realized_pnl_sol)
+           VALUES ($1, $2, $3, $4, $5, $6)
            ON CONFLICT (date)
            DO UPDATE SET
-             gross_realized_lamports = daily_pnl.gross_realized_lamports + $2,
-             fees_lamports = daily_pnl.fees_lamports + $3,
-             net_realized_lamports = daily_pnl.net_realized_lamports + $4,
-             realized_pnl_sol = daily_pnl.realized_pnl_sol + $5,
+             gross_proceeds_lamports = daily_pnl.gross_proceeds_lamports + $2,
+             gross_realized_pnl_lamports = daily_pnl.gross_realized_pnl_lamports + $3,
+             fees_lamports = daily_pnl.fees_lamports + $4,
+             net_realized_lamports = daily_pnl.net_realized_lamports + $5,
+             realized_pnl_sol = daily_pnl.realized_pnl_sol + $6,
              updated_at = NOW()`,
-          [accountingDate, consideration.toString(), fee.toString(), realized!.toString(), signedSolDisplayText(realized!)],
+          [accountingDate, consideration.toString(), grossRealizedPnl!.toString(), fee.toString(), realized!.toString(), signedSolDisplayText(realized!)],
         );
       }
 
@@ -579,7 +775,11 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
                booking_state = 'BOOKED',
                filled_amount_sol = $2, filled_token_amount = $3,
                filled_token_amount_raw = $4, fill_side = $5,
-               filled_lamports = $6, fee_lamports = $7, token_decimals = $8
+               filled_lamports = $6, fee_lamports = $7, token_decimals = $8,
+               consideration_lamports = $9, rent_lamports = $10,
+               wallet_delta_lamports = $11, other_flow_lamports = $12,
+               token_delta_raw = $13,
+               verified_executed_at = COALESCE(verified_executed_at, $14)
          WHERE id = $1`,
         [
           input.executionId,
@@ -590,6 +790,12 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
           evidence.filledLamports,
           evidence.feeLamports,
           evidence.tokenDecimals,
+          evidence.considerationLamports,
+          evidence.rentLamports,
+          evidence.walletDeltaLamports,
+          evidence.otherFlowLamports,
+          evidence.tokenDeltaRaw,
+          verifiedMs !== undefined ? new Date(verifiedMs) : null,
         ],
       );
 
@@ -613,9 +819,13 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
   }
 
   async listPendingBookings(limit: number): Promise<Array<{ executionId: string }>> {
+    // MB-00B-R1 (B-07): the repair queue EXCLUDES quarantined
+    // (booking_state = 'UNKNOWN') and already-classified historical rows
+    // (BOOKED / BOOKED_LEGACY) — only unclassified CONFIRMED-unbooked rows
+    // are pending; identical semantics to the store's query.
     const res = await this.pool.query<{ id: string }>(
       `SELECT id FROM executions
-       WHERE status = 'CONFIRMED' AND booked_at IS NULL
+       WHERE status = 'CONFIRMED' AND booked_at IS NULL AND booking_state IS NULL
        ORDER BY executed_at ASC LIMIT $1`,
       [limit],
     );
@@ -642,6 +852,25 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
                 ? String(exec.fee_lamports)
                 : undefined,
             tokenDecimals: exec.token_decimals ?? undefined,
+            considerationLamports:
+              exec.consideration_lamports !== null && exec.consideration_lamports !== undefined
+                ? String(exec.consideration_lamports)
+                : undefined,
+            rentLamports:
+              exec.rent_lamports !== null && exec.rent_lamports !== undefined
+                ? String(exec.rent_lamports)
+                : undefined,
+            walletDeltaLamports:
+              exec.wallet_delta_lamports !== null && exec.wallet_delta_lamports !== undefined
+                ? String(exec.wallet_delta_lamports)
+                : undefined,
+            otherFlowLamports:
+              exec.other_flow_lamports !== null && exec.other_flow_lamports !== undefined
+                ? String(exec.other_flow_lamports)
+                : undefined,
+            tokenDeltaRaw: exec.token_delta_raw ?? undefined,
+            verifiedExecutedAtMs:
+              exec.verified_executed_at !== null ? exec.verified_executed_at.getTime() : undefined,
           }
         : null;
     return {
@@ -710,7 +939,7 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
     private readonly positions: PositionLedger & {
       openExact(input: ExactOpenPositionInput): Promise<ExactOpenPositionResult>;
       closeExact(input: ExactClosePositionInput): Promise<ExactClosePositionResult>;
-      findFillByTradeRequestId(tradeRequestId: string): { side: string; quantityRaw?: string; considerationLamports?: string } | null;
+      findFillByTradeRequestId(tradeRequestId: string): PositionFill | null;
     },
     private readonly pnl: ExactPnlStore & PnlStore,
     private readonly executions: ExecutionStore,
@@ -731,6 +960,33 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
     const exec = await this.executions.getById(input.executionId);
     if (!exec) throw new Error('EXECUTION_NOT_FOUND');
     if (exec.status === 'FAILED') throw new Error('EXECUTION_ALREADY_FAILED');
+    // MB-00B-R1 (B-07): quarantined executions are immutable — direct
+    // invocations are refused exactly like the Postgres bookkeeper.
+    if (exec.bookingState === 'UNKNOWN') {
+      throw new Error('BOOKING_EXECUTION_QUARANTINED');
+    }
+    // MB-00B-R1 (B-07): valid state transition — CONFIRMED (repair queue),
+    // SUBMITTED/UNKNOWN (the reconciliation runner's resolve path). FAILED
+    // is refused above; quarantined rows are refused before ANY mutation.
+    if (exec.status !== 'CONFIRMED' && exec.status !== 'SUBMITTED' && exec.status !== 'UNKNOWN') {
+      throw new Error(`BOOKING_INVALID_EXECUTION_STATE(status=${exec.status})`);
+    }
+    // MB-00B-R1 (B-08): the persisted execution time is authoritative.
+    if (input.executedAt !== exec.executedAt) {
+      throw new Error(
+        `BOOKING_TIMESTAMP_CONFLICT(input.executedAt=${input.executedAt} but the persisted execution row carries ${exec.executedAt})`,
+      );
+    }
+    if (
+      exec.bookedAt &&
+      exec.fillEvidence?.verifiedExecutedAtMs !== undefined &&
+      input.verifiedExecutedAtMs !== undefined &&
+      input.verifiedExecutedAtMs !== exec.fillEvidence.verifiedExecutedAtMs
+    ) {
+      throw new Error(
+        `BOOKING_TIMESTAMP_CONFLICT(verifiedExecutedAtMs=${input.verifiedExecutedAtMs} but the persisted verified execution time is ${exec.fillEvidence.verifiedExecutedAtMs})`,
+      );
+    }
     if (exec.proposalId !== input.proposalId) {
       throw new Error(`BOOKING_IDENTITY_MISMATCH:proposalId(exec=${exec.proposalId} input=${input.proposalId})`);
     }
@@ -772,6 +1028,8 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
     throwIfFault('duplicate');
     const existingFill = this.positions.findFillByTradeRequestId(input.tradeRequestId);
     if (existingFill) {
+      // MB-00B-R1 (B-03): field-by-field comparison over EVERY authoritative
+      // financial field (both-present rule).
       const conflicts: BookingEvidenceConflict[] = [];
       if (existingFill.side !== input.side) {
         conflicts.push({ field: 'fillSide', existing: existingFill.side, incoming: input.side });
@@ -791,10 +1049,46 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
         existingFill.considerationLamports !== input.considerationLamports
       ) {
         conflicts.push({
-          field: 'filledAmountSol',
+          field: 'considerationLamports',
           existing: existingFill.considerationLamports,
           incoming: input.considerationLamports,
         });
+      }
+      if (
+        existingFill.feeLamports !== undefined &&
+        existingFill.feeLamports !== input.feeLamports
+      ) {
+        conflicts.push({ field: 'feeLamports', existing: existingFill.feeLamports, incoming: input.feeLamports });
+      }
+      if (
+        existingFill.rentLamports !== undefined &&
+        existingFill.rentLamports !== input.rentLamports
+      ) {
+        conflicts.push({ field: 'rentLamports', existing: existingFill.rentLamports, incoming: input.rentLamports });
+      }
+      if (
+        existingFill.walletDeltaLamports !== undefined &&
+        existingFill.walletDeltaLamports !== input.walletDeltaLamports
+      ) {
+        conflicts.push({ field: 'walletDeltaLamports', existing: existingFill.walletDeltaLamports, incoming: input.walletDeltaLamports });
+      }
+      if (
+        existingFill.otherFlowLamports !== undefined &&
+        existingFill.otherFlowLamports !== input.otherAttributedNetFlowLamports
+      ) {
+        conflicts.push({ field: 'otherFlowLamports', existing: existingFill.otherFlowLamports, incoming: input.otherAttributedNetFlowLamports });
+      }
+      if (
+        existingFill.tokenDeltaRaw !== undefined &&
+        existingFill.tokenDeltaRaw !== input.tokenDeltaRaw
+      ) {
+        conflicts.push({ field: 'tokenDeltaRaw', existing: existingFill.tokenDeltaRaw, incoming: input.tokenDeltaRaw });
+      }
+      if (
+        existingFill.tokenDecimals !== undefined &&
+        existingFill.tokenDecimals !== input.tokenDecimals
+      ) {
+        conflicts.push({ field: 'tokenDecimals', existing: String(existingFill.tokenDecimals), incoming: String(input.tokenDecimals) });
       }
       if (conflicts.length > 0) {
         throw new BookingEvidenceConflictError(input.executionId, conflicts);
@@ -814,12 +1108,16 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
       considerationLamports: input.considerationLamports,
       feeLamports: input.feeLamports,
       rentLamports: input.rentLamports,
+      walletDeltaLamports: input.walletDeltaLamports,
+      otherAttributedNetFlowLamports: input.otherAttributedNetFlowLamports,
+      tokenDeltaRaw: input.tokenDeltaRaw,
       tokenDecimals: input.tokenDecimals,
       signature: input.txSignature ?? '',
       executedAt: input.executedAt,
     };
     let allocated: string | null = null;
     let netProceeds: string | null = null;
+    let grossRealizedPnl: string | null = null;
     let realized: string | null = null;
     if (input.side === 'BUY') {
       await this.positions.openExact(exactInput);
@@ -827,15 +1125,19 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
       const close = await this.positions.closeExact(exactInput);
       allocated = close.allocatedCostBasisLamports;
       netProceeds = close.netProceedsLamports;
+      grossRealizedPnl = close.grossRealizedPnlLamports;
       realized = close.realizedPnlLamports;
     }
 
     // ── Stage 6: realized-PnL day update (SELL only) ──
     throwIfFault('pnl');
     if (input.side === 'SELL') {
+      // MB-00B-R1 (B-01): gross proceeds, gross realized PnL (SIGNED) and
+      // net realized PnL (SIGNED) are separate quantities.
       await this.pnl.bookExact({
         accountingDate: utcAccountingDate(input.executedAt),
-        grossRealizedLamports: consideration,
+        grossProceedsLamports: consideration,
+        grossRealizedPnlLamports: BigInt(grossRealizedPnl!),
         feesLamports: fee,
         netRealizedLamports: BigInt(realized!), // SIGNED — losses are negative
       });
