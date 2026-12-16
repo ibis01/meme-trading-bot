@@ -57,6 +57,41 @@ class StubReconciler implements Reconciler {
 }
 
 /**
+ * MB-00B exact BUY fill: 0.05 SOL trade consideration for 100 tokens
+ * (6 decimals → 100000000 base units), zero fee/rent.
+ */
+const CONFIRMED_BUY = {
+  considerationLamports: '50000000',
+  feeLamports: '0',
+  rentLamports: '0',
+  filledLamports: '50000000',
+  tokenQuantityRaw: '100000000',
+  tokenDecimals: 6,
+};
+
+const confirmedBuy = (): ReconciliationResult => ({
+  status: 'CONFIRMED',
+  filledAmountSol: 0.05,
+  filledTokenAmount: 100,
+  filledTokenAmountRaw: '100000000',
+  ...CONFIRMED_BUY,
+});
+
+/** A DIFFERENT fill claiming the same execution (contradiction fixture). */
+const confirmedBuyConflicting = (): ReconciliationResult => ({
+  status: 'CONFIRMED',
+  filledAmountSol: 0.42,
+  filledTokenAmount: 777,
+  filledTokenAmountRaw: '777000000',
+  considerationLamports: '42000000',
+  feeLamports: '0',
+  rentLamports: '0',
+  filledLamports: '42000000',
+  tokenQuantityRaw: '777000000',
+  tokenDecimals: 6,
+});
+
+/**
  * Fixture runner factory. Default = explicitly AUTHORIZED booking (MB-00A
  * acceptance A-03 allows tests to enable isolated fixture execution; jest
  * runs with NODE_ENV=test). The default-refusal behavior has its own tests
@@ -73,7 +108,14 @@ const mkRunner = (
     executions,
     proposals,
     reconciler,
-    new InMemoryFillBookkeeper(new InMemoryPositionLedger(), new InMemoryPnlStore()),
+    // MB-00B: the bookkeeper validates identity against the SAME persisted
+    // execution/proposal rows the runner scans.
+    new InMemoryFillBookkeeper(
+      new InMemoryPositionLedger(),
+      new InMemoryPnlStore(),
+      executions,
+      proposals,
+    ),
     options,
   );
 
@@ -115,12 +157,7 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
     await executions.save(mkExec());
     await proposals.save(mkProp());
 
-    const runner = mkRunner(executions, proposals, new StubReconciler({
-      status: 'CONFIRMED',
-      filledAmountSol: 0.05,
-      filledTokenAmount: 100,
-      filledTokenAmountRaw: '100000000',
-    }));
+    const runner = mkRunner(executions, proposals, new StubReconciler(confirmedBuy()));
     const r = await runner.runOnce();
 
     expect(r.scanned).toBe(1);
@@ -132,11 +169,16 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
     // MB-00A: fill evidence persisted with the execution row.
     expect(exec.bookedAt).not.toBeNull();
     expect(exec.bookingState).toBe('BOOKED');
+    // MB-00B: the recorded evidence is EXACT — derived from the integer
+    // lamports / base units, never from floats.
     expect(exec.fillEvidence).toEqual({
       filledAmountSol: '0.05',
       filledTokenAmount: '100',
       filledTokenAmountRaw: '100000000',
       fillSide: 'BUY',
+      filledLamports: '50000000',
+      feeLamports: '0',
+      tokenDecimals: 6,
     });
     expect((await proposals.listRecent(1))[0].status).toBe('EXECUTED');
     // Booked rows leave every queue.
@@ -149,9 +191,7 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
     const proposals = new InMemoryProposalStore();
     await executions.save(mkExec());
     await proposals.save(mkProp());
-    const runner = mkRunner(executions, proposals, new StubReconciler({
-      status: 'CONFIRMED', filledAmountSol: 0.05, filledTokenAmount: 100,
-    }));
+    const runner = mkRunner(executions, proposals, new StubReconciler(confirmedBuy()));
 
     const first = await runner.runOnce();
     expect(first.booked).toBe(1);
@@ -217,9 +257,7 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
     await executions.save(mkExec({ status: 'CONFIRMED' }));
     await proposals.save(mkProp());
 
-    const runner = mkRunner(executions, proposals, new StubReconciler({
-      status: 'CONFIRMED', filledAmountSol: 0.05, filledTokenAmount: 100,
-    }));
+    const runner = mkRunner(executions, proposals, new StubReconciler(confirmedBuy()));
     const r = await runner.runOnce();
     expect(r.scanned).toBe(1);
     expect(r.booked).toBe(1);
@@ -228,32 +266,75 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
     expect(exec.fillEvidence!.fillSide).toBe('BUY');
   });
 
-  it('skips already-booked repair-queue rows without double counting', async () => {
+  it('already-booked rows leave the repair queue — never booked twice (MB-00B atomic booking)', async () => {
     const executions = new InMemoryExecutionStore();
     const proposals = new InMemoryProposalStore();
     await executions.save(mkExec({ status: 'CONFIRMED' }));
     await proposals.save(mkProp());
 
-    const bookkeeper = new InMemoryFillBookkeeper(new InMemoryPositionLedger(), new InMemoryPnlStore());
-    const booking = {
+    const bookkeeper = new InMemoryFillBookkeeper(
+      new InMemoryPositionLedger(), new InMemoryPnlStore(), executions, proposals,
+    );
+    await bookkeeper.applyConfirmedFill({
       executionId: 'e1', proposalId: 'p1', tradeRequestId: 'sig:1',
       tokenMint: 'mint', side: 'BUY' as const,
-      filledAmountSol: 0.05, filledTokenAmount: 100,
+      ...CONFIRMED_BUY,
       txSignature: 'sig_xyz', executedAt: Date.now(),
-    };
-    await bookkeeper.applyConfirmedFill(booking);
+    });
+    // MB-00B: booking and evidence stamping happen together — the row left
+    // the repair queue the moment the fill was booked.
+    expect(await executions.listPendingBookings(10)).toHaveLength(0);
+    expect((await executions.getByRequestId('sig:1'))!.bookingState).toBe('BOOKED');
 
     const runner = new ReconciliationRunner(
       executions, proposals,
-      new StubReconciler({ status: 'CONFIRMED', filledAmountSol: 0.05, filledTokenAmount: 100 }),
+      new StubReconciler(confirmedBuy()),
       bookkeeper,
       { bookingAuthorized: true },
     );
     const r = await runner.runOnce();
-    expect(r.resolved).toBe(1);
-    expect(r.booked).toBe(0); // idempotent skip — nothing double-counted
+    expect(r.scanned).toBe(0); // nothing left to scan — nothing double-counted
+    expect(r.booked).toBe(0);
     expect(r.bookingUnauthorized).toBe(0);
-    expect((await executions.getByRequestId('sig:1'))!.bookingState).toBe('BOOKED');
+  });
+
+  it('converges a pre-existing LEDGER fill as BOOKED_LEGACY — never a second fill', async () => {
+    // The legacy confirm path (PostgresPositionLedger.open/close) wrote a
+    // position_fills row but NEVER stamped the execution row. The runner's
+    // booking must converge to LEDGER evidence instead of double-booking.
+    const executions = new InMemoryExecutionStore();
+    const proposals = new InMemoryProposalStore();
+    await executions.save(mkExec({ status: 'CONFIRMED' }));
+    await proposals.save(mkProp());
+
+    const positions = new InMemoryPositionLedger();
+    const pnl = new InMemoryPnlStore();
+    await positions.openExact({
+      tokenMint: 'mint', tradeRequestId: 'sig:1',
+      quantityRaw: CONFIRMED_BUY.tokenQuantityRaw,
+      considerationLamports: CONFIRMED_BUY.considerationLamports,
+      feeLamports: CONFIRMED_BUY.feeLamports,
+      rentLamports: CONFIRMED_BUY.rentLamports,
+      tokenDecimals: CONFIRMED_BUY.tokenDecimals,
+      signature: 'sig_xyz', executedAt: Date.now(),
+    });
+
+    const runner = new ReconciliationRunner(
+      executions, proposals,
+      new StubReconciler(confirmedBuy()),
+      new InMemoryFillBookkeeper(positions, pnl, executions, proposals),
+      { bookingAuthorized: true },
+    );
+    const r = await runner.runOnce();
+    expect(r.resolved).toBe(1);
+    expect(r.booked).toBe(0); // converged, not re-booked
+    expect(r.bookingUnauthorized).toBe(0);
+    const exec = (await executions.getByRequestId('sig:1'))!;
+    // LEDGER convergence records the classification WITHOUT fabricating a
+    // booking timestamp or any financial evidence.
+    expect(exec.bookingState).toBe('BOOKED_LEGACY');
+    expect(exec.bookedAt ?? null).toBeNull();
+    expect(exec.fillEvidence ?? null).toBeNull();
   });
 
   it('counts booking failures and keeps rows in the repair queue (Rule 23)', async () => {
@@ -268,9 +349,7 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
       proposal: { ...mkProp().proposal, side: 'SELL' as const, amountSol: undefined, sellPercentBps: 10_000 },
     };
     await proposals.save(sellProp);
-    const runner = mkRunner(executions, proposals, new StubReconciler({
-      status: 'CONFIRMED', filledAmountSol: 0.05, filledTokenAmount: 100,
-    }));
+    const runner = mkRunner(executions, proposals, new StubReconciler(confirmedBuy()));
     const r = await runner.runOnce();
     expect(r.bookingFailures).toBe(1);
     // The row stays in the repair queue — visible to the next pass.
@@ -283,23 +362,21 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
     // The row already carries the ORIGINAL canonical fill evidence (written
     // when the fill was booked) but is still unclassified — the repair-queue
     // shape whose convergence path a conflicting replay would hit.
-    await executions.save(mkExec({
-      status: 'CONFIRMED',
-      fillEvidence: {
-        filledAmountSol: '0.05',
-        filledTokenAmount: '100',
-        filledTokenAmountRaw: '100000000',
-        fillSide: 'BUY',
-      },
-    }));
+    await executions.save(mkExec({ status: 'CONFIRMED' }));
     await proposals.save(mkProp());
 
-    const bookkeeper = new InMemoryFillBookkeeper(new InMemoryPositionLedger(), new InMemoryPnlStore());
-    await bookkeeper.applyConfirmedFill({
-      executionId: 'e1', proposalId: 'p1', tradeRequestId: 'sig:1',
-      tokenMint: 'mint', side: 'BUY',
-      filledAmountSol: 0.05, filledTokenAmount: 100, filledTokenAmountRaw: '100000000',
-      txSignature: 'sig_xyz', executedAt: Date.now(),
+    // The ORIGINAL fill exists in the ledger (unbooked row — the legacy
+    // confirm-path shape whose convergence path a conflicting replay hits).
+    const positions = new InMemoryPositionLedger();
+    const pnl = new InMemoryPnlStore();
+    await positions.openExact({
+      tokenMint: 'mint', tradeRequestId: 'sig:1',
+      quantityRaw: CONFIRMED_BUY.tokenQuantityRaw,
+      considerationLamports: CONFIRMED_BUY.considerationLamports,
+      feeLamports: CONFIRMED_BUY.feeLamports,
+      rentLamports: CONFIRMED_BUY.rentLamports,
+      tokenDecimals: CONFIRMED_BUY.tokenDecimals,
+      signature: 'sig_xyz', executedAt: Date.now(),
     });
 
     // A later reconciliation pass re-derives a DIFFERENT fill for the same
@@ -309,8 +386,8 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
     // ORIGINAL, verbatim.
     const runner = new ReconciliationRunner(
       executions, proposals,
-      new StubReconciler({ status: 'CONFIRMED', filledAmountSol: 0.42, filledTokenAmount: 777 }),
-      bookkeeper,
+      new StubReconciler(confirmedBuyConflicting()),
+      new InMemoryFillBookkeeper(positions, pnl, executions, proposals),
       { bookingAuthorized: true },
     );
     const r = await runner.runOnce();
@@ -319,12 +396,13 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
 
     const exec = (await executions.getByRequestId('sig:1'))!;
     expect(exec.bookingState ?? null).toBeNull(); // convergence never completed
-    expect(exec.fillEvidence).toEqual({
-      filledAmountSol: '0.05',
-      filledTokenAmount: '100',
-      filledTokenAmountRaw: '100000000',
-      fillSide: 'BUY',
-    }); // original evidence untouched — never overwritten by the replay
+    expect(exec.bookedAt ?? null).toBeNull();
+    // The ORIGINAL ledger evidence survives verbatim — the contradictory
+    // replay wrote nothing anywhere (no position mutation, no PnL, no stamp).
+    const fill = positions.findFillByTradeRequestId('sig:1')!;
+    expect(fill.quantityRaw).toBe('100000000');
+    expect(fill.considerationLamports).toBe('50000000');
+    expect((await pnl.getExact(new Date().toISOString().slice(0, 10))).netRealizedLamports).toBe(0n);
   });
 
   // ── A-03: enforced reconciliation booking authorization ──────────────
@@ -339,7 +417,7 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
 
     const runner = mkRunner(
       executions, proposals,
-      new StubReconciler({ status: 'CONFIRMED', filledAmountSol: 0.05, filledTokenAmount: 100 }),
+      new StubReconciler(confirmedBuy()),
       {}, // NO options — the production default
     );
     const r = await runner.runOnce();
@@ -368,7 +446,7 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
 
     const runner = mkRunner(
       executions, proposals,
-      new StubReconciler({ status: 'CONFIRMED', filledAmountSol: 0.05, filledTokenAmount: 100 }),
+      new StubReconciler(confirmedBuy()),
       {}, // NO options
     );
     const r = await runner.runOnce();
@@ -389,7 +467,7 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
 
     const runner = mkRunner(
       executions, proposals,
-      new StubReconciler({ status: 'CONFIRMED', filledAmountSol: 0.05, filledTokenAmount: 100 }),
+      new StubReconciler(confirmedBuy()),
       { bookingAuthorized: true },
     );
     const r = await runner.runOnce();
@@ -412,7 +490,7 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
 
       const runner = mkRunner(
         executions, proposals,
-        new StubReconciler({ status: 'CONFIRMED', filledAmountSol: 0.05, filledTokenAmount: 100 }),
+        new StubReconciler(confirmedBuy()),
         { bookingAuthorized: true }, // production must ignore this
       );
       const r = await runner.runOnce();
