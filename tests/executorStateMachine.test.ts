@@ -97,9 +97,9 @@ function mkExecutor(provider: ExecutionProvider) {
   const killSwitch = new InMemoryKillSwitch();
   const pnl = new InMemoryPnlStore();
   const positions = new InMemoryPositionLedger();
-  const riskEngine = new RiskEngine({ killSwitch, pnl, positions });
-  const proposals = new InMemoryProposalStore();
   const executions = new InMemoryExecutionStore();
+  const riskEngine = new RiskEngine({ killSwitch, pnl, positions, unresolvedGate: executions });
+  const proposals = new InMemoryProposalStore();
   const idempotency = new IdempotencyService(new MockRedis());
   const bookkeeper = new InMemoryFillBookkeeper(positions, pnl, executions, proposals);
   const executor = new TradeExecutor({
@@ -201,7 +201,8 @@ describe('TradeExecutor — state machine (P1-6)', () => {
     await killSwitch.activate('test', '1');
     const pnl = new InMemoryPnlStore();
     const positions = new InMemoryPositionLedger();
-    const riskEngine = new RiskEngine({ killSwitch, pnl, positions });
+    const ksExecutions = new InMemoryExecutionStore();
+    const riskEngine = new RiskEngine({ killSwitch, pnl, positions, unresolvedGate: ksExecutions });
     const idempotency = new IdempotencyService(new MockRedis());
     const proposals = new InMemoryProposalStore();
     await proposals.save(proposal('ks'));
