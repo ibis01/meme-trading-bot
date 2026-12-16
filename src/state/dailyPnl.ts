@@ -6,13 +6,30 @@ export interface PnlStore {
   addSol(delta: number): Promise<number>;
 }
 
-/** MB-00B: exact breakdown of one accounting day (integer lamports). */
+/**
+ * MB-00B: exact breakdown of one accounting day (integer lamports).
+ *
+ * MB-00B-R1 (B-01): GROSS PROCEEDS and GROSS REALIZED PNL are different
+ * quantities and are recorded separately:
+ *
+ *   grossProceedsLamports   = Σ trade consideration of the day's SELL fills
+ *                             (the sale side of each trade — ≥ 0).
+ *   grossRealizedPnlLamports = Σ (consideration − allocated cost basis)
+ *                             (SIGNED — a losing day is negative).
+ *   feesLamports            = Σ attributable selling fees (≥ 0).
+ *   netRealizedLamports     = gross realized PnL − fees (SIGNED).
+ *
+ * Acquisition fees are capitalized into cost basis exactly once (BUY day)
+ * and are never re-counted here.
+ */
 export interface DailyPnlExact {
   /** Σ trade consideration of SELL fills booked on this date (≥ 0). */
-  grossRealizedLamports: Lamports;
+  grossProceedsLamports: Lamports;
+  /** Σ (consideration − allocated basis) of that date (SIGNED bigint). */
+  grossRealizedPnlLamports: bigint;
   /** Σ attributable selling fees of that date (≥ 0). */
   feesLamports: Lamports;
-  /** Σ realized net PnL of that date (SIGNED bigint — a losing day is negative). */
+  /** Σ realized NET PnL of that date = gross realized PnL − fees (SIGNED). */
   netRealizedLamports: bigint;
 }
 
@@ -20,11 +37,13 @@ export interface DailyPnlExact {
 export interface ExactPnlBooking {
   /** Execution-time UTC accounting date (YYYY-MM-DD) — NOT the booking date. */
   accountingDate: string;
-  /** Trade consideration (SELL only; BUY contributes nothing). ≥ 0. */
-  grossRealizedLamports: Lamports;
-  /** Attributable fee (SELL only; BUY fees are capitalized into cost basis). ≥ 0. */
+  /** Trade consideration / gross sale proceeds (SELL only; BUY: nothing). ≥ 0. */
+  grossProceedsLamports: Lamports;
+  /** Gross realized PnL = consideration − allocated basis (SIGNED; SELL only). */
+  grossRealizedPnlLamports: bigint;
+  /** Attributable selling fee (SELL only; BUY fees are capitalized). ≥ 0. */
   feesLamports: Lamports;
-  /** Realized net PnL (SIGNED bigint; 0 for BUY fills). */
+  /** Net realized PnL = gross realized PnL − fee (SIGNED bigint; 0 for BUY). */
   netRealizedLamports: bigint;
 }
 
@@ -43,6 +62,17 @@ function todayUtc(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
+const ZERO_DAY: DailyPnlExact = {
+  grossProceedsLamports: lamports(0n),
+  grossRealizedPnlLamports: 0n,
+  feesLamports: lamports(0n),
+  netRealizedLamports: 0n,
+};
+
+function zeroDay(): DailyPnlExact {
+  return { ...ZERO_DAY, grossProceedsLamports: lamports(0n), feesLamports: lamports(0n) };
+}
+
 export class InMemoryPnlStore implements PnlStore, ExactPnlStore {
   private store = new Map<string, number>();
   private exactStore = new Map<string, DailyPnlExact>();
@@ -59,19 +89,14 @@ export class InMemoryPnlStore implements PnlStore, ExactPnlStore {
 
   async getExact(accountingDate: string): Promise<DailyPnlExact> {
     const day = this.exactStore.get(accountingDate);
-    return day
-      ? { ...day }
-      : {
-          grossRealizedLamports: lamports(0n),
-          feesLamports: lamports(0n),
-          netRealizedLamports: 0n,
-        };
+    return day ? { ...day } : zeroDay();
   }
 
   async bookExact(booking: ExactPnlBooking): Promise<DailyPnlExact> {
     const cur = await this.getExact(booking.accountingDate);
     const next: DailyPnlExact = {
-      grossRealizedLamports: lamports(cur.grossRealizedLamports + booking.grossRealizedLamports),
+      grossProceedsLamports: lamports(cur.grossProceedsLamports + booking.grossProceedsLamports),
+      grossRealizedPnlLamports: cur.grossRealizedPnlLamports + booking.grossRealizedPnlLamports,
       feesLamports: lamports(cur.feesLamports + booking.feesLamports),
       netRealizedLamports: cur.netRealizedLamports + booking.netRealizedLamports,
     };
@@ -111,24 +136,22 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
 
   async getExact(accountingDate: string): Promise<DailyPnlExact> {
     const res = await this.pool.query<{
-      gross_realized_lamports: string | number;
+      gross_proceeds_lamports: string | number;
+      gross_realized_pnl_lamports: string | number;
       fees_lamports: string | number;
       net_realized_lamports: string | number;
     }>(
-      `SELECT gross_realized_lamports, fees_lamports, net_realized_lamports
+      `SELECT gross_proceeds_lamports, gross_realized_pnl_lamports, fees_lamports, net_realized_lamports
          FROM daily_pnl WHERE date = $1`,
       [accountingDate],
     );
     if (res.rows.length === 0) {
-      return {
-        grossRealizedLamports: lamports(0n),
-        feesLamports: lamports(0n),
-        netRealizedLamports: 0n,
-      };
+      return zeroDay();
     }
     const r = res.rows[0];
     return {
-      grossRealizedLamports: lamports(String(r.gross_realized_lamports)),
+      grossProceedsLamports: lamports(String(r.gross_proceeds_lamports)),
+      grossRealizedPnlLamports: BigInt(String(r.gross_realized_pnl_lamports)),
       feesLamports: lamports(String(r.fees_lamports)),
       netRealizedLamports: BigInt(String(r.net_realized_lamports)),
     };
@@ -142,30 +165,34 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
    */
   async bookExact(booking: ExactPnlBooking): Promise<DailyPnlExact> {
     const res = await this.pool.query<{
-      gross_realized_lamports: string;
+      gross_proceeds_lamports: string;
+      gross_realized_pnl_lamports: string;
       fees_lamports: string;
       net_realized_lamports: string;
     }>(
       `INSERT INTO daily_pnl
-         (date, gross_realized_lamports, fees_lamports, net_realized_lamports)
-       VALUES ($1, $2, $3, $4)
+         (date, gross_proceeds_lamports, gross_realized_pnl_lamports, fees_lamports, net_realized_lamports)
+       VALUES ($1, $2, $3, $4, $5)
        ON CONFLICT (date)
        DO UPDATE SET
-         gross_realized_lamports = daily_pnl.gross_realized_lamports + $2,
-         fees_lamports = daily_pnl.fees_lamports + $3,
-         net_realized_lamports = daily_pnl.net_realized_lamports + $4,
+         gross_proceeds_lamports = daily_pnl.gross_proceeds_lamports + $2,
+         gross_realized_pnl_lamports = daily_pnl.gross_realized_pnl_lamports + $3,
+         fees_lamports = daily_pnl.fees_lamports + $4,
+         net_realized_lamports = daily_pnl.net_realized_lamports + $5,
          updated_at = NOW()
-       RETURNING gross_realized_lamports, fees_lamports, net_realized_lamports`,
+       RETURNING gross_proceeds_lamports, gross_realized_pnl_lamports, fees_lamports, net_realized_lamports`,
       [
         booking.accountingDate,
-        booking.grossRealizedLamports.toString(),
+        booking.grossProceedsLamports.toString(),
+        booking.grossRealizedPnlLamports.toString(),
         booking.feesLamports.toString(),
         booking.netRealizedLamports.toString(),
       ],
     );
     const r = res.rows[0];
     return {
-      grossRealizedLamports: lamports(r.gross_realized_lamports),
+      grossProceedsLamports: lamports(r.gross_proceeds_lamports),
+      grossRealizedPnlLamports: BigInt(r.gross_realized_pnl_lamports),
       feesLamports: lamports(r.fees_lamports),
       netRealizedLamports: BigInt(r.net_realized_lamports),
     };
