@@ -1,5 +1,6 @@
 import { KillSwitchStore } from '../state/killSwitch';
 import { PnlStore } from '../state/dailyPnl';
+import { AccountingUnresolvedGate } from '../state/executions';
 /** Rule 6: the RiskEngine only needs the open-position count. */
 export interface OpenPositionCounter {
   getOpenCount(): Promise<number>;
@@ -11,8 +12,20 @@ import { Lamports } from '../financial/exact';
 export interface RiskEngineStores {
   killSwitch: KillSwitchStore;
   /** MB-00B: the store must expose the exact lamport PnL view. */
-  pnl: PnlStore & { getExact(accountingDate: string): Promise<{ netRealizedLamports: bigint; grossRealizedLamports: Lamports; feesLamports: Lamports }> };
+  pnl: PnlStore & {
+    getExact(accountingDate: string): Promise<{
+      netRealizedLamports: bigint;
+      grossProceedsLamports: Lamports;
+      grossRealizedPnlLamports: bigint;
+      feesLamports: Lamports;
+    }>;
+  };
   positions: OpenPositionCounter;
+  /**
+   * MB-00B-R1 (B-09): the authoritative persistent unresolved-accounting
+   * state — SUBMITTED/UNKNOWN outcomes plus CONFIRMED-unbooked repair rows.
+   */
+  unresolvedGate: AccountingUnresolvedGate;
 }
 
 /**
@@ -29,10 +42,18 @@ export class RiskEngine {
   }
 
   private async buildSnapshot(): Promise<RiskSnapshot> {
-    const [ks, pnl, openPositions] = await Promise.all([
+    const [ks, pnl, openPositions, unresolvedCount] = await Promise.all([
       this.stores.killSwitch.get(),
       this.stores.pnl.getExact(new Date().toISOString().slice(0, 10)),
       this.stores.positions.getOpenCount(),
+      // MB-00B-R1 (B-09): a MISSING gate or a gate-store failure must both
+      // FAIL CLOSED, not crash the snapshot — the count becomes undefined
+      // and the entry gate rejects every BUY with ACCOUNTING_GATE_UNAVAILABLE.
+      Promise.resolve(
+        (this.stores as { unresolvedGate?: AccountingUnresolvedGate }).unresolvedGate,
+      )
+        .then((g) => (g ? g.countUnresolvedAccounting() : undefined))
+        .catch(() => undefined),
     ]);
     // MB-00B: the gate input is the EXACT net realized lamports of the UTC
     // accounting day (signed). The float dailyPnLSol is derived from it for
@@ -44,6 +65,7 @@ export class RiskEngine {
       now: Date.now(),
       dailyNetRealizedLamports: netLamports.toString(),
       dailyPnLSol: Number(netLamports) / 1_000_000_000,
+      unresolvedAccountingCount: unresolvedCount,
     };
   }
 }

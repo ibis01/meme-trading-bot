@@ -48,4 +48,11 @@ export interface RiskSnapshot {
    * value only and is never used for the gate.
    */
   dailyNetRealizedLamports?: string;
+  /**
+   * MB-00B-R1 (B-09): the authoritative count of executions whose accounting
+   * is unresolved (SUBMITTED/UNKNOWN outcomes plus CONFIRMED-unbooked repair
+   * rows), from persistent state. UNDEFINED = the count could not be
+   * established — the entry gate fails CLOSED on it (new BUYs blocked).
+   */
+  unresolvedAccountingCount?: number;
 }

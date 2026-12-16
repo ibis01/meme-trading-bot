@@ -50,15 +50,28 @@ export interface PositionFill {
   // ── MB-00B exact evidence (authoritative) ──
   executionId?: string;
   tokenMint?: string;
+  /** Booked quantity magnitude (abs). EXACT base units. */
   quantityRaw?: string;
+  /** MB-00B-R1 (B-04): SIGNED token base-unit delta (direction-verified). */
+  tokenDeltaRaw?: string;
   considerationLamports?: string;
   feeLamports?: string;
+  /** Wallet-attributed refundable rent, created − released (SIGNED). */
   rentLamports?: string;
+  /** MB-00B-R1 (B-02): authoritative actual wallet SOL delta (SIGNED). */
+  walletDeltaLamports?: string;
+  /** MB-00B-R1 (B-02): attributed non-trade wallet SOL movements (SIGNED). */
+  otherFlowLamports?: string;
   /** SELL only: allocated cost basis in lamports. */
   allocatedCostBasisLamports?: string;
   /** SELL only: net proceeds (consideration − fee) in lamports. */
   netProceedsLamports?: string;
-  /** SELL only: realized PnL in lamports (SIGNED — losses are negative). */
+  /**
+   * SELL only: GROSS realized PnL = consideration − allocated basis
+   * (SIGNED — losses negative). MB-00B-R1 (B-01).
+   */
+  grossRealizedPnlLamports?: string;
+  /** SELL only: NET realized PnL = gross realized PnL − fee (SIGNED). */
   realizedPnlLamports?: string;
   tokenDecimals?: number;
   bookingProvenance?: 'CANONICAL' | 'LEGACY';
@@ -143,8 +156,14 @@ export interface ExactOpenPositionInput {
   considerationLamports: string;
   /** Attributable acquisition fee (lamports digit string, ≥ 0). */
   feeLamports: string;
-  /** Refundable rent balance change (SIGNED lamports string). Evidence only. */
+  /** Wallet-attributed refundable rent balance change (SIGNED lamports string). Evidence only. */
   rentLamports: string;
+  /** MB-00B-R1 (B-02): authoritative actual wallet SOL delta (SIGNED). */
+  walletDeltaLamports: string;
+  /** MB-00B-R1 (B-02): attributed non-trade wallet SOL movements (SIGNED). */
+  otherAttributedNetFlowLamports: string;
+  /** MB-00B-R1 (B-04): SIGNED token base-unit delta (BUY > 0). */
+  tokenDeltaRaw: string;
   tokenDecimals: number;
   signature: string;
   /** Execution timestamp — drives the fill's accounting_date attribution. */
@@ -166,7 +185,14 @@ export interface ExactClosePositionInput {
   considerationLamports: string;
   /** Attributable selling fee (lamports digit string, ≥ 0). */
   feeLamports: string;
+  /** Wallet-attributed refundable rent (SIGNED lamports string). */
   rentLamports: string;
+  /** MB-00B-R1 (B-02): authoritative actual wallet SOL delta (SIGNED). */
+  walletDeltaLamports: string;
+  /** MB-00B-R1 (B-02): attributed non-trade wallet SOL movements (SIGNED). */
+  otherAttributedNetFlowLamports: string;
+  /** MB-00B-R1 (B-04): SIGNED token base-unit delta (SELL < 0). */
+  tokenDeltaRaw: string;
   tokenDecimals: number;
   signature: string;
   executedAt: number;
@@ -178,7 +204,12 @@ export interface ExactClosePositionResult {
   allocatedCostBasisLamports: string;
   /** consideration − fee (lamports). */
   netProceedsLamports: string;
-  /** net proceeds − allocated (SIGNED lamports — losses negative). */
+  /**
+   * GROSS realized PnL = consideration − allocated basis (SIGNED — losses
+   * negative). MB-00B-R1 (B-01).
+   */
+  grossRealizedPnlLamports: string;
+  /** NET realized PnL = gross realized PnL − fee (SIGNED lamports). */
   realizedPnlLamports: string;
   remainingQuantityRaw: string;
   remainingCostBasisLamports: string;

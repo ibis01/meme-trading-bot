@@ -105,6 +105,22 @@ export function evaluateRisk(
   }
 
   if (isBuy) {
+    // MB-00B-R1 (B-09) — fail-closed entry gate on unresolved accounting:
+    // new BUYs are blocked while any execution's accounting is unresolved
+    // (SUBMITTED/UNKNOWN outcome or CONFIRMED-but-unbooked repair row).
+    // Risk-reducing EXITS are never blocked by this gate (flatten-mode
+    // parity with the daily-loss gate). Missing state fails CLOSED.
+    if (snapshot.unresolvedAccountingCount === undefined) {
+      return { allowed: false, reason: 'ACCOUNTING_GATE_UNAVAILABLE', evidence };
+    }
+    if (snapshot.unresolvedAccountingCount > 0) {
+      return {
+        allowed: false,
+        reason: 'UNRESOLVED_ACCOUNTING_BLOCKED',
+        evidence: { ...evidence, unresolvedAccountingCount: snapshot.unresolvedAccountingCount },
+      };
+    }
+
     // Rule 8 — token security gates (entry-only; exits bypass, see C2)
     if (!proposal.security.mintAuthorityDisabled) {
       return { allowed: false, reason: 'MINT_AUTHORITY_ACTIVE', evidence };

@@ -42,7 +42,7 @@ export function buildPaperApp(prices: Record<string, number> = {}) {
   const oracle = new StaticPriceOracle(prices);
   const provider = new PaperExecutionProvider(oracle);
 
-  const riskEngine = new RiskEngine({ killSwitch, pnl, positions });
+  const riskEngine = new RiskEngine({ killSwitch, pnl, positions, unresolvedGate: executions });
   const orchestrator = new ProposalOrchestrator({
     riskEngine, security, idempotency, proposals, signals,
   });
