@@ -45,6 +45,7 @@ import {
   InMemoryExecutionStore,
   PostgresExecutionStore,
   ExecutionStore,
+  AccountingUnresolvedGate,
 } from '../state/executions';
 import {
   InMemorySignalStore,
@@ -250,6 +251,9 @@ export function buildProductionApp(): ProductionApp {
     killSwitch,
     pnl: pnl as PnlStore & ExactPnlStore,
     positions,
+    // MB-00B-R1 (B-09): the executions store IS the authoritative persistent
+    // unresolved-accounting gate (Postgres and in-memory both implement it).
+    unresolvedGate: executions as ExecutionStore & AccountingUnresolvedGate,
   });
 
   const orchestrator = new ProposalOrchestrator({

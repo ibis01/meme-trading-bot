@@ -269,7 +269,10 @@ export class InMemoryPositionLedger implements PositionLedger {
       // attributable fee are never booked as negative proceeds.
       throw new Error('BOOKING_SELL_PROCEEDS_BELOW_FEE');
     }
-    const realized = (net - allocated) as bigint; // signed
+    // MB-00B-R1 (B-01): gross realized PnL = consideration − allocated basis
+    // (SIGNED); net realized PnL = gross − fee (SIGNED).
+    const grossRealized = (consideration - allocated) as bigint;
+    const realized = (grossRealized - fee) as bigint;
 
     const remainingQty = held - sold;
     const remainingBasis = basis - allocated;
@@ -293,6 +296,7 @@ export class InMemoryPositionLedger implements PositionLedger {
       tokenDecimals: input.tokenDecimals,
       allocatedCostBasisLamports: allocated.toString(),
       netProceedsLamports: net.toString(),
+      grossRealizedPnlLamports: grossRealized.toString(),
       realizedPnlLamports: realized.toString(),
     });
 
@@ -300,6 +304,7 @@ export class InMemoryPositionLedger implements PositionLedger {
       positionId: existing.id,
       allocatedCostBasisLamports: allocated.toString(),
       netProceedsLamports: net.toString(),
+      grossRealizedPnlLamports: grossRealized.toString(),
       realizedPnlLamports: realized.toString(),
       remainingQuantityRaw: remainingQty.toString(),
       remainingCostBasisLamports: remainingBasis.toString(),
@@ -338,6 +343,7 @@ export class InMemoryPositionLedger implements PositionLedger {
       tokenDecimals: number;
       allocatedCostBasisLamports?: string;
       netProceedsLamports?: string;
+      grossRealizedPnlLamports?: string;
       realizedPnlLamports?: string;
     },
   ): void {
@@ -360,11 +366,15 @@ export class InMemoryPositionLedger implements PositionLedger {
       executedAt: input.executedAt,
       tokenMint: input.tokenMint,
       quantityRaw: exact.quantityRaw,
+      tokenDeltaRaw: input.tokenDeltaRaw,
       considerationLamports: exact.considerationLamports,
       feeLamports: exact.feeLamports,
       rentLamports: exact.rentLamports,
+      walletDeltaLamports: input.walletDeltaLamports,
+      otherFlowLamports: input.otherAttributedNetFlowLamports,
       allocatedCostBasisLamports: exact.allocatedCostBasisLamports,
       netProceedsLamports: exact.netProceedsLamports,
+      grossRealizedPnlLamports: exact.grossRealizedPnlLamports,
       realizedPnlLamports: exact.realizedPnlLamports,
       tokenDecimals: exact.tokenDecimals,
       bookingProvenance: 'CANONICAL',
