@@ -21,6 +21,19 @@ export interface ReconciliationResult {
   filledTokenAmountRaw?: string;
   filledPriceUsd?: number;
   error?: string;
+  // ── MB-00B exact accounting fields (REQUIRED for a CONFIRMED fill) ──
+  /** Trade-only SOL consideration (lamports digit string, ≥ 0). */
+  considerationLamports?: string;
+  /** Network + priority fee (lamports digit string, ≥ 0). */
+  feeLamports?: string;
+  /** Refundable rent balance change (SIGNED lamports string). */
+  rentLamports?: string;
+  /** Total wallet SOL delta magnitude (lamports digit string, ≥ 0). */
+  filledLamports?: string;
+  /** EXACT token quantity in integer base units (digit string). */
+  tokenQuantityRaw?: string;
+  /** Validated token decimals of the traded mint. */
+  tokenDecimals?: number;
 }
 
 /** Mint/side of the trade behind an execution, resolved by the runner. */

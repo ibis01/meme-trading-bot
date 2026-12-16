@@ -1,7 +1,7 @@
 import { SolanaRpcClient } from '../data/solanaRpc';
 import { StoredExecution } from '../state/executions';
 import { Reconciler, ReconciliationResult, ReconciliationContext } from './reconciliation';
-import { deriveFillFromTransaction, DerivableTransaction } from './fillDerivation';
+import { deriveExactFillFromTransaction, DerivableTransaction } from './fillDerivation';
 import { logger } from '../utils/logger';
 
 /**
@@ -73,7 +73,11 @@ export class RpcReconciler implements Reconciler {
       return { status: 'STILL_UNKNOWN', error: 'RECONCILE_DECIMALS_UNAVAILABLE' };
     }
 
-    const derived = deriveFillFromTransaction(tx as DerivableTransaction, {
+    // MB-00B: THE canonical exact derivation — integer lamports and integer
+    // base units only, shared with the immediate confirm path. A CONFIRMED
+    // result without exact amounts is impossible: without them it stays
+    // unresolved (STILL_UNKNOWN) so no fill can ever be booked from floats.
+    const derived = deriveExactFillFromTransaction(tx as DerivableTransaction, {
       walletAddress: this.walletAddress,
       tokenMint: context.tokenMint,
       isBuy: context.side === 'BUY',
@@ -87,7 +91,13 @@ export class RpcReconciler implements Reconciler {
       status: 'CONFIRMED',
       filledAmountSol: derived.amountSol,
       filledTokenAmount: derived.tokenAmount,
-      filledTokenAmountRaw: derived.tokenAmountRaw,
+      filledTokenAmountRaw: derived.tokenQuantityRaw,
+      considerationLamports: derived.considerationLamports,
+      feeLamports: derived.feeLamports,
+      rentLamports: derived.rentLamports,
+      filledLamports: derived.filledLamports,
+      tokenQuantityRaw: derived.tokenQuantityRaw,
+      tokenDecimals: derived.tokenDecimals,
     };
   }
 }
