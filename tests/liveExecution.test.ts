@@ -582,7 +582,7 @@ describe('LiveExecutionProvider (Rule 11 pipeline)', () => {
     expect(out.error).toBe('VERIFY_WALLET_NOT_IN_TX');
   });
 
-  it('confirmed but zero deltas → UNKNOWN (UNUSABLE_FILL_AMOUNTS)', async () => {
+  it('confirmed but zero deltas → UNKNOWN (MB-00B-R1 typed TOKEN_DELTA_ZERO — no tokens moved is a distinct refusal, not a fill)', async () => {
     const tx = confirmedBuyTx();
     tx.meta.postBalances = tx.meta.preBalances; // no SOL moved
     tx.meta.postTokenBalances = tx.meta.preTokenBalances; // no tokens moved
@@ -595,7 +595,9 @@ describe('LiveExecutionProvider (Rule 11 pipeline)', () => {
     );
     const out = await provider.execute(makeReq());
     expect(out.status).toBe('UNKNOWN');
-    expect(out.error).toBe('UNUSABLE_FILL_AMOUNTS');
+    // MB-00B-R1 (B-04/B-06): a zero token delta is a DISTINCT typed refusal
+    // (never coalesced into a generic unusable-fill error).
+    expect(out.error).toBe('TOKEN_DELTA_ZERO');
   });
 
   it('SELL path: fetches decimals, sells the exact raw amount, derives SOL received (fee-adjusted)', async () => {
