@@ -131,8 +131,12 @@ function bookingFor(
     considerationLamports: o.considerationLamports,
     feeLamports: o.feeLamports,
     rentLamports: '0',
-    filledLamports: (BigInt(o.considerationLamports) + BigInt(o.feeLamports)).toString(),
+    // MB-00B-R1 (B-02): authoritative SIGNED wallet-delta evidence from the
+    // signed balance equation (BUY: −C − fee − rent + other; SELL: +C − …).
+    walletDeltaLamports: ((o.side === 'BUY' ? -1n : 1n) * BigInt(o.considerationLamports) - BigInt(o.feeLamports)).toString(),
+    otherAttributedNetFlowLamports: '0',
     tokenQuantityRaw: o.tokenQuantityRaw,
+    tokenDeltaRaw: (o.side === 'BUY' ? BigInt(o.tokenQuantityRaw) : -BigInt(o.tokenQuantityRaw)).toString(),
     tokenDecimals: o.tokenDecimals ?? DECIMALS,
     txSignature: o.txSignature ?? `sig_${seeded.executionId}`,
     executedAt: o.executedAt,
@@ -209,7 +213,7 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
         'booking_provenance', 'accounting_date',
       ]));
       const pnl = await cols('daily_pnl');
-      expect(pnl).toEqual(expect.arrayContaining(['gross_realized_lamports', 'fees_lamports', 'net_realized_lamports']));
+      expect(pnl).toEqual(expect.arrayContaining(['gross_proceeds_lamports', 'gross_realized_pnl_lamports', 'fees_lamports', 'net_realized_lamports']));
       const exec = await cols('executions');
       expect(exec).toEqual(expect.arrayContaining(['filled_lamports', 'fee_lamports', 'token_decimals']));
     });
@@ -324,10 +328,14 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
       expect(String(sell.fee_lamports)).toBe('5000');
 
       const day = (await pool.query(
-        `SELECT gross_realized_lamports, fees_lamports, net_realized_lamports
+        `SELECT gross_proceeds_lamports, gross_realized_pnl_lamports, fees_lamports, net_realized_lamports
            FROM daily_pnl WHERE date = '2026-12-15'`,
       )).rows[0];
-      expect(String(day.gross_realized_lamports)).toBe('42000000');
+      // MB-00B-R1 (B-01): gross proceeds, GROSS realized PnL (signed) and
+      // NET realized PnL (signed) are separate columns.
+      expect(String(day.gross_proceeds_lamports)).toBe('42000000');
+      expect(String(day.gross_realized_pnl_lamports)).toBe('9996000');
+      expect(String(day.net_realized_lamports)).toBe('9991000');
       expect(String(day.fees_lamports)).toBe('5000');
       expect(String(day.net_realized_lamports)).toBe('9991000');
       // BUY days contribute nothing (fees capitalized once — no double-count).
@@ -481,10 +489,11 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
       expect(String(pgFill.realized_pnl_lamports)).toBe(memFill.realizedPnlLamports);
 
       const pgDay = (await pool.query(
-        `SELECT gross_realized_lamports, fees_lamports, net_realized_lamports FROM daily_pnl WHERE date = '2026-12-15'`,
+        `SELECT gross_proceeds_lamports, gross_realized_pnl_lamports, fees_lamports, net_realized_lamports FROM daily_pnl WHERE date = '2026-12-15'`,
       )).rows[0];
       const memDay = await memPnl.getExact('2026-12-15');
-      expect(String(pgDay.gross_realized_lamports)).toBe(memDay.grossRealizedLamports.toString());
+      expect(String(pgDay.gross_proceeds_lamports)).toBe(memDay.grossProceedsLamports.toString());
+      expect(String(pgDay.gross_realized_pnl_lamports)).toBe(memDay.grossRealizedPnlLamports.toString());
       expect(String(pgDay.fees_lamports)).toBe(memDay.feesLamports.toString());
       expect(String(pgDay.net_realized_lamports)).toBe(memDay.netRealizedLamports.toString());
     });
@@ -538,7 +547,10 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
       const buy = await seed('BUY', t);
       const booking = bookingFor(buy, { side: 'BUY', ...GOLDEN.buy1, executedAt: t });
       await bookkeeper.applyConfirmedFill(booking);
-      const contradictory = { ...booking, considerationLamports: '51000000', filledLamports: '51005000' };
+      // MB-00B-R1: the contradiction must be EQUATION-CONSISTENT so it reaches
+      // the immutable-evidence conflict layer (a fabricated delta is rejected
+      // earlier by the signed-balance-equation gate).
+      const contradictory = { ...booking, considerationLamports: '51000000', walletDeltaLamports: '-51005000' };
       const outcomes = await Promise.allSettled([
         bookkeeper.applyConfirmedFill(contradictory),
         bookkeeper.applyConfirmedFill(contradictory),
@@ -573,9 +585,9 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
       // Basis 50_000_000: each SELL allocates floor(50M × 40/100) = 20M.
       expect(String(pos.total_cost_basis_lamports)).toBe('10000000');
       const day = (await pool.query(
-        `SELECT gross_realized_lamports, net_realized_lamports FROM daily_pnl WHERE date = '2026-12-15'`,
+        `SELECT gross_proceeds_lamports, gross_realized_pnl_lamports, net_realized_lamports FROM daily_pnl WHERE date = '2026-12-15'`,
       )).rows[0];
-      expect(String(day.gross_realized_lamports)).toBe('40000000');
+      expect(String(day.gross_proceeds_lamports)).toBe('40000000');
       // Each SELL: net 20M − allocated 20M = 0 realized.
       expect(String(day.net_realized_lamports)).toBe('0');
     });
@@ -662,9 +674,9 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
       await bookkeeper.applyConfirmedFill(bookingFor(sell, { side: 'SELL', considerationLamports: '60000000', feeLamports: '0', tokenQuantityRaw: '50000000', executedAt: execTime }));
 
       const d15 = (await pool.query(
-        `SELECT gross_realized_lamports, net_realized_lamports FROM daily_pnl WHERE date = '2026-12-15'`,
+        `SELECT gross_proceeds_lamports, net_realized_lamports FROM daily_pnl WHERE date = '2026-12-15'`,
       )).rows[0];
-      expect(String(d15.gross_realized_lamports)).toBe('60000000');
+      expect(String(d15.gross_proceeds_lamports)).toBe('60000000');
       // Nothing leaked into the 16th.
       const d16 = (await pool.query(
         `SELECT count(*)::int AS n FROM daily_pnl WHERE date = '2026-12-16'`,
@@ -689,8 +701,10 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
         considerationLamports: GOLDEN.sell.considerationLamports,
         feeLamports: GOLDEN.sell.feeLamports,
         rentLamports: '0',
-        filledLamports: '42005000',
+        walletDeltaLamports: '41995000',
+        otherAttributedNetFlowLamports: '0',
         tokenQuantityRaw: GOLDEN.sell.tokenQuantityRaw,
+        tokenDeltaRaw: `-${GOLDEN.sell.tokenQuantityRaw}`,
         tokenDecimals: DECIMALS,
       };
       const runner = new ReconciliationRunner(
@@ -703,9 +717,18 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
       const r = await runner.runOnce();
       expect(r.booked).toBe(1);
       const day = (await pool.query(
-        `SELECT gross_realized_lamports FROM daily_pnl WHERE date = '2026-12-15'`,
+        `SELECT gross_proceeds_lamports, gross_realized_pnl_lamports, net_realized_lamports
+           FROM daily_pnl WHERE date = '2026-12-15'`,
       )).rows[0];
-      expect(String(day.gross_realized_lamports)).toBe('42000000'); // execution date
+      // MB-00B-R1 (B-01): gross proceeds, GROSS realized PnL (signed) and
+      // NET realized PnL (signed) are separate columns. This scenario's
+      // position is a single BUY (100M units / 50_005_000 basis), so the
+      // 60M-unit SELL allocates floor(50_005_000 × 60/100) = 30_003_000:
+      //   gross realized PnL = 42_000_000 − 30_003_000 = 11_997_000
+      //   net realized PnL  = gross − 5_000 fee = 11_992_000
+      expect(String(day.gross_proceeds_lamports)).toBe('42000000');
+      expect(String(day.gross_realized_pnl_lamports)).toBe('11997000');
+      expect(String(day.net_realized_lamports)).toBe('11992000'); // execution date
     });
   });
 
@@ -723,7 +746,17 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
         await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
         await admin.query(`CREATE DATABASE ${dbName}`);
         await admin.end();
-        pool2 = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, `/${dbName}`) });
+        // MB-00B-R1: the dbName substitution must be robust to URIs that
+        // carry a query suffix (e.g. unix-socket ?host=… URIs) — the last
+        // path segment of a query param is NOT the database name.
+        const dbUrlFor = (name: string): string => {
+          if (TEST_DB_URL.includes('?')) {
+            const [base, query] = TEST_DB_URL.split('?');
+            return `${base.slice(0, base.lastIndexOf('/'))}/${name}?${query}`;
+          }
+          return TEST_DB_URL.replace(/\/[^/]+$/, `/${name}`);
+        };
+        pool2 = new Pool({ connectionString: dbUrlFor(dbName) });
       } catch (err) {
         annotateSetup('mb00b-upgrade-create', err);
       }
@@ -826,10 +859,11 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
         [proposalId, tr],
       );
       const executionId = randomUUID();
+      const executedAt = new Date('2026-12-15T10:00:00.000Z').getTime();
       await pool2.query(
         `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, executed_at)
-         VALUES ($1, $2, $3, 'sig-amb', 'CONFIRMED', NOW())`,
-        [executionId, proposalId, tr],
+         VALUES ($1, $2, $3, 'sig-amb', 'CONFIRMED', to_timestamp($4/1000.0))`,
+        [executionId, proposalId, tr, executedAt],
       );
       await expect(
         bookkeeper.applyConfirmedFill({
@@ -841,11 +875,15 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
           considerationLamports: '42000000',
           feeLamports: '5000',
           rentLamports: '0',
-          filledLamports: '42005000',
+          walletDeltaLamports: '41995000',
+          otherAttributedNetFlowLamports: '0',
           tokenQuantityRaw: '60000000',
+          tokenDeltaRaw: '-60000000',
           tokenDecimals: 6,
           txSignature: 'sig-amb',
-          executedAt: Date.now(),
+          // MB-00B-R1 (B-08): the booking timestamp must equal the persisted
+          // execution row's submission time (never the wall clock).
+          executedAt,
         }),
       ).rejects.toThrow(/BOOKING_POSITION_AMBIGUOUS/);
     });
