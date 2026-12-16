@@ -14,60 +14,87 @@
  * boundary. Token sums use bigint over raw unit strings — no float precision
  * loss (Gate 2) for mints with 9+ decimals or raw amounts beyond 2^53.
  *
- * ── MB-00B-R1 corrections ────────────────────────────────────────────────
- *
- * B-02 — AUTHORITATIVE SIGNED wallet-delta evidence. The signed balance
- *   equation (the bookkeeper validates it again before any mutation):
- *
- *     BUY : walletDelta = −consideration − fee − rent + other
- *     SELL: walletDelta = +consideration − fee − rent + other
- *
- *   where `rent` is the WALLET-attributed refundable rent (created −
- *   released) and `other` is the attributed non-trade wallet SOL flow.
- *   A ZERO (or negative) wallet delta is valid evidence when the equation
- *   verifies — the magnitude check of the previous revision is gone.
+ * ── MB-00B-R1 corrections ────────────────────────────────────────────────────
  *
  * B-04 — the raw token delta is preserved SIGNED. BUY requires a positive
  *   delta, SELL a negative one; the absolute booked quantity is derived
  *   only AFTER the direction validation. Contradictory token movement is a
  *   typed rejection even when the SOL side is internally consistent.
  *
- * B-05 — rent is no longer assumed: "created or emptied account" is NOT
- *   automatically wallet-funded refundable rent. Per-account attribution
- *   uses verified instruction + balance evidence:
- *     • account lifecycle (unchanged / created / closed / modified),
- *     • funding source (createAccount `source`, ATA `payer`, or the unique
- *       deficit account when balance evidence is unambiguous),
- *     • rent recipient (closeAccount `destination` or the unique surplus
- *       account),
- *     • wallet attribution (only wallet-funded rent enters `rent`),
- *     • distinction between rent and trade consideration,
- *     • other SOL transfers (parsed System transfers; wallet-side ones
- *       become `otherAttributedNetFlowLamports`).
- *   When complete attribution is impossible the derivation returns a typed
- *   unresolved-evidence result (RENT_ATTRIBUTION_UNRESOLVED:…) — no amount
- *   is ever inferred.
- *
- * B-06 — missing balance metadata is DISTINCT from an observed zero. A
- *   wholly absent pre/post token-balance array is VERIFY_TOKEN_BALANCES_
- *   MISSING; a per-account absence inside a PRESENT array is verified
- *   account absence (the RPC lists every extant token account) and — only
- *   there — substitutes zero. Malformed raw quantities are
- *   VERIFY_TOKEN_BALANCE_MALFORMED. Nothing missing/malformed is coalesced
- *   into zero.
- *
  * B-10 — every RPC numeric balance is validated as a finite non-negative
  *   SAFE integer before BigInt conversion (pre/post balances, fee, parsed
  *   transfer lamports). Unsafe numbers are rejected — never treated as
  *   exact evidence after silent rounding.
  *
- * Fee attribution (docs/audits/MB-00B §6, corrected by R1 §B-05):
- *   walletDelta   = postBalances[wallet] − preBalances[wallet]  (SIGNED)
+ * ── MB-00B-R2 corrections (independent financial acceptance closure) ─────
+ *
+ * B-05-R — NO rent heuristics. The unique-deficit / unique-surplus balance
+ *   heuristics are REMOVED as authoritative attribution. Every created or
+ *   closed account is attributed ONLY from verified instruction evidence
+ *   (parsed System createAccount / ATA create / token closeAccount — outer
+ *   or inner), and the ACTUAL RENT COMPONENT is established independently:
+ *   the createAccount `lamports` field for System-created accounts, or the
+ *   balance residual (post − net transfer inflow) for ATA-created accounts.
+ *   Wrapped-SOL principal (parsed transfers) is explicitly distinguished
+ *   from refundable rent. An account whose SOL movement is not explained by
+ *   transfer + rent evidence is typed-refused — being referenced by a swap
+ *   instruction is NOT proof that its movement is trade consideration.
+ *
+ * B-06-R — token balance entries are bound to ACCOUNT INDEXES, mint, owner,
+ *   decimals and account lifecycle. A present token balance array with no
+ *   matching entry does NOT establish a verified zero balance: zero
+ *   substitution requires affirmative lifecycle evidence (a creation
+ *   instruction for the entry's account pre-side, a parsed closeAccount
+ *   post-side). Missing ownership, malformed indexes, duplicate/conflicting
+ *   entries and inconsistent decimals are rejected. Absent accounts and
+ *   incomplete metadata stay distinct.
+ *
+ * B-02-R — INDEPENDENT economic verification. The signed wallet equation
+ *   can never validate a consideration derived from itself, so trade
+ *   consideration is established from INDEPENDENT transaction evidence: the
+ *   parsed System transfers (outer or inner) between wallet-side accounts
+ *   (the wallet plus wallet-funded accounts created in this transaction)
+ *   and swap-program accounts. The signed wallet equation then serves as a
+ *   separate CONSISTENCY check over independently attributed components,
+ *   and the global balance-conservation identity (Σpost = Σpre − fee) is
+ *   restored as a structural integrity check. Unsupported attribution
+ *   returns a typed unresolved result and never mutates accounting state.
+ *
+ * ── Supported transaction structures (B-02-R documentation) ──────────────
+ *
+ * The derivation accepts jsonParsed `getTransaction` responses in which
+ * EVERY lamport movement on every non-wallet account is explained by one
+ * of exactly three evidence channels (outer OR inner instructions):
+ *
+ *   1. parsed System `transfer` instructions (verified source, destination
+ *      and lamports) — the SOL leg of the trade (wallet-side ↔ swap
+ *      accounts), attributed other flows (wallet ↔ non-trade peers) and
+ *      swap plumbing;
+ *   2. parsed System `createAccount`/`createAccountWithSeed` (verified
+ *      funder and rent-exempt lamports) or ATA-program create instructions
+ *      (verified payer) — account creation funding and its rent component;
+ *   3. parsed SPL token `closeAccount` (verified destination) — rent
+ *      release.
+ *
+ * The wallet-side temporary wrapped-SOL pattern is supported: a wallet-
+ * funded account created and closed inside the transaction nets zero rent,
+ * its principal flows are transfer-evidenced, and its rent component is
+ * derived from the createAccount lamports — principal and rent never
+ * merge. Versioned transactions are supported via meta.loadedAddresses
+ * (merged in RPC order: static keys, writable, readonly). Any structure
+ * that carries an unexplained lamport movement, an unparsable wallet-
+ * involved transfer, or a trade SOL leg without transfer evidence is
+ * rejected with a typed error before any accounting state can change.
+ *
+ * Fee attribution (docs/audits/MB-00B §6, R2 §B-02-R):
+ *   walletDelta   = postBalances[wallet] − preBalances[wallet]  (SIGNED,
+ *                   includes the fee burn — it is real paid SOL)
  *   fee           = meta.fee (network + priority)
  *   rent          = wallet-attributed created − released rent (SIGNED)
  *   other         = attributed non-trade wallet SOL movements (SIGNED)
- *   tradeFlow     = walletDelta + fee + rent − other
- *   consideration = BUY ? −tradeFlow : tradeFlow  (≥ 0, the trade-only SOL)
+ *   consideration = INDEPENDENT transfer evidence (see above), then
+ *                   cross-checked against
+ *   walletDelta   = (BUY ? −consideration : +consideration) − fee − rent + other
  */
 
 export interface DeriveFillOptions {
@@ -123,7 +150,8 @@ interface TokenBalance {
   accountIndex?: number;
   mint?: string;
   owner?: string;
-  uiTokenAmount?: { amount?: string; uiAmount?: number | null };
+  programId?: string;
+  uiTokenAmount?: { amount?: string; decimals?: number; uiAmount?: number | null };
 }
 
 /**
@@ -148,6 +176,13 @@ export interface DerivableTransaction {
     postBalances?: number[];
     preTokenBalances?: TokenBalance[];
     postTokenBalances?: TokenBalance[];
+    /** Inner instructions (CPIs) — jsonParsed parses System transfers inside them too. */
+    innerInstructions?: Array<{ instructions?: DerivableInstruction[] }>;
+    /** ALT-loaded addresses for versioned transactions (writable then readonly). */
+    loadedAddresses?: {
+      writable?: Array<string | { pubkey: string }>;
+      readonly?: Array<string | { pubkey: string }>;
+    };
   } | null;
   transaction?: {
     message?: {
@@ -157,7 +192,7 @@ export interface DerivableTransaction {
   };
 }
 
-// ── known program ids (attribution taxonomy) ─────────────────────────────
+// ── known program ids (attribution taxonomy) ─────────────────────────
 const SYSTEM_PROGRAM = '11111111111111111111111111111111';
 const TOKEN_PROGRAMS = new Set([
   'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
@@ -215,12 +250,12 @@ function infoLamports(ixn: DerivableInstruction): bigint | null {
   return BigInt(v);
 }
 
-// ── B-05: per-account attribution model ──────────────────────────────────
+// ── B-05-R: per-account attribution model (instruction evidence ONLY) ────
 
 type AccountLifecycle = 'unchanged' | 'created' | 'closed' | 'modified';
 type AccountRole =
   | 'wallet'
-  | 'trade'              // SOL leg of the swap (absorbed into tradeFlow)
+  | 'trade'              // SOL leg of the swap (transfer-evidenced)
   | 'wallet-rent'        // wallet-funded created rent / wallet-directed release
   | 'external-rent'      // rent funded/released by a non-wallet account
   | 'transfer'           // attributed SOL transfer
@@ -232,6 +267,32 @@ interface AccountAttribution {
   role: AccountRole;
   /** Signed SOL delta of this account (lamports). */
   delta: bigint;
+  /** Established rent component of this account (created or released). */
+  rentComponent: bigint;
+  /** Net SOL flow through parsed transfers touching this account. */
+  transferFlow: bigint;
+}
+
+/** Verified create-account evidence (B-05-R): identity, funder, rent. */
+interface CreateEvidence {
+  address: string;
+  funder: string;
+  /** System createAccount `lamports` (the rent-exempt funding) when VERIFIED. */
+  rentLamports: bigint | null;
+  kind: 'system' | 'ata';
+}
+
+/** Verified close-account evidence: the rent release recipient. */
+interface CloseEvidence {
+  address: string;
+  recipient: string;
+}
+
+/** Verified parsed System transfer (outer or inner). */
+interface VerifiedTransfer {
+  source: string;
+  destination: string;
+  amount: bigint;
 }
 
 interface ExactBalanceEvidence {
@@ -240,15 +301,22 @@ interface ExactBalanceEvidence {
   feeLamports: bigint;       // ≥ 0
   rentLamports: bigint;      // signed, wallet-attributed only (created − released)
   otherFlowLamports: bigint; // signed, attributed non-trade WALLET movements
+  effectiveKeys: string[];
+  transfers: VerifiedTransfer[];
+  createEvidence: Map<string, CreateEvidence>;
+  closeEvidence: Map<string, CloseEvidence>;
+  tradeAccounts: Set<string>;
+  /** Accounts funded by the wallet (created in this tx) — wallet-side for B-02-R. */
+  walletSideAccounts: Set<string>;
   attribution: AccountAttribution[];
 }
 
 /**
- * Shared exact balance evidence: wallet index, integer wallet delta, integer
- * fee, WALLET-ATTRIBUTED signed rent, attributed other flows — built from
- * balance + instruction evidence only (B-05/B-10). Every non-wallet SOL
- * delta is classified; an unclassifiable delta fails the derivation (typed
- * unresolved evidence) instead of being silently absorbed.
+ * Shared exact balance evidence (B-05-R / B-02-R). Every lamport movement
+ * on every account must be explained by verified instruction evidence
+ * (parsed transfers, create funding, close releases); anything unexplained
+ * fails the derivation with a typed unresolved-evidence error — nothing is
+ * silently absorbed into the trade flow.
  */
 function buildExactBalanceEvidence(
   tx: DerivableTransaction | null,
@@ -257,10 +325,7 @@ function buildExactBalanceEvidence(
   if (!tx || !tx.meta) return { error: 'VERIFY_TX_UNAVAILABLE' };
   if (tx.meta.err) return { error: 'ONCHAIN_FAILED_VERIFY' };
 
-  const keys = tx.transaction?.message?.accountKeys ?? [];
-  const walletIdx = keys.findIndex((k) => keyAddress(k) === walletAddress);
-  if (walletIdx < 0) return { error: 'VERIFY_WALLET_NOT_IN_TX' };
-
+  const rawKeys = tx.transaction?.message?.accountKeys ?? [];
   const preBalances = tx.meta.preBalances;
   const postBalances = tx.meta.postBalances;
   const fee = tx.meta.fee;
@@ -268,14 +333,36 @@ function buildExactBalanceEvidence(
     !preBalances ||
     !postBalances ||
     preBalances.length !== postBalances.length ||
-    keys.length !== preBalances.length ||
     typeof fee !== 'number' ||
     !Number.isSafeInteger(fee) ||
-    fee < 0 ||
-    walletIdx >= preBalances.length
+    fee < 0
   ) {
     return { error: 'VERIFY_BALANCES_MISSING' };
   }
+
+  // B-05-R ("loaded addresses"): versioned transactions carry ALT-loaded
+  // keys beyond the static accountKeys. The RPC orders the full key list as
+  // static keys + writable + readonly — merge when the lengths disagree.
+  const loaded = tx.meta.loadedAddresses;
+  const effectiveKeys: string[] = rawKeys.map(keyAddress);
+  if (
+    loaded &&
+    (loaded.writable?.length || loaded.readonly?.length) &&
+    effectiveKeys.length !== preBalances.length
+  ) {
+    for (const k of [...(loaded.writable ?? []), ...(loaded.readonly ?? [])]) {
+      effectiveKeys.push(keyAddress(k));
+    }
+  }
+  if (
+    effectiveKeys.length !== preBalances.length ||
+    preBalances.length !== postBalances.length
+  ) {
+    return { error: 'VERIFY_BALANCES_MISSING' };
+  }
+
+  const walletIdx = effectiveKeys.indexOf(walletAddress);
+  if (walletIdx < 0) return { error: 'VERIFY_WALLET_NOT_IN_TX' };
 
   // B-10: every element must be a finite non-negative SAFE integer — a
   // rounded float is NOT exact evidence.
@@ -288,16 +375,30 @@ function buildExactBalanceEvidence(
     pre[i] = p;
     post[i] = q;
   }
-  // NOTE (MB-00B-R1): the ENFORCED consistency invariant is the signed
-  // balance equation validated by the canonical bookkeeper BEFORE any
-  // mutation (walletDelta = tradeFlow − fees − signedRent + other). A global
-  // Σ-deltas conservation assertion is derivable from the same arrays but is
-  // deliberately NOT enforced here: counterparty balance behavior varies
-  // across routing topologies, and the equation binding on the booking input
-  // is the acceptance-defined invariant.
 
-  const instructions = tx.transaction?.message?.instructions ?? [];
-  const hasInstructions = Array.isArray(tx.transaction?.message?.instructions);
+  // B-02-R: GLOBAL BALANCE-CONSERVATION — restored structural integrity
+  // check. Lamports are conserved within a transaction except for the fee
+  // burn: Σpost − Σpre = −fee must hold EXACTLY for well-formed balance
+  // arrays. An array that violates conservation is not exact evidence.
+  let sumPre = 0n;
+  let sumPost = 0n;
+  for (let i = 0; i < pre.length; i++) {
+    sumPre += pre[i];
+    sumPost += post[i];
+  }
+  if (sumPost - sumPre !== -BigInt(fee)) {
+    return { error: 'VERIFY_BALANCES_INCONSISTENT' };
+  }
+
+  // ── instruction evidence: outer + inner (B-05-R) ──────────────────────
+  const outer = tx.transaction?.message?.instructions ?? [];
+  const inner: DerivableInstruction[] = [];
+  if (Array.isArray(tx.meta.innerInstructions)) {
+    for (const bundle of tx.meta.innerInstructions) {
+      if (bundle && Array.isArray(bundle.instructions)) inner.push(...bundle.instructions);
+    }
+  }
+  const instructions = [...outer, ...inner];
 
   // Trade accounts: referenced by non-system/token/ATA programs (the swap
   // programs own their vaults and intermediate accounts).
@@ -309,97 +410,118 @@ function buildExactBalanceEvidence(
     }
   }
 
-  const addresses = keys.map(keyAddress);
-  const attribution: AccountAttribution[] = [];
-  let rent = 0n;
-  let other = 0n;
+  // ── verified instruction evidence collection ──────────────────────────
+  const createEvidence = new Map<string, CreateEvidence>();
+  const closeEvidence = new Map<string, CloseEvidence>();
+  const transfers: VerifiedTransfer[] = [];
+  const inKeys = (addr: string): boolean => effectiveKeys.includes(addr);
 
-  // Instruction-evidence lookup by created/closed account address.
-  const createIxnFor = (address: string): DerivableInstruction | null => {
-    for (const ixn of instructions) {
-      const type = ixn.parsed?.type;
-      const pid = ixn.programId;
-      const isCreate =
-        (pid === SYSTEM_PROGRAM && (type === 'createAccount' || type === 'createAccountWithSeed')) ||
-        (pid === ATA_PROGRAM);
-      if (isCreate && instructionAddresses(ixn).includes(address)) return ixn;
-    }
-    return null;
-  };
-  const closeIxnFor = (address: string): DerivableInstruction | null => {
-    for (const ixn of instructions) {
-      // Only a VERIFIED parsed closeAccount is recipient evidence; a raw
-      // token-program instruction cannot be told apart from a transfer
-      // without parsing its data — never guessed (B-05).
-      if (TOKEN_PROGRAMS.has(ixn.programId ?? '') && ixn.parsed?.type === 'closeAccount') {
-        if (instructionAddresses(ixn).includes(address)) return ixn;
-      }
-    }
-    return null;
-  };
-
-  // Parsed System transfers — the only VERIFIED non-trade SOL transfer
-  // evidence. Wallet-side transfers become `other`; trade-adjacent ones
-  // (either endpoint referenced by a swap program) are trade plumbing.
-  const verifiedTransferEndpoints = new Set<string>();
   for (const ixn of instructions) {
-    if (ixn.programId !== SYSTEM_PROGRAM || ixn.parsed?.type !== 'transfer') continue;
-    const amount = infoLamports(ixn);
-    const source = infoAddress(ixn, ['source', 'from']);
-    const destination = infoAddress(ixn, ['destination', 'to']);
-    if (amount === null || !source || !destination) {
-      // A wallet-involved transfer whose amount/endpoints cannot be
-      // verified is UNRESOLVED evidence — never inferred (B-05).
-      if (
-        (source === walletAddress || destination === walletAddress) &&
-        !(tradeAccounts.has(source ?? '') || tradeAccounts.has(destination ?? ''))
-      ) {
-        return { error: 'RENT_ATTRIBUTION_UNRESOLVED:unverified-transfer' };
-      }
-      continue;
-    }
-    verifiedTransferEndpoints.add(source);
-    verifiedTransferEndpoints.add(destination);
-    // The WALLET is always part of the swap instruction's account list (fee
-    // payer / trade party) — that alone must not make its non-trade
-    // transfers look like trade plumbing. A transfer is trade-adjacent only
-    // when a NON-wallet endpoint is a swap-program account (e.g. wSOL
-    // funding into the wallet's own temp account referenced by the route).
-    const touchesTrade =
-      (source !== walletAddress && tradeAccounts.has(source)) ||
-      (destination !== walletAddress && tradeAccounts.has(destination));
-    if (touchesTrade) continue; // swap plumbing (e.g. wSOL funding) — trade flow
-    if (source === walletAddress) other -= amount;
-    else if (destination === walletAddress) other += amount;
-  }
-
-  // External rent participants: the funder/recipient side of create/close
-  // instruction evidence (B-05) — these SOL movements are attributed and
-  // never enter the WALLET equation.
-  const rentParticipants = new Set<string>();
-  for (const ixn of instructions) {
+    const pid = ixn.programId ?? '';
     const type = ixn.parsed?.type;
-    const pid = ixn.programId;
-    const isCreate =
-      (pid === SYSTEM_PROGRAM && (type === 'createAccount' || type === 'createAccountWithSeed')) ||
-      pid === ATA_PROGRAM;
-    const isClose = TOKEN_PROGRAMS.has(pid ?? '') && type === 'closeAccount';
-    if (isCreate) {
+
+    // (2) account creation evidence — System createAccount / ATA create.
+    const isSystemCreate =
+      pid === SYSTEM_PROGRAM && (type === 'createAccount' || type === 'createAccountWithSeed');
+    const isAtaCreate = pid === ATA_PROGRAM;
+    if (isSystemCreate || isAtaCreate) {
+      // The CREATED account: parsed `destination` (System) / `account` or
+      // `associatedToken` (ATA), else the raw account layout
+      // [funder/payer, newAccount, owner, mint, ...].
+      const created =
+        infoAddress(ixn, ['destination', 'account', 'associatedToken']) ??
+        keyAddress((ixn.accounts ?? [])[1] ?? '');
       const funder =
         infoAddress(ixn, ['source', 'from', 'payer']) ??
-        (keyAddress((ixn.accounts ?? [])[0] ?? '') || null);
-      if (funder && funder !== walletAddress) rentParticipants.add(funder);
+        keyAddress((ixn.accounts ?? [])[0] ?? '');
+      if (!created || !funder || !inKeys(created) || !inKeys(funder)) {
+        return { error: 'RENT_ATTRIBUTION_UNRESOLVED:malformed-create-instruction' };
+      }
+      const rentLamports = isSystemCreate ? infoLamports(ixn) : null;
+      const existing = createEvidence.get(created);
+      if (existing) {
+        // Two creation claims for one account — ambiguous structure.
+        return { error: `RENT_ATTRIBUTION_UNRESOLVED:conflicting-create:${created}` };
+      }
+      createEvidence.set(created, { address: created, funder, rentLamports, kind: isSystemCreate ? 'system' : 'ata' });
+      continue;
     }
-    if (isClose) {
-      const recipient = infoAddress(ixn, ['destination']) ?? (keyAddress((ixn.accounts ?? [])[1] ?? '') || null);
-      if (recipient && recipient !== walletAddress) rentParticipants.add(recipient);
+
+    // (3) close evidence — only a VERIFIED parsed closeAccount is recipient
+    // evidence; a raw token-program instruction cannot be told apart from a
+    // transfer without parsing its data — never guessed (B-05).
+    if (TOKEN_PROGRAMS.has(pid) && type === 'closeAccount') {
+      const closed =
+        infoAddress(ixn, ['account']) ?? keyAddress((ixn.accounts ?? [])[0] ?? '');
+      const recipient =
+        infoAddress(ixn, ['destination']) ?? keyAddress((ixn.accounts ?? [])[1] ?? '');
+      if (!closed || !recipient || !inKeys(closed) || !inKeys(recipient)) {
+        return { error: 'RENT_ATTRIBUTION_UNRESOLVED:malformed-close-instruction' };
+      }
+      if (closeEvidence.has(closed)) {
+        return { error: `RENT_ATTRIBUTION_UNRESOLVED:conflicting-close:${closed}` };
+      }
+      closeEvidence.set(closed, { address: closed, recipient });
+      continue;
+    }
+
+    // (1) parsed System transfer evidence — the only VERIFIED non-trade SOL
+    // transfer channel (outer or inner).
+    if (pid === SYSTEM_PROGRAM && type === 'transfer') {
+      const amount = infoLamports(ixn);
+      const source = infoAddress(ixn, ['source', 'from']);
+      const destination = infoAddress(ixn, ['destination', 'to']);
+      if (amount === null || !source || !destination) {
+        // A wallet-involved transfer whose amount/endpoints cannot be
+        // verified is UNRESOLVED evidence — never inferred (B-05).
+        if (
+          (source === walletAddress || destination === walletAddress) &&
+          !(tradeAccounts.has(source ?? '') || tradeAccounts.has(destination ?? ''))
+        ) {
+          return { error: 'RENT_ATTRIBUTION_UNRESOLVED:unverified-transfer' };
+        }
+        continue;
+      }
+      // Transfer endpoints MUST be transaction accounts (they carry balances).
+      if (!inKeys(source) || !inKeys(destination)) {
+        return { error: 'RENT_ATTRIBUTION_UNRESOLVED:transfer-endpoint-unknown' };
+      }
+      transfers.push({ source, destination, amount });
     }
   }
 
-  for (let i = 0; i < addresses.length; i++) {
+  // Net parsed-transfer flow per account (Σin − Σout).
+  const netTransferFlow = new Map<string, bigint>();
+  for (const t of transfers) {
+    netTransferFlow.set(t.source, (netTransferFlow.get(t.source) ?? 0n) - t.amount);
+    netTransferFlow.set(t.destination, (netTransferFlow.get(t.destination) ?? 0n) + t.amount);
+  }
+
+  // Wallet-side accounts (B-02-R): the wallet plus accounts created in this
+  // transaction with VERIFIED wallet funding (the temp wrapped-SOL pattern).
+  const walletSideAccounts = new Set<string>([walletAddress]);
+  for (const ev of createEvidence.values()) {
+    if (ev.funder === walletAddress) walletSideAccounts.add(ev.address);
+  }
+
+  // Rent participants: external funders / recipients of create/close evidence.
+  const rentParticipants = new Set<string>();
+  for (const ev of createEvidence.values()) {
+    if (ev.funder !== walletAddress) rentParticipants.add(ev.funder);
+  }
+  for (const ev of closeEvidence.values()) {
+    if (ev.recipient !== walletAddress) rentParticipants.add(ev.recipient);
+  }
+
+  // ── per-account attribution — instruction evidence ONLY ───────────────
+  const attribution: AccountAttribution[] = [];
+  let rent = 0n;
+
+  for (let i = 0; i < effectiveKeys.length; i++) {
     if (i === walletIdx) continue;
     const delta = post[i] - pre[i];
-    const address = addresses[i];
+    const address = effectiveKeys[i];
+    const flow = netTransferFlow.get(address) ?? 0n;
     const lifecycle: AccountLifecycle =
       delta === 0n && pre[i] === 0n
         ? 'unchanged'
@@ -412,93 +534,92 @@ function buildExactBalanceEvidence(
               : 'modified';
 
     if (lifecycle === 'unchanged') {
-      attribution.push({ address, lifecycle, role: 'unchanged', delta });
+      attribution.push({ address, lifecycle, role: 'unchanged', delta, rentComponent: 0n, transferFlow: flow });
       continue;
     }
 
     if (lifecycle === 'created') {
-      // Funding source: instruction evidence first, then the unique-deficit
-      // balance heuristic. Nothing is inferred when evidence is ambiguous.
-      const ixn = createIxnFor(address);
-      let funder: string | null = null;
-      if (ixn) {
-        funder =
-          infoAddress(ixn, ['source', 'from', 'payer']) ??
-          (keyAddress((ixn.accounts ?? [])[0] ?? '') || null);
-      }
-      if (!funder) {
-        // Balance heuristic: the unique account whose SOL decreased by at
-        // least the created rent (besides the fee burn) funded it.
-        const candidates = addresses.filter(
-          (_, j) => j !== i && j !== walletIdx && post[j] - pre[j] < 0n,
-        );
-        const walletDeficit = post[walletIdx] - pre[walletIdx] < 0n;
-        if (candidates.length === 0 && walletDeficit) funder = walletAddress;
-        else if (candidates.length === 1 && !walletDeficit) funder = candidates[0];
-        else funder = null; // ambiguous — never inferred
-      }
-      if (funder === walletAddress) {
-        rent += post[i]; // created → wallet-paid refundable rent
-        attribution.push({ address, lifecycle, role: 'wallet-rent', delta });
-      } else if (funder !== null) {
-        attribution.push({ address, lifecycle, role: 'external-rent', delta });
+      // B-05-R: the unique-deficit balance heuristic is REMOVED. Without
+      // verified creation instruction evidence the funder is UNKNOWABLE —
+      // typed refusal, nothing inferred.
+      const ev = createEvidence.get(address);
+      if (!ev) return { error: `RENT_ATTRIBUTION_UNRESOLVED:created:${address}` };
+      // The ACTUAL rent component: the verified createAccount lamports when
+      // present (System); otherwise the balance residual post − net inflow
+      // (ATA program does not publish the rent in parsed info).
+      let rentComponent: bigint;
+      if (ev.rentLamports !== null) {
+        rentComponent = ev.rentLamports;
+        // Consistency: balance = created rent + net transfer flow.
+        if (delta !== rentComponent + flow) {
+          return { error: `RENT_ATTRIBUTION_UNRESOLVED:created-balance-conflict:${address}` };
+        }
       } else {
-        return { error: `RENT_ATTRIBUTION_UNRESOLVED:created:${address}` };
+        rentComponent = post[i] - flow;
+        if (rentComponent < 0n) {
+          // The balance cannot cover the attributed principal — the
+          // economic nature of the balance is not establishable.
+          return { error: `RENT_ATTRIBUTION_UNRESOLVED:created-rent-indeterminate:${address}` };
+        }
+      }
+      if (ev.funder === walletAddress) {
+        rent += rentComponent; // created → wallet-paid refundable rent
+        attribution.push({ address, lifecycle, role: 'wallet-rent', delta, rentComponent, transferFlow: flow });
+      } else {
+        attribution.push({ address, lifecycle, role: 'external-rent', delta, rentComponent, transferFlow: flow });
       }
       continue;
     }
 
     if (lifecycle === 'closed') {
-      // Rent recipient: closeAccount instruction evidence first, then the
-      // unique-surplus heuristic.
-      const ixn = closeIxnFor(address);
-      let recipient: string | null = null;
-      if (ixn) {
-        recipient = infoAddress(ixn, ['destination']);
+      // B-05-R: the unique-surplus heuristic is REMOVED. A closed account
+      // needs a verified closeAccount recipient (outer or inner).
+      const ev = closeEvidence.get(address);
+      if (!ev) return { error: `RENT_ATTRIBUTION_UNRESOLVED:closed:${address}` };
+      // Released rent = pre-balance minus what transfers moved out during
+      // the transaction — the actual refundable rent, never the principal
+      // that flowed through the account.
+      const rentComponent = pre[i] - flow;
+      if (rentComponent < 0n) {
+        return { error: `RENT_ATTRIBUTION_UNRESOLVED:closed-rent-indeterminate:${address}` };
       }
-      if (!recipient) {
-        const candidates = addresses.filter(
-          (_, j) => j !== i && j !== walletIdx && post[j] - pre[j] > 0n,
-        );
-        const walletSurplus = post[walletIdx] - pre[walletIdx] > 0n;
-        if (candidates.length === 0 && walletSurplus) recipient = walletAddress;
-        else if (candidates.length === 1 && !walletSurplus) recipient = candidates[0];
-        else recipient = null; // ambiguous — never inferred
-      }
-      if (recipient === walletAddress) {
-        rent -= pre[i]; // closed → rent released back to the wallet
-        attribution.push({ address, lifecycle, role: 'wallet-rent', delta });
-      } else if (recipient !== null) {
-        attribution.push({ address, lifecycle, role: 'external-rent', delta });
+      if (ev.recipient === walletAddress) {
+        rent -= rentComponent; // closed → rent released back to the wallet
+        attribution.push({ address, lifecycle, role: 'wallet-rent', delta, rentComponent, transferFlow: flow });
       } else {
-        return { error: `RENT_ATTRIBUTION_UNRESOLVED:closed:${address}` };
+        attribution.push({ address, lifecycle, role: 'external-rent', delta, rentComponent, transferFlow: flow });
       }
       continue;
     }
 
-    // modified: attribution precedence — trade account > verified transfer
-    // endpoint > external rent funder/recipient > unresolved (when
-    // instruction evidence exists at all). A SOL movement on an account NO
-    // instruction explains is unattributable: fail closed (B-05).
-    if (tradeAccounts.has(address)) {
-      attribution.push({ address, lifecycle, role: 'trade', delta });
-      continue;
+    // modified (lifecycle 'modified' — delta ≠ 0): every lamport of the
+    // movement must be EXPLAINED by verified evidence:
+    //   delta = netTransferFlow − Σ lamports funded by this account
+    //                                      + Σ pre-balances of accounts
+    //                                        closed with this account as
+    //                                        recipient.
+    // B-05-R: being referenced by a swap instruction is NOT proof that an
+    // unexplained movement is trade consideration — unexplained movement is
+    // a typed refusal.
+    let explained = flow;
+    for (const ev of createEvidence.values()) {
+      if (ev.funder === address && ev.rentLamports !== null) explained -= ev.rentLamports;
     }
-    if (verifiedTransferEndpoints.has(address)) {
-      attribution.push({ address, lifecycle, role: 'transfer', delta });
-      continue;
+    for (const cl of closeEvidence.values()) {
+      if (cl.recipient === address) {
+        const idx = effectiveKeys.indexOf(cl.address);
+        if (idx >= 0) explained += pre[idx];
+      }
     }
-    if (rentParticipants.has(address)) {
-      attribution.push({ address, lifecycle, role: 'external-rent', delta });
-      continue;
+    if (delta !== explained) {
+      return { error: `RENT_ATTRIBUTION_UNRESOLVED:unexplained:${address}` };
     }
-    if (hasInstructions) {
-      return { error: `RENT_ATTRIBUTION_UNRESOLVED:modified:${address}` };
-    }
-    // Without any instruction list the previous balance-only behavior is
-    // preserved for modified accounts — absorbed into the trade flow,
-    // never into rent.
-    attribution.push({ address, lifecycle, role: 'trade', delta });
+    const role: AccountRole = tradeAccounts.has(address)
+      ? 'trade'
+      : rentParticipants.has(address)
+        ? 'external-rent'
+        : 'transfer';
+    attribution.push({ address, lifecycle, role, delta, rentComponent: 0n, transferFlow: flow });
   }
 
   return {
@@ -506,25 +627,102 @@ function buildExactBalanceEvidence(
     walletDelta: post[walletIdx] - pre[walletIdx],
     feeLamports: BigInt(fee),
     rentLamports: rent,
-    otherFlowLamports: other,
+    otherFlowLamports: 0n, // filled by the consideration pass (B-02-R)
+    effectiveKeys,
+    transfers,
+    createEvidence,
+    closeEvidence,
+    tradeAccounts,
+    walletSideAccounts,
     attribution,
   };
 }
 
-// ── B-04 / B-06: signed token delta with direction validation ────────────
+// ── B-02-R: consideration from INDEPENDENT transfer evidence ─────────────
 
 /**
- * SIGNED token delta for (mint, wallet). Distinct failure modes (B-06):
- *   • either pre/post array wholly absent → VERIFY_TOKEN_BALANCES_MISSING
- *     (missing metadata — never coalesced into zero);
- *   • a malformed raw amount on a matching entry → VERIFY_TOKEN_BALANCE_MALFORMED;
- *   • a matching entry absent from a PRESENT array → verified account
- *     absence at that boundary (lifecycle evidence) → 0 substitution allowed.
+ * Establishes the trade consideration from parsed System transfers between
+ * wallet-side accounts and swap-program accounts — evidence that does NOT
+ * depend on the wallet-delta equation, so the equation can serve as a
+ * separate consistency check. Also classifies the wallet's non-trade
+ * transfers as the attributed other flow.
+ *
+ * Returns typed unresolved evidence when no transfer corroborates a trade
+ * SOL leg at all — a consideration derived from the equation alone can
+ * never be self-validated (B-02-R).
+ */
+function establishConsideration(
+  evidence: ExactBalanceEvidence,
+  isBuy: boolean,
+): { consideration: bigint; other: bigint } | { error: string } {
+  let flowOut = 0n; // wallet-side → swap accounts
+  let flowIn = 0n;  // swap accounts → wallet-side
+  let other = 0n;
+
+  for (const t of evidence.transfers) {
+    const sourceIsWalletSide = evidence.walletSideAccounts.has(t.source);
+    const destIsWalletSide = evidence.walletSideAccounts.has(t.destination);
+    const sourceIsTrade = evidence.tradeAccounts.has(t.source);
+    const destIsTrade = evidence.tradeAccounts.has(t.destination);
+
+    if (sourceIsWalletSide && destIsWalletSide) {
+      // Internal funding of a wallet-owned account (temp wSOL pattern) —
+      // neither trade consideration nor an attributed external flow.
+      continue;
+    }
+    if (sourceIsWalletSide && destIsTrade) {
+      flowOut += t.amount;
+      continue;
+    }
+    if (destIsWalletSide && sourceIsTrade) {
+      flowIn += t.amount;
+      continue;
+    }
+    if (sourceIsWalletSide || destIsWalletSide) {
+      // Non-trade peer transfer — attributed other flow (wallet perspective).
+      if (sourceIsWalletSide) other -= t.amount;
+      else other += t.amount;
+      continue;
+    }
+    // Neither endpoint is wallet-side: swap plumbing between program
+    // accounts or third-party movement — explained per-account above, never
+    // wallet consideration.
+    continue;
+  }
+
+  const net = flowOut - flowIn; // BUY: wallet-side pays; SELL: wallet-side receives
+  if (net === 0n) {
+    // No transfer corroborates a trade SOL leg at all — the consideration
+    // cannot be established from independent evidence (typed unresolved,
+    // B-02-R). The wallet equation alone is never sufficient.
+    return { error: 'CONSIDERATION_EVIDENCE_UNRESOLVED' };
+  }
+  if (isBuy ? net < 0n : net > 0n) {
+    // Transfer evidence contradicts the claimed trade direction.
+    return { error: 'CONSIDERATION_DIRECTION_CONFLICT' };
+  }
+  return { consideration: isBuy ? net : -net, other };
+}
+
+// ── B-06-R: index-bound token evidence with lifecycle-gated zero ─────────
+
+/**
+ * SIGNED token delta for (mint, wallet). Entries are bound to ACCOUNT
+ * INDEXES (resolved against the effective key list), mint, owner and
+ * decimals; duplicates and conflicts are rejected. Zero substitution for a
+ * missing entry requires affirmative lifecycle evidence:
+ *   • pre-side absence → a VERIFIED creation instruction for the entry's
+ *     account in this transaction (System createAccount or ATA create);
+ *   • post-side absence → a VERIFIED parsed closeAccount for the account.
+ * A present array with no matching entry is NOT automatically a verified
+ * zero balance (B-06-R).
  */
 function extractSignedTokenDelta(
   tx: DerivableTransaction | null,
   tokenMint: string,
   walletAddress: string,
+  expectedDecimals: number,
+  evidence: ExactBalanceEvidence,
 ): { ok: true; signedDelta: bigint } | { ok: false; error: string } {
   const meta = tx?.meta;
   const preList = meta?.preTokenBalances;
@@ -532,23 +730,97 @@ function extractSignedTokenDelta(
   if (preList === undefined || preList === null || postList === undefined || postList === null) {
     return { ok: false, error: 'VERIFY_TOKEN_BALANCES_MISSING' };
   }
-  const sumFor = (list: TokenBalance[]): { ok: true; sum: bigint } | { ok: false; error: string } => {
-    let sum = 0n;
+
+  const keyCount = evidence.effectiveKeys.length;
+
+  /**
+   * B-06-R: parse one boundary's token balance list with FULL binding —
+   * every entry is bound to its account index (resolved against the
+   * effective key list), mint, owner, decimals and amount. Malformed
+   * indexes, missing ownership, malformed raw quantities, out-of-range
+   * decimals and duplicate entries are distinct typed refusals.
+   */
+  const parseBoundary = (
+    list: TokenBalance[],
+  ): { ok: true; matching: Array<{ address: string; amount: bigint; decimals: number | undefined }> } | { ok: false; error: string } => {
+    const seenIndexes = new Set<number>();
+    const matching: Array<{ address: string; amount: bigint; decimals: number | undefined }> = [];
     for (const t of list) {
-      if (t.mint !== tokenMint || t.owner !== walletAddress) continue;
-      const amt = t.uiTokenAmount?.amount;
-      if (typeof amt !== 'string' || !/^\d+$/.test(amt)) {
+      const idx = t.accountIndex;
+      if (typeof idx !== 'number' || !Number.isSafeInteger(idx) || idx < 0 || idx >= keyCount) {
         return { ok: false, error: 'VERIFY_TOKEN_BALANCE_MALFORMED' };
       }
-      sum += BigInt(amt);
+      // B-06-R: duplicate entries for one account index are ambiguous —
+      // conflicting or identical, they are never summed.
+      if (seenIndexes.has(idx)) {
+        return { ok: false, error: 'VERIFY_TOKEN_BALANCE_DUPLICATE' };
+      }
+      seenIndexes.add(idx);
+      // B-06-R: missing ownership evidence is rejected — an unowned entry
+      // cannot prove whose balance it describes.
+      if (typeof t.owner !== 'string' || t.owner.length === 0) {
+        return { ok: false, error: 'VERIFY_TOKEN_BALANCE_MALFORMED' };
+      }
+      if (typeof t.mint !== 'string' || t.mint.length === 0) {
+        return { ok: false, error: 'VERIFY_TOKEN_BALANCE_MALFORMED' };
+      }
+      const raw = t.uiTokenAmount?.amount;
+      if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
+        return { ok: false, error: 'VERIFY_TOKEN_BALANCE_MALFORMED' };
+      }
+      const decimals = t.uiTokenAmount?.decimals;
+      if (decimals !== undefined && (!Number.isInteger(decimals) || decimals < 0 || decimals > 30)) {
+        return { ok: false, error: 'VERIFY_TOKEN_BALANCE_MALFORMED' };
+      }
+      if (t.mint !== tokenMint || t.owner !== walletAddress) continue;
+      // B-06-R: inconsistent decimal metadata on a matching entry — the
+      // mint's unit scale must agree with the chain-derived decimals.
+      if (decimals !== undefined && decimals !== expectedDecimals) {
+        return { ok: false, error: 'VERIFY_TOKEN_BALANCE_MALFORMED' };
+      }
+      matching.push({ address: evidence.effectiveKeys[idx], amount: BigInt(raw), decimals });
     }
-    return { ok: true, sum };
+    return { ok: true, matching };
   };
-  const pre = sumFor(preList);
-  if (!pre.ok) return pre;
-  const post = sumFor(postList);
-  if (!post.ok) return post;
-  return { ok: true, signedDelta: post.sum - pre.sum };
+
+  const preParsed = parseBoundary(preList);
+  if (!preParsed.ok) return preParsed;
+  const postParsed = parseBoundary(postList);
+  if (!postParsed.ok) return postParsed;
+
+  let preSum = 0n;
+  for (const e of preParsed.matching) preSum += e.amount;
+  let postSum = 0n;
+  for (const e of postParsed.matching) postSum += e.amount;
+
+  // B-06-R: zero substitution requires affirmative lifecycle evidence.
+  //   pre-side absence  → a VERIFIED creation instruction for EVERY post
+  //                       entry's account in this transaction;
+  //   post-side absence → a VERIFIED parsed closeAccount for EVERY pre
+  //                       entry's account.
+  // A present array with no matching entry is NOT automatically a verified
+  // zero balance, and neither boundary observing the (wallet, mint) pair is
+  // never a zero either (regression: false acquisitions from incomplete
+  // pre-transaction metadata).
+  if (preParsed.matching.length === 0 && postParsed.matching.length > 0) {
+    for (const e of postParsed.matching) {
+      if (!evidence.createEvidence.has(e.address)) {
+        return { ok: false, error: 'VERIFY_TOKEN_ACCOUNT_UNEVIDENCED' };
+      }
+    }
+  }
+  if (postParsed.matching.length === 0 && preParsed.matching.length > 0) {
+    for (const e of preParsed.matching) {
+      if (!evidence.closeEvidence.has(e.address)) {
+        return { ok: false, error: 'VERIFY_TOKEN_ACCOUNT_UNEVIDENCED' };
+      }
+    }
+  }
+  if (preParsed.matching.length === 0 && postParsed.matching.length === 0) {
+    return { ok: false, error: 'VERIFY_TOKEN_ACCOUNT_UNEVIDENCED' };
+  }
+
+  return { ok: true, signedDelta: postSum - preSum };
 }
 
 /**
@@ -566,9 +838,14 @@ export function deriveExactFillFromTransaction(
   const evidence = buildExactBalanceEvidence(tx, walletAddress);
   if ('error' in evidence) return { ok: false, error: evidence.error };
 
+  const decimalsInt = Math.trunc(decimals);
+  if (!Number.isInteger(decimals) || decimalsInt < 0 || decimalsInt > 30) {
+    return { ok: false, error: 'VERIFY_DECIMALS_UNAVAILABLE' };
+  }
+
   // B-04: signed token delta FIRST — direction must agree with the trade
   // side before any absolute quantity is derived.
-  const tokenDelta = extractSignedTokenDelta(tx, tokenMint, walletAddress);
+  const tokenDelta = extractSignedTokenDelta(tx, tokenMint, walletAddress, decimalsInt, evidence);
   if (!tokenDelta.ok) return tokenDelta;
   if (tokenDelta.signedDelta === 0n) {
     return { ok: false, error: 'TOKEN_DELTA_ZERO' };
@@ -578,22 +855,26 @@ export function deriveExactFillFromTransaction(
   }
   const tokenQuantityRaw = (isBuy ? tokenDelta.signedDelta : -tokenDelta.signedDelta).toString();
 
-  const decimalsInt = Math.trunc(decimals);
-  if (!Number.isInteger(decimals) || decimalsInt < 0 || decimalsInt > 30) {
-    return { ok: false, error: 'VERIFY_DECIMALS_UNAVAILABLE' };
+  // B-02-R: consideration is established from INDEPENDENT transfer evidence
+  // (parsed System transfers between wallet-side and swap accounts) — never
+  // from the wallet-delta equation itself. The equation below then serves
+  // as a separate consistency check over independently attributed
+  // components.
+  const considerationResult = establishConsideration(evidence, isBuy);
+  if ('error' in considerationResult) return { ok: false, error: considerationResult.error };
+  const consideration = considerationResult.consideration;
+  const other = considerationResult.other;
+
+  // B-02-R: the signed balance equation as a SEPARATE consistency check.
+  // Every term is independently evidenced (wallet delta from balances, fee
+  // from meta, rent from instruction evidence, other and consideration from
+  // parsed transfers); a mismatch means an unattributed wallet SOL movement
+  // exists — typed refusal, nothing inferred.
+  const expectedWalletDelta = (isBuy ? -1n : 1n) * consideration - evidence.feeLamports - evidence.rentLamports + other;
+  if (evidence.walletDelta !== expectedWalletDelta) {
+    return { ok: false, error: 'ATTRIBUTION_INCONSISTENT' };
   }
 
-  // B-02: signed balance equation — tradeFlow is the SOL leg of the trade
-  // after fee, wallet-attributed rent and attributed other flows are
-  // separated from the authoritative wallet delta.
-  const tradeFlow =
-    evidence.walletDelta + evidence.feeLamports + evidence.rentLamports - evidence.otherFlowLamports;
-  const signedConsideration = isBuy ? -tradeFlow : tradeFlow;
-  if (signedConsideration <= 0n) {
-    return { ok: false, error: 'UNUSABLE_FILL_AMOUNTS' };
-  }
-
-  const consideration = signedConsideration;
   // Display floats — presentation boundary ONLY (exact → string → float).
   const amountSol = Number(consideration) / 1_000_000_000;
   const scaled = `${tokenQuantityRaw}e-${decimalsInt}`;
@@ -611,7 +892,7 @@ export function deriveExactFillFromTransaction(
     feeLamports: evidence.feeLamports.toString(),
     rentLamports: evidence.rentLamports.toString(), // signed decimal string
     walletDeltaLamports: evidence.walletDelta.toString(), // signed decimal string
-    otherAttributedNetFlowLamports: evidence.otherFlowLamports.toString(),
+    otherAttributedNetFlowLamports: other.toString(),
     tokenQuantityRaw,
     tokenDeltaRaw: tokenDelta.signedDelta.toString(),
     tokenDecimals: decimalsInt,
