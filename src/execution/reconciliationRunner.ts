@@ -1,7 +1,7 @@
 import { ExecutionStore, StoredExecution } from '../state/executions';
 import { ProposalStore } from '../state/proposals';
 import { Reconciler } from './reconciliation';
-import { FillBookkeeper, FillBookingInput } from './fillBookkeeper';
+import { FillBookkeeper, FillBookingInput, buildExecutionEvidence } from './fillBookkeeper';
 import { logger } from '../utils/logger';
 
 export interface RunnerResult {
@@ -155,15 +155,31 @@ export class ReconciliationRunner {
         return;
       }
 
-      // CONFIRMED — but without derivable fills we do NOT accept it.
+      // CONFIRMED — but without derivable EXACT fills we do NOT accept it.
       // Marking CONFIRMED without booking positions/PnL is exactly the bug
-      // this gate eliminates.
-      const usable =
+      // this gate eliminates. MB-00B: booking requires the exact integer
+      // amounts (lamports / base units) — a reconciler that cannot derive
+      // them keeps the execution unresolved (no float booking, ever).
+      const exactUsable =
         typeof r.filledAmountSol === 'number' &&
         r.filledAmountSol > 0 &&
         typeof r.filledTokenAmount === 'number' &&
-        r.filledTokenAmount > 0;
-      if (!usable) {
+        r.filledTokenAmount > 0 &&
+        typeof r.considerationLamports === 'string' &&
+        /^\d+$/.test(r.considerationLamports) &&
+        BigInt(r.considerationLamports) > 0n &&
+        typeof r.filledLamports === 'string' &&
+        /^\d+$/.test(r.filledLamports) &&
+        BigInt(r.filledLamports) > 0n &&
+        typeof r.feeLamports === 'string' &&
+        /^\d+$/.test(r.feeLamports) &&
+        typeof r.rentLamports === 'string' &&
+        /^-?\d+$/.test(r.rentLamports) &&
+        typeof r.tokenQuantityRaw === 'string' &&
+        /^\d+$/.test(r.tokenQuantityRaw) &&
+        BigInt(r.tokenQuantityRaw) > 0n &&
+        Number.isInteger(r.tokenDecimals);
+      if (!exactUsable) {
         result.stillUnknown += 1;
         if (!opts.alreadyConfirmed) {
           await this.executions.updateStatus(
@@ -174,7 +190,7 @@ export class ReconciliationRunner {
         }
         logger.error(
           { event: 'RECONCILE_FILL_UNAVAILABLE', tradeRequestId: exec.tradeRequestId, error: r.error },
-          'Confirmed on-chain but fills not derivable — kept unresolved, no fabricated booking',
+          'Confirmed on-chain but exact fills not derivable — kept unresolved, no fabricated booking',
         );
         return;
       }
@@ -204,12 +220,20 @@ export class ReconciliationRunner {
         tradeRequestId: exec.tradeRequestId,
         tokenMint: context!.tokenMint,
         side: context!.side,
-        filledAmountSol: r.filledAmountSol!,
-        filledTokenAmount: r.filledTokenAmount!,
-        filledTokenAmountRaw: r.filledTokenAmountRaw,
+        considerationLamports: r.considerationLamports!,
+        feeLamports: r.feeLamports!,
+        rentLamports: r.rentLamports!,
+        filledLamports: r.filledLamports!,
+        tokenQuantityRaw: r.tokenQuantityRaw!,
+        tokenDecimals: r.tokenDecimals!,
         txSignature: exec.txSignature,
         executedAt: exec.executedAt,
       };
+      // The exact execution evidence is derived ONCE from the booking input
+      // (buildExecutionEvidence) so the bookkeeper's in-transaction write
+      // and any markBooked replay are byte-identical (A-02 conflict rules
+      // compare exact text).
+      const evidence = buildExecutionEvidence(booking);
 
       const applied = await this.bookkeeper.applyConfirmedFill(booking);
       // Store-level status finalization (the Postgres bookkeeper already did
@@ -234,16 +258,7 @@ export class ReconciliationRunner {
         if (applied.evidence === 'LEDGER') {
           await this.executions.markLegacyBooked(exec.id);
         } else {
-          await this.executions.markBooked(
-            exec.id,
-            {
-              filledAmountSol: String(r.filledAmountSol!),
-              filledTokenAmount: String(r.filledTokenAmount!),
-              filledTokenAmountRaw: r.filledTokenAmountRaw,
-              fillSide: booking.side,
-            },
-            Date.now(),
-          );
+          await this.executions.markBooked(exec.id, evidence, Date.now());
         }
         logger.info(
           { event: 'RECONCILE_BOOKING_IDEMPOTENT_SKIP', tradeRequestId: exec.tradeRequestId, evidence: applied.evidence },
@@ -251,20 +266,11 @@ export class ReconciliationRunner {
         );
         return;
       }
-      // MB-00A: record the canonical booking evidence on the execution row
+      // MB-00B: record the canonical booking evidence on the execution row
       // (the in-memory bookkeeper does not own the stores; the Postgres
       // bookkeeper wrote the same values inside its transaction — markBooked
       // uses COALESCE semantics and never overwrites real evidence).
-      await this.executions.markBooked(
-        exec.id,
-        {
-          filledAmountSol: String(r.filledAmountSol!),
-          filledTokenAmount: String(r.filledTokenAmount!),
-          filledTokenAmountRaw: r.filledTokenAmountRaw,
-          fillSide: booking.side,
-        },
-        Date.now(),
-      );
+      await this.executions.markBooked(exec.id, evidence, Date.now());
       result.booked += 1;
       logger.info(
         {
@@ -272,7 +278,8 @@ export class ReconciliationRunner {
           tradeRequestId: exec.tradeRequestId,
           signature: exec.txSignature,
           side: booking.side,
-          filledAmountSol: booking.filledAmountSol,
+          considerationLamports: booking.considerationLamports,
+          tokenQuantityRaw: booking.tokenQuantityRaw,
         },
         'Reconciled execution booked into positions/PnL via canonical bookkeeper',
       );
