@@ -73,6 +73,10 @@ export class RpcReconciler implements Reconciler {
       return { status: 'STILL_UNKNOWN', error: 'RECONCILE_DECIMALS_UNAVAILABLE' };
     }
 
+    // MB-00B-R1 (B-08): chain-verified execution time — present only when
+    // the RPC supplies blockTime; uncertainty is preserved otherwise.
+    const blockTime = (tx as { meta?: { blockTime?: number | null } }).meta?.blockTime;
+
     // MB-00B: THE canonical exact derivation — integer lamports and integer
     // base units only, shared with the immediate confirm path. A CONFIRMED
     // result without exact amounts is impossible: without them it stays
@@ -95,9 +99,17 @@ export class RpcReconciler implements Reconciler {
       considerationLamports: derived.considerationLamports,
       feeLamports: derived.feeLamports,
       rentLamports: derived.rentLamports,
-      filledLamports: derived.filledLamports,
+      // MB-00B-R1 (B-02): authoritative signed wallet-delta evidence.
+      walletDeltaLamports: derived.walletDeltaLamports,
+      otherAttributedNetFlowLamports: derived.otherAttributedNetFlowLamports,
       tokenQuantityRaw: derived.tokenQuantityRaw,
+      tokenDeltaRaw: derived.tokenDeltaRaw,
       tokenDecimals: derived.tokenDecimals,
+      // MB-00B-R1 (B-08): chain-verified execution time when the RPC
+      // provides blockTime; absent stays absent (never fabricated).
+      ...(blockTime !== undefined && blockTime !== null
+        ? { verifiedExecutedAtMs: blockTime * 1000 }
+        : {}),
     };
   }
 }

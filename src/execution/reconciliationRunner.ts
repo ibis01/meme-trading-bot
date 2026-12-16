@@ -160,6 +160,9 @@ export class ReconciliationRunner {
       // this gate eliminates. MB-00B: booking requires the exact integer
       // amounts (lamports / base units) — a reconciler that cannot derive
       // them keeps the execution unresolved (no float booking, ever).
+      // MB-00B-R1 (B-02): the AUTHORITATIVE SIGNED wallet delta (and the
+      // attributed other flow and the SIGNED token delta) are required —
+      // magnitude reconstructions are not accepted.
       const exactUsable =
         typeof r.filledAmountSol === 'number' &&
         r.filledAmountSol > 0 &&
@@ -168,9 +171,10 @@ export class ReconciliationRunner {
         typeof r.considerationLamports === 'string' &&
         /^\d+$/.test(r.considerationLamports) &&
         BigInt(r.considerationLamports) > 0n &&
-        typeof r.filledLamports === 'string' &&
-        /^\d+$/.test(r.filledLamports) &&
-        BigInt(r.filledLamports) > 0n &&
+        typeof r.walletDeltaLamports === 'string' &&
+        /^-?\d+$/.test(r.walletDeltaLamports) &&
+        typeof r.otherAttributedNetFlowLamports === 'string' &&
+        /^-?\d+$/.test(r.otherAttributedNetFlowLamports) &&
         typeof r.feeLamports === 'string' &&
         /^\d+$/.test(r.feeLamports) &&
         typeof r.rentLamports === 'string' &&
@@ -178,6 +182,8 @@ export class ReconciliationRunner {
         typeof r.tokenQuantityRaw === 'string' &&
         /^\d+$/.test(r.tokenQuantityRaw) &&
         BigInt(r.tokenQuantityRaw) > 0n &&
+        typeof r.tokenDeltaRaw === 'string' &&
+        /^-?\d+$/.test(r.tokenDeltaRaw) &&
         Number.isInteger(r.tokenDecimals);
       if (!exactUsable) {
         result.stillUnknown += 1;
@@ -223,11 +229,16 @@ export class ReconciliationRunner {
         considerationLamports: r.considerationLamports!,
         feeLamports: r.feeLamports!,
         rentLamports: r.rentLamports!,
-        filledLamports: r.filledLamports!,
+        walletDeltaLamports: r.walletDeltaLamports!,
+        otherAttributedNetFlowLamports: r.otherAttributedNetFlowLamports!,
         tokenQuantityRaw: r.tokenQuantityRaw!,
+        tokenDeltaRaw: r.tokenDeltaRaw!,
         tokenDecimals: r.tokenDecimals!,
         txSignature: exec.txSignature,
         executedAt: exec.executedAt,
+        ...(r.verifiedExecutedAtMs !== undefined
+          ? { verifiedExecutedAtMs: r.verifiedExecutedAtMs }
+          : {}),
       };
       // The exact execution evidence is derived ONCE from the booking input
       // (buildExecutionEvidence) so the bookkeeper's in-transaction write
