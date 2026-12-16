@@ -281,11 +281,37 @@ export class LiveExecutionProvider implements ExecutionProvider {
       if (st === null) continue; // not yet seen — keep polling
       if (st.err !== null && st.err !== undefined) {
         // Landed and failed on-chain. Definitive: FAILED (lock retained).
+        // MB-00B-R2 (B-14): the failed transaction still paid its fee —
+        // best-effort fetch of the failed tx's meta.fee so the exact
+        // expense can be recorded immutably (unavailable fee = no record,
+        // never an estimate).
+        let failedFeeLamports: string | undefined;
+        let verifiedFailedAtMs: number | undefined;
+        try {
+          const failedTx = (await this.deps.rpc.getTransaction(signature, {
+            encoding: 'jsonParsed',
+            commitment: this.deps.commitment ?? 'confirmed',
+            maxSupportedTransactionVersion: 1,
+          })) as LiveTransaction | null;
+          if (failedTx?.meta && typeof failedTx.meta.fee === 'number' && Number.isSafeInteger(failedTx.meta.fee) && failedTx.meta.fee >= 0) {
+            failedFeeLamports = String(failedTx.meta.fee);
+            verifiedFailedAtMs =
+              failedTx.meta.blockTime !== undefined && failedTx.meta.blockTime !== null
+                ? failedTx.meta.blockTime * 1000
+                : this.now();
+          }
+        } catch {
+          // Fee evidence unavailable — the expense is simply not recorded.
+        }
         logger.warn(
           { event: 'LIVE_EXECUTION_FAILED', tradeRequestId: req.tradeRequestId, reason: 'ONCHAIN_FAILED', signature, err: st.err },
           'Transaction landed but failed on-chain',
         );
-        return fail('FAILED', `ONCHAIN_FAILED:${JSON.stringify(st.err).slice(0, 200)}`);
+        return {
+          ...fail('FAILED', `ONCHAIN_FAILED:${JSON.stringify(st.err).slice(0, 200)}`),
+          txSignature: signature,
+          ...(failedFeeLamports !== undefined ? { failedFeeLamports, verifiedFailedAtMs } : {}),
+        };
       }
       const rank = statusRank(st.confirmationStatus);
       if (rank >= statusRank(commitment)) {
@@ -327,7 +353,27 @@ export class LiveExecutionProvider implements ExecutionProvider {
       return fail('UNKNOWN', 'VERIFY_TX_UNAVAILABLE');
     }
     if (tx.meta.err) {
-      return fail('FAILED', 'ONCHAIN_FAILED_VERIFY');
+      // MB-00B-R2 (B-14): verified exact fee expense of the failed
+      // transaction (meta.fee), attached to the FAILED outcome so the
+      // executor can record it immutably — no position is ever created for
+      // a failed trade.
+      const failedFeeLamports =
+        typeof tx.meta.fee === 'number' && Number.isSafeInteger(tx.meta.fee) && tx.meta.fee >= 0
+          ? String(tx.meta.fee)
+          : undefined;
+      return {
+        ...fail('FAILED', 'ONCHAIN_FAILED_VERIFY'),
+        txSignature: signature,
+        ...(failedFeeLamports !== undefined
+          ? {
+              failedFeeLamports,
+              verifiedFailedAtMs:
+                tx.meta.blockTime !== undefined && tx.meta.blockTime !== null
+                  ? tx.meta.blockTime * 1000
+                  : this.now(),
+            }
+          : {}),
+      };
     }
 
     const walletAddress = this.deps.wallet.publicKey.toBase58();
@@ -531,7 +577,7 @@ export function parseWalletKey(raw: string): Keypair {
   return Keypair.fromSecretKey(secret);
 }
 
-// ── helpers ─────────────────────────────────────────────────────────────
+// ── helpers ─────────────────────────────────────────────────────────
 
 /**
  * Parses the quote's priceImpactPct (a decimal fraction string, "0.005" =
