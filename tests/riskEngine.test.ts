@@ -3,6 +3,7 @@ import { lamports } from '../src/financial/exact';
 import { InMemoryKillSwitch } from '../src/state/killSwitch';
 import { InMemoryPnlStore } from '../src/state/dailyPnl';
 import { InMemoryPositionStore } from '../src/state/positions/countStore';
+import { AccountingUnresolvedGate } from '../src/state/executions';
 import { TradeProposal } from '../src/risk/types';
 
 jest.mock('../src/config', () => ({
@@ -40,12 +41,44 @@ const safeProposal = (): TradeProposal => ({
   },
 });
 
-function mkEngine() {
+const exitProposal = (): TradeProposal => ({
+  ...safeProposal(),
+  side: 'SELL',
+  amountSol: undefined,
+  sellPercentBps: 10_000,
+});
+
+/** Configurable unresolved-accounting gate fixture (B-09). */
+function mkGate(over: { count?: number; throwOnCall?: boolean } = {}): AccountingUnresolvedGate & { calls: number } {
+  const gate = {
+    calls: 0,
+    async countUnresolvedAccounting(): Promise<number> {
+      gate.calls += 1;
+      if (over.throwOnCall) throw new Error('DB_UNAVAILABLE');
+      return over.count ?? 0;
+    },
+  };
+  return gate as AccountingUnresolvedGate & { calls: number };
+}
+
+interface EngineEnv {
+  killSwitch: InMemoryKillSwitch;
+  pnl: InMemoryPnlStore;
+  positions: InMemoryPositionStore;
+  unresolvedGate: AccountingUnresolvedGate;
+  gate: AccountingUnresolvedGate & { calls: number };
+  engine: RiskEngine | null;
+}
+
+function mkEngine(over: { count?: number; throwOnCall?: boolean } = {}): EngineEnv {
+  const gate = mkGate({ count: over.count, throwOnCall: over.throwOnCall });
   return {
     killSwitch: new InMemoryKillSwitch(),
     pnl: new InMemoryPnlStore(),
     positions: new InMemoryPositionStore(),
-    engine: null as RiskEngine | null,
+    unresolvedGate: gate,
+    gate,
+    engine: null,
   };
 }
 
@@ -63,10 +96,12 @@ describe('RiskEngine (Rule 6 — final authority)', () => {
     const env = mkEngine();
     env.engine = new RiskEngine(env);
     // MB-00B: the gate reads the EXACT lamport view (bookExact), never the
-    // legacy float accumulator.
+    // legacy float accumulator. MB-00B-R1 (B-01): gross proceeds and gross
+    // realized PnL are separate quantities.
     await env.pnl.bookExact({
       accountingDate: new Date().toISOString().slice(0, 10),
-      grossRealizedLamports: lamports(0n),
+      grossProceedsLamports: lamports(0n),
+      grossRealizedPnlLamports: 0n,
       feesLamports: lamports(0n),
       netRealizedLamports: -600000000n,
     });
@@ -87,5 +122,66 @@ describe('RiskEngine (Rule 6 — final authority)', () => {
     env.engine = new RiskEngine(env);
     const r = await env.engine.evaluate(safeProposal());
     expect(r.allowed).toBe(true);
+    expect(env.gate.calls).toBe(1);
+  });
+});
+
+// ── MB-00B-R1 (B-09): fail-closed unresolved-accounting entry gate ────────
+
+describe('RiskEngine B-09 — unresolved-accounting entry gate', () => {
+  it('blocks new BUYs while an execution outcome is unresolved', async () => {
+    const env = mkEngine({ count: 1 });
+    env.engine = new RiskEngine(env);
+    const r = await env.engine.evaluate(safeProposal());
+    expect(r.allowed).toBe(false);
+    expect(r.reason).toBe('UNRESOLVED_ACCOUNTING_BLOCKED');
+  });
+
+  it('blocks new BUYs while a CONFIRMED fill sits unbooked (repair queue)', async () => {
+    const env = mkEngine({ count: 2 });
+    env.engine = new RiskEngine(env);
+    const r = await env.engine.evaluate(safeProposal());
+    expect(r.allowed).toBe(false);
+    expect(r.reason).toBe('UNRESOLVED_ACCOUNTING_BLOCKED');
+  });
+
+  it('NEVER blocks risk-reducing exits (flatten-mode parity)', async () => {
+    const env = mkEngine({ count: 3 });
+    env.engine = new RiskEngine(env);
+    const r = await env.engine.evaluate(exitProposal());
+    expect(r.allowed).toBe(true);
+  });
+
+  it('fails CLOSED when the gate state is missing (missing-state test)', async () => {
+    const env = mkEngine();
+    // Missing state: build a stores object WITHOUT unresolvedGate — the
+    // snapshot builder cannot establish the count and the entry gate must
+    // still refuse every BUY.
+    const broken = {
+      killSwitch: env.killSwitch,
+      pnl: env.pnl,
+      positions: env.positions,
+    };
+    // The deliberate omission makes the count unestablishable.
+    const engine = new RiskEngine(broken as unknown as ConstructorParameters<typeof RiskEngine>[0]);
+    const r = await engine.evaluate(safeProposal());
+    expect(r.allowed).toBe(false);
+    expect(r.reason).toBe('ACCOUNTING_GATE_UNAVAILABLE');
+  });
+
+  it('fails CLOSED on a gate database failure (DB-failure test)', async () => {
+    const env = mkEngine({ throwOnCall: true });
+    env.engine = new RiskEngine(env);
+    const r = await env.engine.evaluate(safeProposal());
+    expect(r.allowed).toBe(false);
+    expect(r.reason).toBe('ACCOUNTING_GATE_UNAVAILABLE');
+  });
+
+  it('still consults the gate on every evaluation (no caching)', async () => {
+    const env = mkEngine({ count: 0 });
+    env.engine = new RiskEngine(env);
+    await env.engine.evaluate(safeProposal());
+    await env.engine.evaluate(safeProposal());
+    expect(env.gate.calls).toBe(2);
   });
 });
