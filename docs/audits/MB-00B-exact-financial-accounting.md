@@ -199,6 +199,171 @@ The final-head CI run URL and SHA are recorded in the pull-request description (
 5. **Unrealized PnL** is computed on demand from a caller-supplied mark (market data) — the arithmetic is exact but the mark itself is only as good as its source; it is never persisted as accounting evidence.
 6. **Schema-version tracking is still deferred** (MB-00A §5 item 2): 017 is marker-guarded and replay-safe, but `migrate.ts` re-runs every file per invocation — unchanged housekeeping item.
 
+
+## 12-R1. MB-00B-R1 — independent-acceptance corrections (evidence matrix)
+
+Revision R1 implements the ten findings of the independent NO-GO acceptance review of PR #2
+(HEAD `874c6472e7372882207900d302ec1a0f01a3dd8f`), as targeted corrections on top of the
+accepted exact-arithmetic architecture. The authoritative signed balance equation enforced
+BEFORE any financial mutation:
+
+```text
+BUY : walletDelta = −consideration − fee − signedRent + otherAttributedNetFlow
+SELL: walletDelta = +consideration − fee − signedRent + otherAttributedNetFlow
+```
+
+**B-01 — Correct gross realized PnL** (`SOURCE` `src/execution/fillBookkeeper.ts` Stage 4/6 +
+in-memory mirror; `src/state/dailyPnl.ts`; `db/migrations/018_mb00b_r1_evidence_integrity.sql`)
+- Definitions enforced as SIGNED integer lamports: gross realized PnL = consideration −
+  allocated cost basis; net realized PnL = gross realized PnL − selling fees; acquisition fees
+  stay capitalized in cost basis exactly once (never double-counted).
+- `daily_pnl.gross_realized_lamports` was MISLABELED (it stored Σ consideration). Migration 018
+  RENAMES it to `gross_proceeds_lamports` (values preserved verbatim — a rename never
+  reinterprets a record) and ADDS `gross_realized_pnl_lamports` (SIGNED BIGINT) with a
+  one-time, marker-guarded, purely-arithmetic backfill (gross = net + fees, the definitional
+  identity). `position_fills` gains `gross_realized_pnl_lamports` with DB CHECKs binding
+  gross = consideration − allocated and net = gross − fee wherever the operands exist (NULL
+  legacy operands unbound — no silent reinterpretation).
+- Corrected golden §11 numbers (exact integer equality): proceeds 42000000, allocated
+  32004000, GROSS 9996000, fees 5000, NET 9991000. Profitable, losing and break-even SELL
+  fixtures added (net 4996500 > 0; net −18003000 < 0; net exactly 0).
+- Evidence: `tests/financial/goldenFixture.test.ts` (9 tests, corrected numbers + B-01 matrix),
+  `tests/financial/bookingContract.test.ts`, PG golden E2E + parity
+  (`tests/integration/mb00bExactAccounting.test.ts`), storage CHECK round-trips
+  (`tests/integration/storageIntegrity.test.ts`). Grade: CI_VERIFIED.
+
+**B-02 — Authoritative signed wallet-delta evidence** (`src/execution/executor.ts`,
+`src/execution/{types,reconciliation,live,paper,rpcReconciler}.ts`, `fillBookkeeper.validateBookingInput`)
+- The executor's consideration-plus-fee reconstruction fallback is REMOVED. Providers must
+  supply `walletDeltaLamports` (SIGNED) and `otherAttributedNetFlowLamports` (SIGNED);
+  the paper provider states its simulation delta exactly; live/rpcReconciler derive it from
+  chain pre/post balances.
+- The signed balance equation is validated EXACTLY (integer lamports) in
+  `validateBookingInput` BEFORE any mutation; contradictions are typed
+  `BOOKING_WALLET_DELTA_CONFLICT`. A ZERO or NEGATIVE wallet delta books when the equation
+  verifies (unit tests cover both); sign is preserved end-to-end.
+- Evidence: `tests/financial/evidenceDerivation.test.ts` (B-02 block),
+  `tests/financial/bookingContract.test.ts` (equation conflict + zero/negative delta),
+  runner-path integration. Grade: CI_VERIFIED.
+
+**B-03 — Complete immutable evidence contract** (`src/state/executions.ts`,
+`src/execution/fillBookkeeper.ts`, migration 018)
+- The execution-row evidence now persists EVERY authoritative field: execution identity,
+  proposal ID, trade request ID, mint, side, signature, token decimals, SIGNED token delta,
+  booked quantity, consideration, fees, SIGNED rent, SIGNED wallet delta, attributed
+  additional flows, chain-verified execution time; the immutable fill row additionally
+  carries accounting date + executed timestamp. Migration 018 adds the columns (historical
+  rows stay NULL — never silently derived; replay COALESCE fills them; both-present
+  difference = typed conflict).
+- Canonical replay: identical → idempotent `alreadyBooked`; ANY contradicted immutable field
+  → typed `BookingEvidenceConflictError` BEFORE mutation (original evidence byte-identical,
+  proven by store snapshot equality). Legacy convergence path validates its applicable
+  evidence independently (field-by-field ledger comparison — side, quantity, consideration,
+  fee, rent, wallet delta, other flow, token delta, decimals, execution binding).
+- A booking without a transaction signature is rejected (`BOOKING_SIGNATURE_REQUIRED`) —
+  identity validation is never bypassed.
+- Evidence: field-by-field conflict matrix on the in-memory backend
+  (`bookingContract.test.ts`), same matrix + concurrent N-conflicting-replay tests on real
+  PostgreSQL (`mb00bExactAccounting.test.ts` — exactly one booking, N−1 typed rejections,
+  evidence preserved). Grade: CI_VERIFIED.
+
+**B-04 — Token movement direction** (`src/execution/fillDerivation.ts`)
+- The raw token delta is preserved SIGNED (`tokenDeltaRaw`); BUY requires delta > 0, SELL
+  delta < 0; the absolute booked quantity is derived only AFTER direction validation.
+  Contradictory movement with otherwise-valid SOL-side evidence → typed
+  `TOKEN_DIRECTION_CONFLICT` (derivation) / `BOOKING_TOKEN_DIRECTION_CONFLICT` (booking);
+  zero movement → distinct `TOKEN_DELTA_ZERO`. `|tokenDelta| = tokenQuantityRaw` is enforced.
+- Evidence: `tests/financial/evidenceDerivation.test.ts` (B-04 block),
+  `tests/financial/bookingContract.test.ts`, liveExecution zero-delta regression updated to
+  the typed refusal. Grade: CI_VERIFIED.
+
+**B-05 — Rent attribution** (`src/execution/fillDerivation.ts`)
+- The "newly funded or emptied account = wallet-funded refundable rent" assumption is
+  REMOVED. Per-account attribution uses verified instruction + balance evidence: account
+  lifecycle (created/closed/modified/unchanged), funding source (createAccount source /
+  ATA payer / unique-deficit heuristic), rent recipient (closeAccount destination /
+  unique-surplus heuristic), wallet attribution, the rent-vs-trade-vs-transfer distinction,
+  and attributed additional System transfers (`otherAttributedNetFlowLamports`, signed;
+  trade-plumbing transfers to swap-program accounts excluded).
+- Incomplete attribution → typed unresolved result (`RENT_ATTRIBUTION_UNRESOLVED:…`) — no
+  amount is ever inferred; external-funded rent never enters the wallet equation.
+- Evidence: tests for unrelated account creation (third-party funded), unrelated closure
+  (third-party recipient), wallet-funded token account creation, wallet-directed rent release,
+  temporary wrapped-SOL accounts (net-zero, excluded), additional transfers (separated from
+  consideration), unverified-transfer refusal, ambiguous-funder refusal
+  (`evidenceDerivation.test.ts` B-05 block). Grade: CI_VERIFIED.
+
+**B-06 — Missing balances are not zero** (`src/execution/fillDerivation.ts`)
+- Distinct representations: wholly absent pre/post token-balance arrays →
+  `VERIFY_TOKEN_BALANCES_MISSING`; malformed raw quantity → `VERIFY_TOKEN_BALANCE_MALFORMED`;
+  per-account absence inside a PRESENT array = verified account absence at that boundary
+  (lifecycle evidence) — the ONLY case where zero substitution is used. SOL balance arrays,
+  fee and every element are validated separately.
+- Evidence: `evidenceDerivation.test.ts` B-06 block (missing arrays, malformed quantities,
+  valid creation, valid closure). Grade: CI_VERIFIED.
+
+**B-07 — Canonical quarantine enforcement** (`src/execution/fillBookkeeper.ts`)
+- The locked execution query now retrieves `booking_state`; a historical UNKNOWN
+  classification is refused (`BOOKING_EXECUTION_QUARANTINED`) on DIRECT bookkeeper
+  invocation before ANY mutation — both backends. Booking requires a valid execution-state
+  transition (FAILED refused; quarantined refused; SUBMITTED/UNKNOWN/CONFIRMED are the
+  bookable states — the runner's resolve path books and then promotes).
+- `listPendingBookings` (bookkeeper-owned query) now EXCLUDES quarantined and
+  already-classified historical rows (identical to the store's query semantics).
+- Evidence: direct-invocation quarantine tests (unit: `bookingContract.test.ts`; real PG:
+  `mb00bExactAccounting.test.ts` upgrade suite), pending-queue exclusions. Grade: CI_VERIFIED.
+
+**B-08 — Accounting timestamps bound** (`src/execution/fillBookkeeper.ts`, migration 018,
+providers)
+- The bookkeeper retrieves the PERSISTED execution time during identity validation; a caller
+  timestamp that differs is a typed `BOOKING_TIMESTAMP_CONFLICT` — realized PnL can never be
+  shifted to another accounting day. The accounting date derives from the authoritative
+  policy: chain-VERIFIED execution time (`verified_executed_at`, new column, supplied by the
+  provider from RPC blockTime when available) else the persisted submission time. A provider
+  contradicting a recorded verified time is a typed conflict; absence of verified chain time
+  stays NULL — explicit uncertainty, never fabricated.
+- Evidence: timestamp-shift refusal (+1-day caller), delayed-reconciliation attribution,
+  UTC-midnight attribution (unit + real-PG), verified-time conflict, direct-booking binding
+  in the quarantine test. Grade: CI_VERIFIED.
+
+**B-09 — Unresolved-accounting entry protection** (`src/risk/{engine,evaluate,types}.ts`,
+`src/state/executions.ts`, bootstraps)
+- The audit confirmed NO gate existed (the executor only logged "new BUYs blocked").
+  Implemented: `AccountingUnresolvedGate.countUnresolvedAccounting()` — ONE authoritative SQL
+  count over persistent state (SUBMITTED/UNKNOWN outcomes + CONFIRMED-unbooked-unclassified
+  repair rows; verified and quarantined rows excluded) — wired into the RiskEngine; the
+  entry gate fails CLOSED on missing gate state or gate-store failure
+  (`ACCOUNTING_GATE_UNAVAILABLE`) and blocks BUYs while the count is > 0
+  (`UNRESOLVED_ACCOUNTING_BLOCKED`). Risk-reducing EXITS are never blocked (flatten-mode
+  parity with the kill switch and daily-loss gate).
+- Evidence: missing-state, unresolved-outcome, pending-booking and DB-failure tests at both
+  the engine level (`riskEngine.test.ts`) and the pure evaluator (`risk.test.ts`). Grade:
+  CI_VERIFIED.
+
+**B-10 — Numeric input boundaries** (`src/execution/fillDerivation.ts`)
+- Every RPC numeric balance is validated as a finite, non-negative SAFE integer BEFORE
+  BigInt conversion (`VERIFY_BALANCES_MALFORMED` on violation); array lengths, wallet index
+  and fee metadata are validated (`VERIFY_BALANCES_MISSING`); parsed transfer lamports are
+  validated the same way; token raw quantities remain strict digit strings
+  (`VERIFY_TOKEN_BALANCE_MALFORMED`). Boundary fixtures at `Number.MAX_SAFE_INTEGER`
+  (accepted exactly) and 2^53, fractional, negative, NaN, Infinity (all rejected).
+- Evidence: `evidenceDerivation.test.ts` B-10 block. Grade: CI_VERIFIED.
+
+**Regression verification (B-04 of the acceptance instructions)** — all run locally on the
+final revision: TypeScript compilation clean; ESLint clean; full unit suite 90 suites /
+727 tests green (incl. the new 32-test derivation-evidence suite and the corrected golden
+fixtures); REAL PostgreSQL 16 + Redis integration suite 3 suites / 90 tests green (fresh +
+upgrade migrations 001→018, quarantine bypass, concurrent replays, fault-injection rollback
+at all 8 stages × {BUY, SELL}); no previously accepted MB-00A/MB-00B protection weakened —
+the A-03 booking-authorization boundary, kill switch side-awareness, daily-loss exact gate,
+LEGACY_AMBIGUOUS quarantine and oversell refusal all still asserted.
+
+**Delivery** — corrections pushed as changed-file-only commits to the existing PR #2 branch
+through the authenticated GitHub MCP channel; per-file blob SHAs verified against the local
+tree; final remote content re-verified; CI green recorded in the PR description (§10.1 rule).
+MB-00A boundaries preserved verbatim: no live trading, no production automatic
+reconciliation booking, no MB-00C work.
+
 ## 13. Four-line conclusion
 
 ```text
