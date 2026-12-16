@@ -1,4 +1,5 @@
 import { Pool } from 'pg';
+import { utcAccountingDate } from '../financial/exact';
 
 export type ExecutionStatus = 'SUBMITTED' | 'UNKNOWN' | 'CONFIRMED' | 'FAILED';
 
@@ -142,9 +143,19 @@ export interface ExecutionStore {
  * rows (booking_state = UNKNOWN) do NOT count — they are final or frozen for
  * human investigation, not an open accounting obligation.
  * Consumers MUST fail closed when this count cannot be established.
+ *
+ * MB-00B-R2 (B-08-R/B-09-R): an empty repair queue is NOT complete financial
+ * state. `countUncertainTiming` counts booked SELLs whose accounting date is
+ * NOT chain-verified (accounting_date_uncertain) and whose accounting date
+ * falls in the applicable risk-period window (`fromUtcDate`, typically the
+ * day before today) — a UTC-midnight-straddling execution without verified
+ * chain time could conceal losses from the daily-loss gate, so new exposure
+ * is refused until the window is clean. Consumers MUST fail closed when the
+ * count cannot be established.
  */
 export interface AccountingUnresolvedGate {
   countUnresolvedAccounting(): Promise<number>;
+  countUncertainTiming(fromUtcDate: string): Promise<number>;
 }
 
 /**
@@ -165,7 +176,14 @@ export interface BookingEvidenceConflict {
     | 'walletDeltaLamports'
     | 'otherFlowLamports'
     | 'tokenDeltaRaw'
-    | 'executionId';
+    | 'executionId'
+    // MB-00B-R2 (B-03-R): every authoritative ledger field is compared —
+    // including the fields the convergence branch previously retrieved
+    // without comparing — and canonical evidence must be COMPLETE.
+    | 'tokenMint'
+    | 'accountingDate'
+    | 'executedAt'
+    | 'canonicalCompleteness';
   existing: string;
   incoming: string;
 }
@@ -436,6 +454,27 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
       .length;
   }
 
+  /**
+   * MB-00B-R2 (B-08-R): booked SELLs without a chain-verified execution
+   * time whose accounting date falls in the applicable risk-period window
+   * — identical semantics to the Postgres store (contract parity). The
+   * accounting date of an in-memory fill is derived from the authoritative
+   * execution-time policy (verified time when present, else the persisted
+   * submission time).
+   */
+  async countUncertainTiming(fromUtcDate: string): Promise<number> {
+    return this.byIdOrder
+      .map((id) => this.byId.get(id)!)
+      .filter(
+        (e) =>
+          !!e.bookedAt &&
+          e.fillEvidence?.fillSide === 'SELL' &&
+          e.fillEvidence?.verifiedExecutedAtMs === undefined &&
+          utcAccountingDate(e.fillEvidence?.verifiedExecutedAtMs ?? e.executedAt) >= fromUtcDate,
+      )
+      .length;
+  }
+
   /** Snapshot clones — callers must not mutate store state (Rule 32). */
   private clone(e: StoredExecution | undefined): StoredExecution | null {
     if (!e) return null;
@@ -687,6 +726,28 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
     return Number(res.rows[0].n);
   }
 
+  /**
+   * MB-00B-R2 (B-08-R): booked SELLs whose accounting date is NOT
+   * chain-verified (accounting_date_uncertain, written by the canonical
+   * bookkeeper at booking time) and whose accounting date falls in the
+   * applicable risk-period window — the SELL's realized PnL could belong
+   * to either side of a UTC midnight and is not yet final for the
+   * daily-loss gate.
+   */
+  async countUncertainTiming(fromUtcDate: string): Promise<number> {
+    const res = await this.pool.query<{ n: string }>(
+      `SELECT COUNT(*)::text AS n
+         FROM executions e
+         JOIN position_fills f ON f.execution_id = e.id
+        WHERE e.booked_at IS NOT NULL
+          AND e.accounting_date_uncertain = TRUE
+          AND f.side = 'SELL'
+          AND f.accounting_date >= $1::date`,
+      [fromUtcDate],
+    );
+    return Number(res.rows[0].n);
+  }
+
   private row(r: ExecutionRow): StoredExecution {
     const fillEvidence: ExecutionFillEvidence | null =
       r.filled_amount_sol !== null &&
@@ -741,5 +802,146 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
       bookingState: (r.booking_state as BookingState | null) ?? null,
       fillEvidence,
     };
+  }
+}
+
+// ── MB-00B-R2 (B-14): immutable exact failed-transaction expense ledger ──
+
+/**
+ * MB-00B-R2 (B-14): one verified failed-transaction fee expense. A FAILED
+ * on-chain transaction still pays its network fee — the expense is real
+ * money with exact evidence (the failed tx's meta.fee), recorded
+ * IMMUTABLY. No position is ever created for a failed trade.
+ *
+ * Durable pre-broadcast identity (which execution owns a broadcast attempt
+ * before its outcome exists) remains an MB-00C dependency: only VERIFIED
+ * failed fees — a transaction signature plus its on-chain fee evidence —
+ * are recorded here; unattributable burn is never estimated or fabricated.
+ */
+export interface FailedTxExpenseRecord {
+  executionId: string;
+  proposalId: string;
+  tradeRequestId: string;
+  /** Signature of the FAILED on-chain transaction — the expense identity. */
+  txSignature: string;
+  /** Exact fee expense of the failed transaction (lamports digit string, ≥ 0). */
+  feeLamports: string;
+  /** Chain-verified failure observation time (epoch ms). */
+  verifiedAtMs: number;
+  /** UTC accounting date of the expense (YYYY-MM-DD). */
+  accountingDate: string;
+}
+
+export interface FailedTxExpenseStore {
+  /** Idempotent by tx signature — a re-observed failure never double-counts. */
+  recordFailedTxExpense(rec: FailedTxExpenseRecord): Promise<void>;
+  listFailedTxExpenses(limit: number): Promise<FailedTxExpenseRecord[]>;
+}
+
+export class InMemoryFailedTxExpenseStore implements FailedTxExpenseStore {
+  private readonly bySignature = new Map<string, FailedTxExpenseRecord>();
+  private readonly order: string[] = [];
+
+  /**
+   * MB-00B-R2 (B-14): when a PnL store is wired, the day's expense column
+   * mirrors the immutable record (same ordered mutation — event-loop
+   * atomic in memory).
+   */
+  constructor(private readonly pnl?: { bookFailedTxFee(accountingDate: string, feeLamports: bigint): Promise<void> }) {}
+
+  async recordFailedTxExpense(rec: FailedTxExpenseRecord): Promise<void> {
+    if (this.bySignature.has(rec.txSignature)) return;
+    this.bySignature.set(rec.txSignature, { ...rec });
+    this.order.push(rec.txSignature);
+    if (this.pnl) {
+      await this.pnl.bookFailedTxFee(rec.accountingDate, BigInt(rec.feeLamports));
+    }
+  }
+
+  async listFailedTxExpenses(limit: number): Promise<FailedTxExpenseRecord[]> {
+    return this.order
+      .slice(-limit)
+      .reverse()
+      .map((sig) => ({ ...this.bySignature.get(sig)! }));
+  }
+}
+
+export class PostgresFailedTxExpenseStore implements FailedTxExpenseStore {
+  constructor(private readonly pool: Pool) {}
+
+  async recordFailedTxExpense(rec: FailedTxExpenseRecord): Promise<void> {
+    // MB-00B-R2 (B-14): the immutable expense row AND the day's expense
+    // aggregate are written in ONE transaction — the accounting day and the
+    // expense ledger can never disagree.
+    const client = await this.pool.connect();
+    let finished = false;
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO failed_transaction_expenses
+           (execution_id, proposal_id, trade_request_id, tx_signature,
+            fee_lamports, verified_at, accounting_date)
+         VALUES ($1, $2, $3, $4, $5, to_timestamp($6/1000.0), $7::date)
+         ON CONFLICT (tx_signature) DO NOTHING`,
+        [
+          rec.executionId,
+          rec.proposalId,
+          rec.tradeRequestId,
+          rec.txSignature,
+          rec.feeLamports,
+          rec.verifiedAtMs,
+          rec.accountingDate,
+        ],
+      );
+      await client.query(
+        `INSERT INTO daily_pnl (date, failed_tx_fees_lamports)
+         VALUES ($1::date, $2)
+         ON CONFLICT (date)
+         DO UPDATE SET failed_tx_fees_lamports = daily_pnl.failed_tx_fees_lamports + $2,
+                       updated_at = NOW()`,
+        [rec.accountingDate, BigInt(rec.feeLamports).toString()],
+      );
+      await client.query('COMMIT');
+      finished = true;
+    } finally {
+      if (!finished) {
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          /* connection already broken — release below still runs */
+        }
+      }
+      client.release();
+    }
+  }
+
+  async listFailedTxExpenses(limit: number): Promise<FailedTxExpenseRecord[]> {
+    const res = await this.pool.query<{
+      execution_id: string;
+      proposal_id: string;
+      trade_request_id: string;
+      tx_signature: string;
+      fee_lamports: string | number;
+      verified_at: Date;
+      accounting_date: string | Date;
+    }>(
+      `SELECT execution_id, proposal_id, trade_request_id, tx_signature,
+              fee_lamports, verified_at, accounting_date
+         FROM failed_transaction_expenses
+        ORDER BY verified_at DESC LIMIT $1`,
+      [limit],
+    );
+    return res.rows.map((r) => ({
+      executionId: r.execution_id,
+      proposalId: r.proposal_id,
+      tradeRequestId: r.trade_request_id,
+      txSignature: r.tx_signature,
+      feeLamports: String(r.fee_lamports),
+      verifiedAtMs: r.verified_at.getTime(),
+      accountingDate:
+        r.accounting_date instanceof Date
+          ? r.accounting_date.toISOString().slice(0, 10)
+          : String(r.accounting_date).slice(0, 10),
+    }));
   }
 }
