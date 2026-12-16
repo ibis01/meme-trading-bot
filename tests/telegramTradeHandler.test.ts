@@ -53,11 +53,11 @@ function build() {
   const killSwitch = new InMemoryKillSwitch();
   const pnl = new InMemoryPnlStore();
   const positions = new InMemoryPositionLedger();
-  const riskEngine = new RiskEngine({ killSwitch, pnl, positions });
+  const sharedExecutions = new InMemoryExecutionStore();
+  const riskEngine = new RiskEngine({ killSwitch, pnl, positions, unresolvedGate: sharedExecutions });
   // MB-00B: the orchestrator and the executor's canonical bookkeeper MUST
   // share ONE persisted proposal/execution store — identity binding reads it.
   const sharedProposals = new InMemoryProposalStore();
-  const sharedExecutions = new InMemoryExecutionStore();
   const orchestrator = new ProposalOrchestrator({
     riskEngine,
     security: new MockSecurityProvider(),
