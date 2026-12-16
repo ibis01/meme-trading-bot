@@ -57,7 +57,7 @@ export interface ExecutionOutcome {
   filledPriceUsd: number;
   status: ExecutionStatus;
   error?: string;
-  // ── MB-00B exact accounting fields ────────────────────────────────
+  // ── MB-00B exact accounting fields ────────────────────────────────────
   // REQUIRED (> 0 / non-empty) for CONFIRMED outcomes. Decimal digit
   // strings — never floats, never scientific notation. The canonical
   // bookkeeper refuses a CONFIRMED fill that lacks them (fail-closed).
