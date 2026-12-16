@@ -399,9 +399,12 @@ export class TradeExecutor {
       considerationLamports?: string;
       feeLamports?: string;
       rentLamports?: string;
-      filledLamports?: string;
+      walletDeltaLamports?: string;
+      otherAttributedNetFlowLamports?: string;
       tokenQuantityRaw?: string;
+      tokenDeltaRaw?: string;
       tokenDecimals?: number;
+      verifiedExecutedAtMs?: number;
       status: string;
     },
   ): Promise<void> {
@@ -410,28 +413,29 @@ export class TradeExecutor {
         outcome.considerationLamports === undefined ||
         outcome.feeLamports === undefined ||
         outcome.rentLamports === undefined ||
+        outcome.walletDeltaLamports === undefined ||
+        outcome.otherAttributedNetFlowLamports === undefined ||
+        outcome.tokenDeltaRaw === undefined ||
         outcome.tokenQuantityRaw === undefined ||
         outcome.tokenDecimals === undefined ||
         BigInt(outcome.considerationLamports) <= 0n ||
         BigInt(outcome.tokenQuantityRaw) <= 0n
       ) {
-        // Fail-closed: a CONFIRMED fill without exact amounts cannot be
-        // booked — it stays in the repair queue instead of a fabricated
-        // position.
+        // Fail-closed: a CONFIRMED fill without the complete authoritative
+        // signed evidence cannot be booked — it stays in the repair queue
+        // instead of a fabricated position.
         throw new Error(
-          'UNUSABLE_FILL_AMOUNTS(exact amounts missing) — refusing to book a fabricated position',
+          'UNUSABLE_FILL_AMOUNTS(signed fill evidence missing) — refusing to book a fabricated position',
         );
       }
 
-      // Total wallet SOL delta magnitude: providers with a NON-ZERO (signed)
-      // rent effect MUST supply it; rent-zero providers (paper) may derive
-      // it exactly as consideration + fee.
-      const filledLamports =
-        outcome.filledLamports ??
-        (
-          BigInt(outcome.considerationLamports) +
-          BigInt(outcome.feeLamports)
-        ).toString();
+      // MB-00B-R1 (B-02): the consideration-plus-fee reconstruction fallback
+      // is REMOVED. The authoritative SIGNED wallet delta comes from the
+      // provider (chain pre/post balances); the canonical bookkeeper
+      // validates the signed balance equation
+      //   walletDelta = tradeFlow − fees − signedRent + otherAttributedNetFlow
+      // before any financial mutation. Missing or inconsistent evidence
+      // never books.
 
       const booking: FillBookingInput = {
         executionId: execution.id,
@@ -442,11 +446,16 @@ export class TradeExecutor {
         considerationLamports: outcome.considerationLamports,
         feeLamports: outcome.feeLamports,
         rentLamports: outcome.rentLamports,
-        filledLamports,
+        walletDeltaLamports: outcome.walletDeltaLamports,
+        otherAttributedNetFlowLamports: outcome.otherAttributedNetFlowLamports,
         tokenQuantityRaw: outcome.tokenQuantityRaw,
+        tokenDeltaRaw: outcome.tokenDeltaRaw,
         tokenDecimals: outcome.tokenDecimals,
         txSignature: outcome.txSignature || execution.txSignature,
         executedAt: execution.executedAt,
+        ...(outcome.verifiedExecutedAtMs !== undefined
+          ? { verifiedExecutedAtMs: outcome.verifiedExecutedAtMs }
+          : {}),
       };
 
       const applied = await this.deps.bookkeeper.applyConfirmedFill(booking);

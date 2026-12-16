@@ -168,8 +168,14 @@ export class PaperExecutionProvider implements ExecutionProvider {
         considerationLamports: amountLamports.toString(),
         feeLamports: '0',
         rentLamports: '0',
-        filledLamports: amountLamports.toString(),
+        // MB-00B-R1 (B-02): authoritative signed wallet-delta evidence. The
+        // paper wallet pays exactly the consideration (no fee, no rent, no
+        // other flow) — the simulation can state this EXACTLY.
+        walletDeltaLamports: (-amountLamports).toString(),
+        otherAttributedNetFlowLamports: '0',
         tokenQuantityRaw: raw.toString(),
+        // MB-00B-R1 (B-04): signed token delta — a BUY receives tokens.
+        tokenDeltaRaw: raw.toString(),
         tokenDecimals: decimals,
       };
     }
@@ -225,8 +231,13 @@ export class PaperExecutionProvider implements ExecutionProvider {
       considerationLamports: proceedsLamports.toString(),
       feeLamports: '0',
       rentLamports: '0',
-      filledLamports: proceedsLamports.toString(),
+      // MB-00B-R1 (B-02): authoritative signed wallet-delta evidence — the
+      // paper wallet receives exactly the consideration.
+      walletDeltaLamports: proceedsLamports.toString(),
+      otherAttributedNetFlowLamports: '0',
       tokenQuantityRaw: soldRaw.toString(),
+      // MB-00B-R1 (B-04): signed token delta — a SELL pays out tokens.
+      tokenDeltaRaw: (-soldRaw).toString(),
       tokenDecimals: decimals,
     };
   }
