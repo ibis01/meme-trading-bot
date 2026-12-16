@@ -668,18 +668,38 @@ describe('LiveExecutionProvider (Rule 11 pipeline)', () => {
     expect(out.error).toBe('SELL_NO_TOKEN_AMOUNT');
   });
 
-  it('SELL with an unsafe raw amount (huge balance, 9 decimals) → FAILED (fail closed)', async () => {
+  it('SELL finer than one base unit → FAILED (fail closed, never rounded)', async () => {
+    // MB-00B: 9-decimal mint; the requested float is finer than one raw
+    // unit — rejected instead of Math.round-ed to a wrong sell size.
     const provider = makeProvider(
-      // 9 decimals: 1e9 tokens × 1e9 = 1e18 raw > Number.MAX_SAFE_INTEGER.
       { ...baseRpc, getTokenSupply: () => ({ value: { decimals: 9 } }) },
       {
         quote: () => ({ status: 200, body: goodQuoteBody }),
         swap: () => ({ status: 200, body: goodSwapBody() }),
       },
     );
-    const out = await provider.execute(makeReq({ side: 'SELL', tokenAmount: 1_000_000_000 }));
+    const out = await provider.execute(makeReq({ side: 'SELL', tokenAmount: 1.0000000005 }));
     expect(out.status).toBe('FAILED');
     expect(out.error).toBe('UNSAFE_TOKEN_RAW_AMOUNT');
+  });
+
+  it('SELL of a huge balance (1e9 tokens, 9 decimals = 1e18 raw) works exactly via bigint', async () => {
+    // MB-00B: the legacy float path failed above MAX_SAFE_INTEGER; the exact
+    // path carries 1e18 raw units losslessly (well inside SPL u64 supplies).
+    const provider = makeProvider(
+      { ...baseRpc, getTokenSupply: () => ({ value: { decimals: 9 } }) },
+      {
+        // The quote fails with HTTP 500 — proving the pipeline got PAST the
+        // sizing gate: the legacy float path rejected this amount pre-quote
+        // (UNSAFE_TOKEN_RAW_AMOUNT); the exact path sizes 1e18 raw units
+        // losslessly (bigint) and only fails when the quote RPC does.
+        quote: () => ({ status: 500, body: { error: 'down' } }),
+      },
+    );
+    const out = await provider.execute(makeReq({ side: 'SELL', tokenAmount: 1_000_000_000 }));
+    expect(out.status).toBe('FAILED');
+    expect(out.error).toBe('JUPITER_QUOTE_FAILED:Jupiter quote HTTP 500: {"error":"down"}');
+    expect(out.error).not.toContain('UNSAFE_TOKEN_RAW_AMOUNT');
   });
 
   it('Jupiter quote HTTP 500 → FAILED (JUPITER_QUOTE_FAILED)', async () => {
