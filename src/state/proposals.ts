@@ -7,6 +7,10 @@ export type ProposalStatus =
   | 'APPROVED'
   | 'REJECTED'
   | 'SUBMITTED'
+  // MB-00B-R2 (B-15): network confirmation is DISTINCT from financial
+  // completion. CONFIRMED = the trade landed on-chain but its fill is not
+  // booked yet; EXECUTED is applied only atomically with the booking.
+  | 'CONFIRMED'
   | 'EXECUTED'
   | 'UNKNOWN'
   | 'FAILED';

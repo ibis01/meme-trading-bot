@@ -45,7 +45,7 @@ export interface ExecutionRequest {
 export interface ExecutionOutcome {
   /** Empty string is allowed only for FAILED (pre-submit failures). */
   txSignature: string;
-  /** SOL spent (BUY) or SOL received (SELL). Drives realized-PnL accounting. Display-only. */
+  /** SOL spent (BUY) or received (SELL). Drives realized-PnL accounting. Display-only. */
   filledAmountSol: number;
   /**
    * Token units received (BUY) or sold (SELL). REQUIRED (> 0) for CONFIRMED
@@ -101,6 +101,16 @@ export interface ExecutionOutcome {
    * never fabricated.
    */
   verifiedExecutedAtMs?: number;
+  /**
+   * MB-00B-R2 (B-14): the exact fee expense of a transaction that landed
+   * and FAILED on-chain (its meta.fee, lamports digit string ≥ 0), present
+   * only on FAILED outcomes with a real transaction signature. The expense
+   * is recorded immutably; NO position is ever created for a failed trade.
+   * Absent = the fee is unverified — never estimated.
+   */
+  failedFeeLamports?: string;
+  /** Chain-verified failure time (epoch ms) when available; else observation time. */
+  verifiedFailedAtMs?: number;
 }
 
 export interface ExecutionProvider {

@@ -1,5 +1,5 @@
 import { KillSwitchStore } from '../state/killSwitch';
-import { PnlStore } from '../state/dailyPnl';
+import { PnlStore, DayAccountingStatus } from '../state/dailyPnl';
 import { AccountingUnresolvedGate } from '../state/executions';
 /** Rule 6: the RiskEngine only needs the open-position count. */
 export interface OpenPositionCounter {
@@ -18,12 +18,18 @@ export interface RiskEngineStores {
       grossProceedsLamports: Lamports;
       grossRealizedPnlLamports: bigint;
       feesLamports: Lamports;
+      failedTxFeesLamports?: Lamports;
+      provenance?: 'RECORDED' | 'NO_RECORD';
     }>;
+    /** MB-00B-R2 (B-11): authoritative accounting-day completeness probe. */
+    getDayAccountingStatus(accountingDate: string): Promise<DayAccountingStatus>;
   };
   positions: OpenPositionCounter;
   /**
-   * MB-00B-R1 (B-09): the authoritative persistent unresolved-accounting
-   * state — SUBMITTED/UNKNOWN outcomes plus CONFIRMED-unbooked repair rows.
+   * MB-00B-R1 (B-09) + MB-00B-R2 (B-08-R/B-09-R): the authoritative
+   * persistent unresolved-accounting state — SUBMITTED/UNKNOWN outcomes,
+   * CONFIRMED-unbooked repair rows, AND booked SELLs whose accounting date
+   * is not chain-verified inside the applicable risk period.
    */
   unresolvedGate: AccountingUnresolvedGate;
 }
@@ -42,9 +48,11 @@ export class RiskEngine {
   }
 
   private async buildSnapshot(): Promise<RiskSnapshot> {
-    const [ks, pnl, openPositions, unresolvedCount] = await Promise.all([
+    const today = new Date().toISOString().slice(0, 10);
+    const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const [ks, pnl, openPositions, unresolvedCount, dayStatus, uncertainTiming] = await Promise.all([
       this.stores.killSwitch.get(),
-      this.stores.pnl.getExact(new Date().toISOString().slice(0, 10)),
+      this.stores.pnl.getExact(today),
       this.stores.positions.getOpenCount(),
       // MB-00B-R1 (B-09): a MISSING gate or a gate-store failure must both
       // FAIL CLOSED, not crash the snapshot — the count becomes undefined
@@ -53,6 +61,25 @@ export class RiskEngine {
         (this.stores as { unresolvedGate?: AccountingUnresolvedGate }).unresolvedGate,
       )
         .then((g) => (g ? g.countUnresolvedAccounting() : undefined))
+        .catch(() => undefined),
+      // MB-00B-R2 (B-11): accounting-day completeness — verified against the
+      // day's booked fills and expenses, NOT assumed from a row's presence.
+      // A probe failure degrades to undefined → BUYs blocked with
+      // ACCOUNTING_STATE_UNAVAILABLE (fail closed, never fail open).
+      Promise.resolve(
+        (this.stores.pnl as { getDayAccountingStatus?: (d: string) => Promise<DayAccountingStatus> })
+          .getDayAccountingStatus,
+      )
+        .then((probe) => (probe ? probe.call(this.stores.pnl, today) : undefined))
+        .catch(() => undefined),
+      // MB-00B-R2 (B-08-R): uncertain accounting timing in the applicable
+      // risk period (today and yesterday) — a SELL booked without verified
+      // chain time could straddle UTC midnight and conceal its loss from
+      // one of the two daily buckets. Missing state fails CLOSED.
+      Promise.resolve(
+        (this.stores as { unresolvedGate?: AccountingUnresolvedGate }).unresolvedGate,
+      )
+        .then((g) => (g ? g.countUncertainTiming(yesterday) : undefined))
         .catch(() => undefined),
     ]);
     // MB-00B: the gate input is the EXACT net realized lamports of the UTC
@@ -66,6 +93,12 @@ export class RiskEngine {
       dailyNetRealizedLamports: netLamports.toString(),
       dailyPnLSol: Number(netLamports) / 1_000_000_000,
       unresolvedAccountingCount: unresolvedCount,
+      // MB-00B-R2 (B-11/B-08-R): completeness + timing inputs for the
+      // fail-closed entry gates.
+      dayAccountingStatus: dayStatus
+        ? { state: dayStatus.state, provenance: dayStatus.provenance }
+        : undefined,
+      uncertainTimingCount: uncertainTiming,
     };
   }
 }

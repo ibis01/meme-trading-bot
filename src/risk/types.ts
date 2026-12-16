@@ -55,4 +55,23 @@ export interface RiskSnapshot {
    * established — the entry gate fails CLOSED on it (new BUYs blocked).
    */
   unresolvedAccountingCount?: number;
+  /**
+   * MB-00B-R2 (B-11): the completeness state of today's accounting, probed
+   * against the day's booked fills and failed-tx expenses. UNDEFINED = the
+   * probe could not be established — the entry gate fails CLOSED (new BUYs
+   * blocked with ACCOUNTING_STATE_UNAVAILABLE). An INCOMPLETE or UNKNOWN
+   * day blocks new exposure; VERIFIED_ZERO and RECORDED_COMPLETE allow it.
+   */
+  dayAccountingStatus?: {
+    state: 'VERIFIED_ZERO' | 'RECORDED_COMPLETE' | 'INCOMPLETE' | 'UNKNOWN';
+    provenance: 'RECORDED' | 'NO_RECORD';
+  };
+  /**
+   * MB-00B-R2 (B-08-R): the count of booked SELLs whose accounting date is
+   * NOT chain-verified inside the applicable risk period (today and
+   * yesterday) — a UTC-midnight-straddling execution without verified chain
+   * time could conceal its loss from the daily-loss gate. UNDEFINED = the
+   * count could not be established — the entry gate fails CLOSED.
+   */
+  uncertainTimingCount?: number;
 }
