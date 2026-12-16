@@ -40,6 +40,12 @@ export interface ExecutionFillEvidence {
   filledTokenAmountRaw?: string;
   /** Booking side; must match the proposal's side. */
   fillSide: 'BUY' | 'SELL';
+  /** MB-00B: total wallet SOL delta magnitude (lamports digit string). */
+  filledLamports?: string;
+  /** MB-00B: network + priority fee (lamports digit string, ≥ 0). */
+  feeLamports?: string;
+  /** MB-00B: validated token decimals of the traded mint. */
+  tokenDecimals?: number;
 }
 
 export interface StoredExecution {
@@ -108,7 +114,15 @@ export interface ExecutionStore {
  * evidence — the value already recorded vs the value a replay claimed.
  */
 export interface BookingEvidenceConflict {
-  field: 'filledAmountSol' | 'filledTokenAmount' | 'filledTokenAmountRaw' | 'fillSide';
+  field:
+    | 'filledAmountSol'
+    | 'filledTokenAmount'
+    | 'filledTokenAmountRaw'
+    | 'fillSide'
+    | 'filledLamports'
+    | 'feeLamports'
+    | 'tokenDecimals'
+    | 'executionId';
   existing: string;
   incoming: string;
 }
@@ -148,10 +162,10 @@ export class BookingEvidenceConflictError extends Error {
  *   • filledAmountSol / filledTokenAmount / fillSide — conflicting whenever
  *     a recorded value exists and the incoming value differs (exact text
  *     comparison: amounts are NUMERIC text, never floats — Gate 2).
- *   • filledTokenAmountRaw — conflicting only when BOTH sides carry a
- *     value and they differ. A replay that simply cannot derive the raw
- *     quantity is LESS information, not a contradiction; the recorded
- *     raw value survives via COALESCE.
+ *   • filledTokenAmountRaw / filledLamports / feeLamports / tokenDecimals —
+ *     conflicting only when BOTH sides carry a value and they differ. A
+ *     replay that simply cannot derive a field is LESS information, not a
+ *     contradiction; the recorded value survives via COALESCE.
  *   • bookedAt is deliberately NOT a conflict field: it is provenance
  *     metadata for WHEN the booking happened, and the canonical flow
  *     legitimately re-asserts bookings with a fresh wall-clock claim
@@ -189,6 +203,39 @@ export function detectBookingEvidenceConflicts(
       field: 'filledTokenAmountRaw',
       existing: ev.filledTokenAmountRaw,
       incoming: incoming.filledTokenAmountRaw,
+    });
+  }
+  if (
+    ev.filledLamports !== undefined &&
+    incoming.filledLamports !== undefined &&
+    ev.filledLamports !== incoming.filledLamports
+  ) {
+    conflicts.push({
+      field: 'filledLamports',
+      existing: ev.filledLamports,
+      incoming: incoming.filledLamports,
+    });
+  }
+  if (
+    ev.feeLamports !== undefined &&
+    incoming.feeLamports !== undefined &&
+    ev.feeLamports !== incoming.feeLamports
+  ) {
+    conflicts.push({
+      field: 'feeLamports',
+      existing: ev.feeLamports,
+      incoming: incoming.feeLamports,
+    });
+  }
+  if (
+    ev.tokenDecimals !== undefined &&
+    incoming.tokenDecimals !== undefined &&
+    ev.tokenDecimals !== incoming.tokenDecimals
+  ) {
+    conflicts.push({
+      field: 'tokenDecimals',
+      existing: String(ev.tokenDecimals),
+      incoming: String(incoming.tokenDecimals),
     });
   }
   if (ev.fillSide !== incoming.fillSide) {
@@ -335,6 +382,9 @@ interface ExecutionRow {
   filled_token_amount: string | null;
   filled_token_amount_raw: string | null;
   fill_side: string | null;
+  filled_lamports: string | number | null;
+  fee_lamports: string | number | null;
+  token_decimals: number | null;
 }
 
 export class PostgresExecutionStore implements ExecutionStore {
@@ -347,9 +397,10 @@ export class PostgresExecutionStore implements ExecutionStore {
     await this.pool.query(
       `INSERT INTO executions
          (id, proposal_id, trade_request_id, tx_signature, status, error, executed_at,
-          booked_at, booking_state, filled_amount_sol, filled_token_amount, filled_token_amount_raw, fill_side)
+          booked_at, booking_state, filled_amount_sol, filled_token_amount, filled_token_amount_raw, fill_side,
+          filled_lamports, fee_lamports, token_decimals)
        VALUES ($1,$2,$3,$4,$5,$6, to_timestamp($7/1000.0),
-               to_timestamp($8/1000.0), $9, $10, $11, $12, $13)
+               to_timestamp($8/1000.0), $9, $10, $11, $12, $13, $14, $15, $16)
        ON CONFLICT (tx_signature) DO NOTHING`,
       [
         e.id, e.proposalId, e.tradeRequestId, e.txSignature, e.status, e.error ?? null, e.executedAt,
@@ -358,6 +409,9 @@ export class PostgresExecutionStore implements ExecutionStore {
         e.fillEvidence?.filledTokenAmount ?? null,
         e.fillEvidence?.filledTokenAmountRaw ?? null,
         e.fillEvidence?.fillSide ?? null,
+        e.fillEvidence?.filledLamports ?? null,
+        e.fillEvidence?.feeLamports ?? null,
+        e.fillEvidence?.tokenDecimals ?? null,
       ],
     );
   }
@@ -464,7 +518,10 @@ export class PostgresExecutionStore implements ExecutionStore {
                filled_amount_sol = COALESCE(filled_amount_sol, $3),
                filled_token_amount = COALESCE(filled_token_amount, $4),
                filled_token_amount_raw = COALESCE(filled_token_amount_raw, $5),
-               fill_side = COALESCE(fill_side, $6)
+               fill_side = COALESCE(fill_side, $6),
+               filled_lamports = COALESCE(filled_lamports, $7),
+               fee_lamports = COALESCE(fee_lamports, $8),
+               token_decimals = COALESCE(token_decimals, $9)
          WHERE id = $1`,
         [
           id,
@@ -473,6 +530,9 @@ export class PostgresExecutionStore implements ExecutionStore {
           evidence.filledTokenAmount,
           evidence.filledTokenAmountRaw ?? null,
           evidence.fillSide,
+          evidence.filledLamports ?? null,
+          evidence.feeLamports ?? null,
+          evidence.tokenDecimals ?? null,
         ],
       );
 
@@ -520,6 +580,15 @@ export class PostgresExecutionStore implements ExecutionStore {
             filledTokenAmount: r.filled_token_amount,
             filledTokenAmountRaw: r.filled_token_amount_raw ?? undefined,
             fillSide: r.fill_side,
+            filledLamports:
+              r.filled_lamports !== null && r.filled_lamports !== undefined
+                ? String(r.filled_lamports)
+                : undefined,
+            feeLamports:
+              r.fee_lamports !== null && r.fee_lamports !== undefined
+                ? String(r.fee_lamports)
+                : undefined,
+            tokenDecimals: r.token_decimals ?? undefined,
           }
         : null;
     return {
