@@ -364,6 +364,278 @@ tree; final remote content re-verified; CI green recorded in the PR description 
 MB-00A boundaries preserved verbatim: no live trading, no production automatic
 reconciliation booking, no MB-00C work.
 
+## 12-R2. MB-00B-R2 — independent financial acceptance closure (evidence matrix)
+
+The R1 revision was independently reviewed at HEAD `61140e7` (tree `dbbdafad`): B-01, B-04,
+B-07 and B-10 were CONFIRMED (left untouched in this revision); B-02, B-03, B-08 and B-09
+were PARTIAL; B-05 and B-06 had FAILED; and five new findings (B-11..B-15) were raised.
+This section is the finding-by-finding evidence matrix of the R2 corrections. Source
+anchors refer to the reviewed revision; all tests named below run green on the final
+revision (94 suites / 777 unit tests; real-PG/Redis suites run in the integration job —
+CI evidence is recorded in the PR description per §10.1).
+
+### Work package 1 — financial evidence attribution (`src/execution/fillDerivation.ts`)
+
+**B-05-R — unsupported rent heuristics removed** (R2 anchor: lines 419–501)
+- The unique-deficit and unique-surplus balance heuristics are REMOVED as authoritative
+  attribution: a created/closed account without verified instruction evidence (parsed
+  System `createAccount`/ATA create / parsed token `closeAccount`, outer or inner) is now
+  a typed refusal (`RENT_ATTRIBUTION_UNRESOLVED:created:<addr>` /
+  `…:closed:<addr>`) — even when the wallet is the unique deficit/surplus.
+- The ACTUAL rent component is established independently: the verified `createAccount`
+  `lamports` field for System-created accounts, the balance residual (post − net parsed
+  transfer flow) for ATA-created accounts, and `pre − net flow` for releases. Wrapped-SOL
+  principal (parsed transfers) is explicitly distinguished from refundable rent: a temp
+  wSOL account created, funded, drained and closed in one transaction contributes net
+  zero rent and its principal never enters `rentLamports`.
+- Unexplained SOL movement on ANY modified account — including swap-program-referenced
+  accounts — is a typed refusal (`RENT_ATTRIBUTION_UNRESOLVED:unexplained:<addr>`): a
+  swap reference is NOT proof that a movement is trade consideration. Every account's
+  delta must equal its evidence-derived expectation (parsed transfers ± create funding ±
+  close releases).
+- Versioned transactions are supported: `meta.loadedAddresses` merges in RPC order
+  (static keys, writable, readonly) and binds balance indexes and token indexes.
+- Tests: `evidenceDerivation.test.ts` B-05-R block (wallet-funded creation, wallet-directed
+  release, actual rent component from create lamports with wSOL principal separation,
+  third-party creation/closure, heuristic-removal refusals ×2, unexplained swap-account
+  movement, unverified transfer, attributed other flow, ALT-loaded addresses).
+  Grade: CI_VERIFIED.
+
+**B-06-R — token account absence proven, not assumed** (R2 anchor: lines 524–552)
+- Token balance entries are bound to ACCOUNT INDEXES (resolved against the effective key
+  list), mint, owner and decimals. Malformed indexes, missing ownership, malformed raw
+  quantities, out-of-range decimals and DUPLICATE entries for one index are distinct
+  typed refusals (`VERIFY_TOKEN_BALANCE_MALFORMED`, `VERIFY_TOKEN_BALANCE_DUPLICATE`).
+- A present array with no matching entry is NOT a verified zero: zero substitution
+  requires affirmative lifecycle evidence — pre-side absence needs a verified creation
+  instruction for the entry's account; post-side absence needs a verified parsed
+  `closeAccount`. Neither boundary observing the (wallet, mint) pair is refused
+  (`VERIFY_TOKEN_ACCOUNT_UNEVIDENCED`).
+- Regression fixture for the false-acquisition defect: a present pre-array with the
+  wallet's token entry missing (incomplete pre-transaction metadata) and no creation
+  evidence refuses — the previous policy would have substituted zero and "acquired" the
+  full post balance.
+- Tests: `evidenceDerivation.test.ts` B-06-R block (missing arrays, malformed raw,
+  lifecycle-evidenced substitution ×2, false-acquisition regression, both-absent refusal,
+  post-absence-without-closure refusal, duplicates, missing owner, bad index, decimal
+  mismatch). Grade: CI_VERIFIED.
+
+**B-02-R — independent economic verification** (R2 anchor: lines 586–596)
+- Trade consideration is established from INDEPENDENT transaction evidence: parsed System
+  transfers (outer or inner CPI) between wallet-side accounts (the wallet plus wallet-
+  funded accounts created in this transaction) and swap-program accounts. The signed
+  wallet equation is now a SEPARATE consistency check over independently attributed
+  components; a mismatch is `ATTRIBUTION_INCONSISTENT` and nothing is written.
+- No transfer corroboration of a wallet trade leg → `CONSIDERATION_EVIDENCE_UNRESOLVED`
+  (typed unresolved, no mutation); transfer evidence contradicting the trade direction →
+  `CONSIDERATION_DIRECTION_CONFLICT`.
+- The removed global balance-conservation check was INVESTIGATED AND RESTORED:
+  Σpost − Σpre = −fee is enforced as a structural integrity check
+  (`VERIFY_BALANCES_INCONSISTENT`) — it is derivable from the balance arrays alone and
+  rejects arrays that "lose" SOL from thin air (the unrealistic fixtures the R1
+  policy had to accommodate no longer exist).
+- Supported transaction structures are documented in the derivation header (jsonParsed
+  getTransaction; the three evidence channels; the wallet-side temp wSOL pattern; ALT
+  merging). Fixtures are realistic sanitized structures: trade legs evidenced by parsed
+  inner transfers, conservation exact, swap programs identifying their accounts.
+- Callers: `LiveExecutionProvider.verifyFill` and `RpcReconciler.reconcile` unchanged —
+  typed unresolved results keep executions unresolved (never booked from unverifiable
+  evidence).
+- Tests: `evidenceDerivation.test.ts` B-02-R block (transfer-evidenced consideration,
+  zero/negative wallet delta validity, conservation refusal, no-transfer-evidence
+  refusal, direction conflict, equation agreement both sides) and the upgraded realistic
+  fixtures in `liveExecution.test.ts` (BUY/SELL/rent/zero-delta paths all CONFIRMED with
+  transfer evidence; balance-conservation honored). Grade: CI_VERIFIED.
+
+### Work package 2 — immutable accounting identity (`src/execution/fillBookkeeper.ts`)
+
+**B-03-R — complete replay validation** (R2 anchor: lines 479–538)
+- The ledger convergence branch previously retrieved `token_mint`, `accounting_date` and
+  `executed_at` without comparing them. ALL authoritative ledger fields are now compared
+  before `alreadyBooked` is returned: tokenMint, accountingDate (exact text), executedAt
+  (exact ms), executionId and the R1 financial fields — on BOTH backends (Postgres +
+  in-memory, contract parity).
+- Incomplete historical evidence is distinguished from complete canonical evidence: the
+  nullable both-present policy applies ONLY to non-canonical rows; a CANONICAL-provenance
+  ledger row missing ANY authoritative field is `canonicalCompleteness` corrupt evidence,
+  never a weaker historical record. (The Postgres boundary additionally makes such rows
+  UNWRITABLE — see B-13.)
+- Canonical replays remain protected by the persisted-timestamp binding (B-08) and
+  identity checks before the idempotency gate.
+- Tests: `bookingLedgerFields.test.ts` (in-memory: identical LEDGER replay, tokenMint
+  conflict, accountingDate conflict, executedAt conflict, canonicalCompleteness conflict,
+  LEGACY convergence, verified-time policy) and `tests/integration/mb00bR2Acceptance.test.ts`
+  (PG: shifted-date conflict, tampered-mint conflict, identical replay, DB-refused
+  tampering). Grade: CI_VERIFIED.
+
+**B-08-R — accounting time completeness** (R2 anchor: lines 395–426)
+- The persisted timestamp binding is RETAINED (input.executedAt must equal the persisted
+  execution row; verified-time contradictions are typed refusals). Submission time is
+  never treated as verified execution time.
+- NEW: explicit accounting-date uncertainty is RECORDED —
+  `executions.accounting_date_uncertain` (migration 019, one-time guarded backfill for
+  booked rows without verified chain time) is written by the bookkeeper at booking time
+  (`verifiedMs === undefined`). The in-memory bookkeeper applies the same verified-time
+  accounting-date policy (parity).
+- NEW: unresolved timing cannot conceal losses in the applicable risk period —
+  `AccountingUnresolvedGate.countUncertainTiming(fromUtcDate)` counts booked SELLs whose
+  accounting date is not chain-verified and falls inside the window [yesterday, today];
+  the entry gate blocks new BUYs while the count is > 0
+  (`ACCOUNTING_TIMING_UNCERTAIN`) or unavailable (`ACCOUNTING_GATE_UNAVAILABLE`).
+  UTC-midnight-crossing submissions/executions are covered by tests (submission
+  23:59:59.999 books into the submission date absent verified time; a verified chain
+  time across midnight re-dates the accounting correctly and removes the uncertainty).
+- Tests: `accountingGates.test.ts` (uncertainty count semantics ×3), `bookingLedgerFields.test.ts`
+  (UTC midnight), `tests/integration/mb00bR2Acceptance.test.ts` (PG flag semantics,
+  countUncertainTiming, migration backfill). Grade: CI_VERIFIED.
+
+**B-09-R — entry gate boundaries** (`src/risk/engine.ts`, `src/risk/evaluate.ts`, `src/state/executions.ts`)
+- The implemented unresolved-accounting gate is RETAINED unchanged
+  (`UNRESOLVED_ACCOUNTING_BLOCKED`, fail-closed `ACCOUNTING_GATE_UNAVAILABLE`).
+- An empty automatic repair queue is NOT complete financial state: two additional
+  fail-closed gates protect what the repair queue cannot see — day-accounting
+  completeness (B-11) and uncertain accounting timing (B-08-R), wired through the
+  authoritative persistent state (`getDayAccountingStatus`, `countUncertainTiming`).
+- The remaining concurrent-entry race is DOCUMENTED (two concurrent evaluations can both
+  pass the gate before either books); atomic capital reservation is deferred to MB-00D
+  (risk/evaluate.ts header + this section).
+- Corrected claim: policy gates never BLOCK an exit by decision, but exits still depend
+  on authoritative state reads and the provider — infrastructure failures can still FAIL
+  an exit (documented in `evaluate.ts`; the side-aware gates remain entry-only).
+- Tests: `accountingGates.test.ts` (INCOMPLETE/UNKNOWN/unavailable-probe/uncertain-timing/
+  failed-count blocks; exits exempt under all conditions). Grade: CI_VERIFIED.
+
+### Work package 3 — outstanding R2 findings
+
+**B-11 — historical PnL completeness** (`src/state/dailyPnl.ts`, risk engine)
+- Verified zero is distinguished from unknown: `DailyPnlExact.provenance`
+  (`RECORDED` / `NO_RECORD`) — an absent day is explicitly UNPROVEN, never silently
+  reported as zero.
+- Explicit completeness and provenance: `getDayAccountingStatus(date)` reconciles the day
+  record against the Σ of its canonical SELL fills and failed-tx expenses:
+  `VERIFIED_ZERO` (no fills, no expenses, no record), `RECORDED_COMPLETE` (row equals its
+  inputs), `INCOMPLETE` (row disagrees with its fills — lost update/corruption),
+  `UNKNOWN` (LEGACY fills make the day unverifiable). Probe failure throws → callers fail
+  closed.
+- New exposure is blocked when applicable accounting state is incomplete or unavailable:
+  `ACCOUNTING_INCOMPLETE` / `ACCOUNTING_STATE_UNAVAILABLE` entry gates (B-09-R wiring).
+- Tests: `accountingGates.test.ts` B-11 block, `referenceModel.test.ts` (historical
+  completeness across randomized sequences), `tests/integration/mb00bR2Acceptance.test.ts`
+  (PG probe semantics). Grade: CI_VERIFIED.
+
+**B-12 — in-memory concurrency** (`src/state/dailyPnl.ts`)
+- The asynchronous read-modify-write race is ELIMINATED: `InMemoryPnlStore.bookExact` no
+  longer awaits between the read and the write — the read-modify-write is synchronous
+  (event-loop atomic). Failure atomicity: a booking that throws leaves the day exactly
+  unchanged (mutation happens only after validation).
+- Tests: `accountingGates.test.ts` — 200 concurrent bookings across different mints on
+  the SAME UTC date (no lost update; exact sums) and failure atomicity. The unsupported
+  in-memory execution-mode restriction is documented: in-memory has no cross-store
+  transaction, mutation-stage faults cannot roll back (Postgres is the durable mode; the
+  integration suite proves fault-rollback there). Grade: CI_VERIFIED.
+
+**B-13 — database constraints** (`db/migrations/019_mb00b_r2_acceptance_closure.sql`)
+- Complete canonical records are enforced at the DATABASE boundary: canonical fills must
+  carry authoritative quantities, decimals, consideration, fee, signed rent, signed
+  wallet delta, signed other flow, signed token delta, execution reference, accounting
+  date and signature; canonical SELLs must carry allocated basis/net proceeds/gross and
+  realized PnL; canonical BUYs must NOT (fee capitalized exactly once).
+- The signed balance equation, token direction (BUY positive/SELL negative, quantity =
+  |delta|) and the daily net definition (net = gross realized − fees) are enforced
+  wherever their operands exist; LEGACY rows keep their explicit nullable historical
+  classification (constraints are written upgrade-safe).
+- Canonically booked executions (booked_at + BOOKED) must carry complete fill evidence.
+- Invalid direct SQL writes are TESTED: `tests/integration/mb00bR2Acceptance.test.ts`
+  B-13 block — incomplete canonical fill, SELL without derived quantities, BUY with
+  SELL-only fields, equation-breaking UPDATE, direction-breaking UPDATE, net-definition
+  violation, append-only expense ledger (UPDATE/DELETE/negative fee), booked-execution
+  without evidence, invalid proposal status. Grade: CI_VERIFIED.
+
+**B-14 — failed transaction expenses** (`src/execution/executor.ts`, `src/execution/types.ts`,
+`src/execution/live.ts`, `db/migrations/019…sql`)
+- Immutable exact expense accounting for VERIFIED failed-transaction fees: a landed-but-
+  FAILED transaction's `meta.fee` (fetched from the chain) is recorded into
+  `failed_transaction_expenses` (append-only at the DB boundary; UPDATE/DELETE raise) with
+  execution reference, exact lamports, chain-verified failure time and accounting date —
+  written in ONE transaction with the day's `daily_pnl.failed_tx_fees_lamports` aggregate.
+  Idempotent by signature.
+- NO position is ever created for a failed trade (booking runs exclusively on CONFIRMED
+  outcomes; asserted in tests). Pre-submit failures (never broadcast) and unavailable fee
+  evidence record NOTHING — the expense is never estimated.
+- The MB-00C dependency is preserved and documented: durable pre-broadcast identity is
+  required before unattributable burn can be accounted; only VERIFIED failed fees are
+  recorded.
+- Tests: `failedTxExpenses.test.ts` (expense recorded with verified day; NO position;
+  proposal FAILED; pre-submit failure records nothing; idempotency + day aggregate),
+  `tests/integration/mb00bR2Acceptance.test.ts` (PG append-only trigger, atomic
+  day aggregate, idempotency, probe reconciliation). Grade: CI_VERIFIED.
+
+**B-15 — accounting status** (`src/execution/executor.ts`, `src/state/proposals.ts`,
+`db/migrations/019…sql`)
+- The executor no longer marks proposals EXECUTED before booking: on network confirmation
+  the proposal is marked CONFIRMED (a new distinct status, migration 019); EXECUTED is
+  applied by the canonical bookkeeper INSIDE the booking transaction — final accounting
+  status is atomic with the financial mutation (Postgres). The in-memory bookkeeper
+  applies the same guarded promotion in its ordered mutation sequence; the reconciliation
+  runner mirrors it after a successful booking.
+- Exceptions and crashes between confirmation and booking are TESTED: a bookkeeper
+  exception leaves the proposal CONFIRMED (never EXECUTED), no position, the execution in
+  the persistent repair queue; a stage-8 fault on Postgres rolls the WHOLE transaction
+  back (position, fill, PnL, evidence, status) — a proposal can never be EXECUTED with
+  unbooked money. A non-bookable proposal (FAILED) refuses before any mutation
+  (`BOOKING_INVALID_PROPOSAL_STATE`), while replays of already-booked fills still
+  converge (the bookability check sits AFTER the idempotency gates).
+- Tests: `failedTxExpenses.test.ts` B-15 block, `bookingLedgerFields.test.ts` B-15 block,
+  `tests/integration/mb00bR2Acceptance.test.ts` B-15 block (atomic promotion, pre-mutation
+  refusal, full rollback at the status stage). Grade: CI_VERIFIED.
+
+### Work package 4 — independent financial verification (`tests/financial/referenceModel.test.ts`)
+
+A reference accounting model written in the test file imports NO production accounting
+formulas (plain independent bigint arithmetic: average-cost capitalization, independent
+floor-division allocation, full-close residual policy, per-day aggregation). FOUR
+deterministic randomized sequences (fixed seeds, 40 steps each, two mints, UTC-midnight
+crossings) are pushed through the production canonical bookkeeper and compared against
+the reference model after EVERY fill. Asserted, per fill and per day:
+
+- Token quantity conservation (acquired − sold = remaining, exact strings).
+- Cost-basis conservation (Σ allocated + remaining = Σ capitalized, exact lamports).
+- Exact signed realized PnL (gross = consideration − allocated; net = gross − fee —
+  independently derived, compared per fill and per day).
+- Fee attribution without double counting (day fees = Σ SELL fees only; BUY fees appear
+  exactly once in the basis).
+- Duplicate-booking prevention (every fill replayed through a fresh unbooked execution
+  row → `alreadyBooked`; positions, fill count and day PnL byte-identical afterwards).
+- Financial state consistency after faults: pre-mutation stage faults leave every store
+  untouched (unit); mutation-stage fault rollback is proven against REAL PostgreSQL at
+  all 8 stages × {BUY, SELL} in the integration suite (faultAt injection, single-
+  transaction atomicity — carried over from R1, still green).
+- Historical accounting completeness (every SELL day RECORDED + RECORDED_COMPLETE;
+  empty days VERIFIED_ZERO).
+
+For every failed or partial finding the defect was reproduced before correction where
+practical: B-05/B-06/B-02 defects are pinned by the refusal-path tests above (the
+heuristic inference, the missing-entry zero substitution and the equation-only
+consideration are each exercised as the rejected behavior); B-03's uncompared fields and
+B-12's lost update are reproduced by the tampering/concurrency tests; B-15's premature
+EXECUTED is reproduced by the crash-window test. No test was modified merely to accept
+unsafe behavior — the fixture upgrades replace UNREALISTIC structures (SOL appearing from
+thin air) with realistic sanitized evidence while the assertions tighten.
+
+**Regression verification (final revision)** — TypeScript compilation clean; ESLint clean
+(--max-warnings 0); full unit suite 94 suites / 777 tests green; REAL PostgreSQL/Redis
+integration suites carried + extended (`tests/integration/mb00bR2Acceptance.test.ts`) and
+executed in the integration job. No previously accepted protection weakened: B-01 signed
+PnL definitions and golden fixtures, B-04 signed token deltas, B-07 quarantine
+enforcement and B-10 numeric boundaries are asserted unchanged; MB-00A A-03 booking-
+authorization boundary, kill-switch side-awareness, exact daily-loss gate,
+LEGACY_AMBIGUOUS quarantine and oversell refusal all still asserted.
+
+**Boundary compliance** — PR #2 not merged; MB-00C not started; production automatic
+reconciliation booking remains prohibited (the A-03 fail-closed boundary is untouched and
+the runner remains unscheduled); live trading remains unauthorized (provider guards
+untouched); no production automatic reconciliation or live trading enabled.
+
 ## 13. Four-line conclusion
 
 ```text
