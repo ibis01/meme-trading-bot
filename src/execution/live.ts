@@ -14,6 +14,8 @@ import {
   validateSwapTxShape,
   SwapInstruction,
 } from './txGuard';
+import { deriveExactFillFromTransaction, DerivableTransaction } from './fillDerivation';
+import { exactLamportsFromDisplay } from '../financial/exact';
 import { logger } from '../utils/logger';
 
 /**
@@ -37,8 +39,6 @@ import { logger } from '../utils/logger';
  * Rule 12: the wallet key is parsed once at construction, used only to sign,
  * and NEVER logged, serialized, or persisted anywhere.
  */
-
-const LAMPORTS_PER_SOL = 1_000_000_000;
 
 export interface LiveExecutionProviderDeps {
   jupiter: JupiterClient;
@@ -94,36 +94,57 @@ export class LiveExecutionProvider implements ExecutionProvider {
     if (isBuy) {
       // MB-00A: BUY sizing is mandatory and must be a finite positive SOL
       // amount (the sizing contract is re-checked here, fail closed).
+      // MB-00B: EXACT lamports or reject — the SOL amount is converted via
+      // exact decimal-string arithmetic, never float multiplication; a
+      // value finer than one lamport is rejected instead of rounded.
       const amountSol = req.amountSol;
       if (amountSol === undefined || !Number.isFinite(amountSol) || amountSol <= 0) {
         logger.error({ event: 'LIVE_EXECUTION_FAILED', tradeRequestId: req.tradeRequestId, reason: 'UNSAFE_SOL_AMOUNT', amountSol }, 'Unsafe SOL amount for BUY');
         return fail('FAILED', 'UNSAFE_SOL_AMOUNT');
       }
-      const lamports = Math.round(amountSol * LAMPORTS_PER_SOL);
-      if (!Number.isSafeInteger(lamports) || lamports <= 0) {
-        logger.error({ event: 'LIVE_EXECUTION_FAILED', tradeRequestId: req.tradeRequestId, reason: 'UNSAFE_SOL_AMOUNT', amountSol }, 'Unsafe SOL amount for BUY');
+      const lamportsExact = exactLamportsFromDisplay(amountSol);
+      if (lamportsExact === null) {
+        logger.error({ event: 'LIVE_EXECUTION_FAILED', tradeRequestId: req.tradeRequestId, reason: 'UNSAFE_SOL_AMOUNT', amountSol }, 'SOL amount not exactly representable in lamports for BUY');
         return fail('FAILED', 'UNSAFE_SOL_AMOUNT');
       }
-      amountRaw = String(lamports);
+      amountRaw = lamportsExact.toString();
     } else {
-      // SELL: raw = human tokenAmount * 10^decimals. Decimals come from the
-      // chain (never guessed — Rule 30).
-      if (!req.tokenAmount || !(req.tokenAmount > 0)) {
+      // SELL: raw units. MB-00B: the executor supplies EXACT base units
+      // (tokenAmountRaw, computed by integer bps arithmetic from the
+      // authoritative position) — they are preferred and never re-derived
+      // through float multiplication. The legacy float tokenAmount is
+      // converted exact-or-reject (finer than one base unit is rejected,
+      // never rounded). Decimals come from the chain (never guessed).
+      if (!req.tokenAmountRaw && (!req.tokenAmount || !(req.tokenAmount > 0))) {
         return fail('FAILED', 'SELL_NO_TOKEN_AMOUNT');
       }
       tokenDecimals = await this.getTokenDecimals(req.tokenMint);
       if (tokenDecimals === null) {
         return fail('FAILED', 'TOKEN_DECIMALS_UNAVAILABLE');
       }
-      const raw = Math.round(req.tokenAmount * 10 ** tokenDecimals);
-      if (!Number.isSafeInteger(raw) || raw <= 0) {
-        logger.error(
-          { event: 'LIVE_EXECUTION_FAILED', tradeRequestId: req.tradeRequestId, reason: 'UNSAFE_TOKEN_RAW_AMOUNT', tokenAmount: req.tokenAmount, decimals: tokenDecimals },
-          'Unsafe raw token amount for SELL',
+      if (req.tokenAmountRaw !== undefined) {
+        if (!/^\d+$/.test(req.tokenAmountRaw) || BigInt(req.tokenAmountRaw) <= 0n) {
+          logger.error(
+            { event: 'LIVE_EXECUTION_FAILED', tradeRequestId: req.tradeRequestId, reason: 'UNSAFE_TOKEN_RAW_AMOUNT', tokenAmountRaw: req.tokenAmountRaw, decimals: tokenDecimals },
+            'Unsafe raw token amount for SELL',
+          );
+          return fail('FAILED', 'UNSAFE_TOKEN_RAW_AMOUNT');
+        }
+        amountRaw = req.tokenAmountRaw;
+      } else {
+        const converted = exactTokenUnitsFromDisplayString(
+          req.tokenAmount!.toString(),
+          tokenDecimals,
         );
-        return fail('FAILED', 'UNSAFE_TOKEN_RAW_AMOUNT');
+        if (converted === null || converted <= 0n) {
+          logger.error(
+            { event: 'LIVE_EXECUTION_FAILED', tradeRequestId: req.tradeRequestId, reason: 'UNSAFE_TOKEN_RAW_AMOUNT', tokenAmount: req.tokenAmount, decimals: tokenDecimals },
+            'Token amount not exactly representable in base units for SELL',
+          );
+          return fail('FAILED', 'UNSAFE_TOKEN_RAW_AMOUNT');
+        }
+        amountRaw = converted.toString();
       }
-      amountRaw = String(raw);
     }
 
     let quote;
@@ -318,84 +339,48 @@ export class LiveExecutionProvider implements ExecutionProvider {
       return fail('UNKNOWN', 'VERIFY_WALLET_NOT_IN_TX');
     }
 
-    // ── SOL fill accounting (audit fix #3): the RAW wallet delta conflates
-    // three things — the trade, the tx fee, and rent locked in accounts the
-    // tx created. Book ONLY the trade:
-    //   adjustedDelta = walletDelta + fee + rentLocked
-    //     fee        — meta.fee (base + priority), charged separately from
-    //                  the swap and never part of the fill.
-    //     rentLocked — lamports parked in accounts CREATED by this tx that
-    //                  persist (pre===0 → created in-tx; post>0 → kept, e.g.
-    //                  a new ATA). Temp wSOL wrappers close at the end (post
-    //                  0) and contribute zero; pool/vault balances have
-    //                  pre>0, so swap flows through them are never counted.
-    const preBalances = tx.meta.preBalances;
-    const postBalances = tx.meta.postBalances;
-    const fee = tx.meta.fee;
-    if (
-      !preBalances ||
-      !postBalances ||
-      preBalances.length !== postBalances.length ||
-      keys.length !== preBalances.length ||
-      typeof fee !== 'number' ||
-      walletIdx >= preBalances.length
-    ) {
-      return fail('UNKNOWN', 'VERIFY_BALANCES_MISSING');
-    }
-    let rentLocked = 0;
-    for (let i = 0; i < preBalances.length; i++) {
-      if (i === walletIdx) continue;
-      if (preBalances[i] === 0 && postBalances[i] > 0) rentLocked += postBalances[i];
-    }
-    const walletDelta = postBalances[walletIdx] - preBalances[walletIdx];
-    const adjustedDelta = walletDelta + fee + rentLocked;
-    const filledAmountSol = (isBuy ? -adjustedDelta : adjustedDelta) / LAMPORTS_PER_SOL;
-    // Token deltas from pre/postTokenBalances (sum across the wallet's
-    // accounts for this mint — ATA + any wrapped accounts).
-    const sumFor = (list: TokenBalance[] | undefined): number | null => {
-      if (!list) return null;
-      let sum = 0;
-      let seen = false;
-      for (const t of list) {
-        if (t.mint === req.tokenMint && t.owner === walletAddress) {
-          seen = true;
-          sum += Number(t.uiTokenAmount?.amount ?? 0);
-        }
-      }
-      return seen ? sum : null;
-    };
-    const preRaw = sumFor(tx.meta.preTokenBalances);
-    const postRaw = sumFor(tx.meta.postTokenBalances);
-    if (preRaw === null && postRaw === null) {
-      return fail('UNKNOWN', 'VERIFY_TOKEN_BALANCES_MISSING');
-    }
+    // ── SOL/token fill accounting — MB-00B EXACT derivation ─────────
+    // The canonical exact derivation (shared with the delayed
+    // reconciliation path) produces integer lamports and integer base
+    // units: consideration (trade-only SOL), fee, rent, token raw — no
+    // float ever touches an authoritative amount. The float fields below
+    // are display-only conversions of the exact values.
     const decimals = tokenDecimals ?? (await this.getTokenDecimals(req.tokenMint));
     if (decimals === null) {
       return fail('UNKNOWN', 'VERIFY_DECIMALS_UNAVAILABLE');
     }
-    const rawDelta = (postRaw ?? 0) - (preRaw ?? 0);
-    const filledTokenAmount = Math.abs(rawDelta) / 10 ** decimals;
-
-    if (!(filledAmountSol > 0) || !(filledTokenAmount > 0)) {
-      // A CONFIRMED fill without usable amounts cannot be booked — the
-      // executor treats this as an error. UNKNOWN is the honest state.
+    const exact = deriveExactFillFromTransaction(tx as DerivableTransaction, {
+      walletAddress,
+      tokenMint: req.tokenMint,
+      isBuy,
+      decimals,
+    });
+    if (!exact.ok) {
+      // Every derivation refusal keeps the execution unresolved — never a
+      // bare CONFIRMED without bookable exact amounts (fail-closed).
       logger.error(
-        { event: 'EXECUTION_UNKNOWN', tradeRequestId: req.tradeRequestId, signature, filledAmountSol, filledTokenAmount },
-        'Verified tx has unusable fill amounts — NOT booking a fabricated position',
+        { event: 'EXECUTION_UNKNOWN', tradeRequestId: req.tradeRequestId, signature, error: exact.error },
+        'Verified tx could not yield exact fill amounts — NOT booking a fabricated position',
       );
-      return fail('UNKNOWN', 'UNUSABLE_FILL_AMOUNTS');
+      return fail('UNKNOWN', exact.error);
     }
 
     logger.info(
-      { event: 'LIVE_EXECUTION_CONFIRMED', tradeRequestId: req.tradeRequestId, signature, filledAmountSol, filledTokenAmount },
-      'Live execution confirmed and verified on-chain',
+      { event: 'LIVE_EXECUTION_CONFIRMED', tradeRequestId: req.tradeRequestId, signature, filledAmountSol: exact.amountSol, filledTokenAmount: exact.tokenAmount, considerationLamports: exact.considerationLamports, tokenQuantityRaw: exact.tokenQuantityRaw },
+      'Live execution confirmed and verified on-chain (exact amounts)',
     );
     return {
       txSignature: signature,
-      filledAmountSol,
-      filledTokenAmount,
+      filledAmountSol: exact.amountSol,
+      filledTokenAmount: exact.tokenAmount,
       filledPriceUsd: 0,
       status: 'CONFIRMED',
+      considerationLamports: exact.considerationLamports,
+      feeLamports: exact.feeLamports,
+      rentLamports: exact.rentLamports,
+      filledLamports: exact.filledLamports,
+      tokenQuantityRaw: exact.tokenQuantityRaw,
+      tokenDecimals: exact.tokenDecimals,
     };
   }
 
@@ -563,6 +548,21 @@ function statusRank(s: string | null): number {
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Exact human-decimal-string → base-units conversion for the legacy float
+ * fallback (no float multiplication). Returns null when the value is finer
+ * than one base unit — callers reject, they never round.
+ */
+function exactTokenUnitsFromDisplayString(s: string, decimals: number): bigint | null {
+  const str = s.trim();
+  if (!/^\d*\.?\d+$/.test(str) || str === '' || str === '.') return null;
+  const dot = str.indexOf('.');
+  const fracLen = dot === -1 ? 0 : str.length - dot - 1;
+  if (fracLen > decimals) return null;
+  const digits = str.replace('.', '');
+  return BigInt(digits) * 10n ** BigInt(decimals - fracLen);
 }
 
 interface TokenBalance {
