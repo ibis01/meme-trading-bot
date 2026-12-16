@@ -190,15 +190,42 @@ function confirmedBuyTx() {
       err: null,
       fee: FEE_LAMPORTS,
       preBalances: [1_000_000_000, 500_000_000_000, RENT_EXEMPT_TOKEN_ACCOUNT_LAMPORTS],
-      postBalances: [949_995_000, 500_000_000_000, RENT_EXEMPT_TOKEN_ACCOUNT_LAMPORTS],
+      // MB-00B-R2 (B-02-R) realistic evidence: the trade SOL leg moves wallet
+      // → route pool (the route account GAINS the consideration), evidenced
+      // by the parsed inner System transfer — conservation holds exactly:
+      // Σpost − Σpre = −fee.
+      postBalances: [949_995_000, 500_050_000_000, RENT_EXEMPT_TOKEN_ACCOUNT_LAMPORTS],
       preTokenBalances: [
         { accountIndex: 2, mint: MINT, owner: wallet.publicKey.toBase58(), uiTokenAmount: { amount: '0' } },
       ],
       postTokenBalances: [
         { accountIndex: 2, mint: MINT, owner: wallet.publicKey.toBase58(), uiTokenAmount: { amount: '1500000000000' } },
       ],
+      innerInstructions: [
+        {
+          index: 2,
+          instructions: [
+            {
+              programId: '11111111111111111111111111111111',
+              parsed: { type: 'transfer', info: { source: wallet.publicKey.toBase58(), destination: 'Route111111111111111111111111111111111111111', lamports: 50_000_000 } },
+            },
+          ],
+        },
+      ],
     },
-    transaction: { message: { accountKeys: [{ pubkey: wallet.publicKey.toBase58() }, { pubkey: 'Route1111' }, { pubkey: 'Ata2222222' }] } },
+    transaction: {
+      message: {
+        accountKeys: [{ pubkey: wallet.publicKey.toBase58() }, { pubkey: 'Route111111111111111111111111111111111111111' }, { pubkey: 'Ata2222222' }],
+        // MB-00B-R2 (B-02-R): the swap-program instruction is part of the
+        // authoritative evidence — it identifies the route account as a
+        // TRADE account, so the transfer-evidenced SOL leg is recognized as
+        // the trade consideration (a bare transfer to an unclassified
+        // account would be an attributed other flow, never consideration).
+        instructions: [
+          { programId: 'RouteUMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM', accounts: [wallet.publicKey.toBase58(), 'Route111111111111111111111111111111111111111', 'Ata2222222'] },
+        ],
+      },
+    },
   };
 }
 
@@ -325,8 +352,26 @@ describe('LiveExecutionProvider (Rule 11 pipeline)', () => {
     const tx = confirmedBuyTx();
     // The wallet also funded a brand-new output ATA (pre 0 → post 2_039_280):
     // raw delta would read 0.05204428 SOL spent; the fill must be 0.05.
+    // MB-00B-R2 (B-05-R/B-06-R): the fixture carries REAL creation evidence
+    // (raw ATA-program create instruction) and the pre token entry is
+    // genuinely ABSENT (the account did not exist) — verified zero
+    // substitution via lifecycle evidence; the route still gains the
+    // consideration (conservation holds exactly).
     tx.meta.preBalances = [1_000_000_000, 500_000_000_000, 0];
-    tx.meta.postBalances = [947_955_720, 500_000_000_000, RENT_EXEMPT_TOKEN_ACCOUNT_LAMPORTS];
+    tx.meta.postBalances = [947_955_720, 500_050_000_000, RENT_EXEMPT_TOKEN_ACCOUNT_LAMPORTS];
+    tx.meta.preTokenBalances = [];
+    (tx.transaction.message as Record<string, unknown>).instructions = [
+      {
+        programId: 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL',
+        accounts: [wallet.publicKey.toBase58(), 'Ata2222222', wallet.publicKey.toBase58(), MINT],
+      },
+      // The swap instruction stays (it classifies the route account as a
+      // TRADE account — the SOL-leg transfer evidence needs it).
+      {
+        programId: 'RouteUMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM',
+        accounts: [wallet.publicKey.toBase58(), 'Route111111111111111111111111111111111111111', 'Ata2222222'],
+      },
+    ];
     const provider = makeProvider(
       { ...baseRpc, getTransaction: () => tx },
       {
@@ -584,8 +629,11 @@ describe('LiveExecutionProvider (Rule 11 pipeline)', () => {
 
   it('confirmed but zero deltas → UNKNOWN (MB-00B-R1 typed TOKEN_DELTA_ZERO — no tokens moved is a distinct refusal, not a fill)', async () => {
     const tx = confirmedBuyTx();
-    tx.meta.postBalances = tx.meta.preBalances; // no SOL moved
+    // No SOL moved except the fee burn (conservation: Σpost − Σpre = −fee);
+    // no transfer evidence, no token movement.
+    tx.meta.postBalances = tx.meta.preBalances.map((v, i) => (i === 0 ? v - FEE_LAMPORTS : v));
     tx.meta.postTokenBalances = tx.meta.preTokenBalances; // no tokens moved
+    delete (tx.meta as Record<string, unknown>).innerInstructions;
     const provider = makeProvider(
       { ...baseRpc, getTransaction: () => tx },
       {
@@ -607,8 +655,21 @@ describe('LiveExecutionProvider (Rule 11 pipeline)', () => {
         err: null,
         fee: FEE_LAMPORTS,
         // Received 0.03 SOL on-chain; wallet delta = +29_995_000 (fee on top).
+        // MB-00B-R2 (B-02-R): the route account LOSES the proceeds, evidenced
+        // by the parsed inner System transfer (conservation holds exactly).
         preBalances: [1_000_000_000, 500_000_000_000, RENT_EXEMPT_TOKEN_ACCOUNT_LAMPORTS],
-        postBalances: [1_029_995_000, 500_000_000_000, RENT_EXEMPT_TOKEN_ACCOUNT_LAMPORTS],
+        postBalances: [1_029_995_000, 499_970_000_000, RENT_EXEMPT_TOKEN_ACCOUNT_LAMPORTS],
+        innerInstructions: [
+          {
+            index: 2,
+            instructions: [
+              {
+                programId: '11111111111111111111111111111111',
+                parsed: { type: 'transfer', info: { source: 'Route111111111111111111111111111111111111111', destination: wallet.publicKey.toBase58(), lamports: 30_000_000 } },
+              },
+            ],
+          },
+        ],
         preTokenBalances: [
           { accountIndex: 2, mint: MINT, owner: wallet.publicKey.toBase58(), uiTokenAmount: { amount: '1500000000' } },
         ],
@@ -616,7 +677,14 @@ describe('LiveExecutionProvider (Rule 11 pipeline)', () => {
           { accountIndex: 2, mint: MINT, owner: wallet.publicKey.toBase58(), uiTokenAmount: { amount: '0' } },
         ],
       },
-      transaction: { message: { accountKeys: [{ pubkey: wallet.publicKey.toBase58() }, { pubkey: 'Route1111' }, { pubkey: 'Ata2222222' }] } },
+      transaction: {
+        message: {
+          accountKeys: [{ pubkey: wallet.publicKey.toBase58() }, { pubkey: 'Route111111111111111111111111111111111111111' }, { pubkey: 'Ata2222222' }],
+          instructions: [
+            { programId: 'RouteUMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM', accounts: [wallet.publicKey.toBase58(), 'Route111111111111111111111111111111111111111', 'Ata2222222'] },
+          ],
+        },
+      },
     };
     let soldRaw: string | null = null;
     const provider = makeProvider(
