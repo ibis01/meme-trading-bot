@@ -3,7 +3,7 @@ import { RiskEngine } from '../risk/engine';
 import { KillSwitchStore } from '../state/killSwitch';
 import { PositionLedger } from '../state/positions/types';
 import { ProposalStore, StoredProposal } from '../state/proposals';
-import { ExecutionStore, StoredExecution } from '../state/executions';
+import { ExecutionStore, StoredExecution, FailedTxExpenseStore } from '../state/executions';
 import { PnlStore } from '../state/dailyPnl';
 import { IdempotencyService } from '../infra/idempotency';
 import { ExecutionProvider } from './types';
@@ -25,6 +25,13 @@ export interface TradeExecutorDeps {
    * (one atomic transaction, identity binding, exact integers).
    */
   bookkeeper: FillBookkeeper;
+  /**
+   * MB-00B-R2 (B-14): immutable exact expense ledger for VERIFIED
+   * failed-transaction fees (the fee a landed-but-failed tx still paid).
+   * Absent = expenses are not recorded (an error is logged when fee
+   * evidence exists) — wiring the store is part of production bootstrap.
+   */
+  failedTxExpenses?: FailedTxExpenseStore;
 }
 
 export type ExecuteResult =
@@ -276,8 +283,21 @@ export class TradeExecutor {
 
       await this.deps.executions.save(stored);
 
+      // MB-00B-R2 (B-14): a transaction that landed and FAILED on-chain
+      // still paid its network fee — the exact verified expense is recorded
+      // immutably (idempotent by signature). NO position is ever created
+      // for a failed trade: booking runs exclusively on CONFIRMED outcomes.
+      if (outcome.status === 'FAILED') {
+        await this.recordFailedTxExpense(proposal, stored, outcome);
+      }
+
       if (outcome.status === 'CONFIRMED') {
-        await this.deps.proposals.updateStatus(proposal.id, 'EXECUTED');
+        // MB-00B-R2 (B-15): network confirmation is NOT financial completion.
+        // The proposal is marked CONFIRMED (landed on-chain, fill not yet
+        // booked); EXECUTED is applied by the canonical bookkeeper ATOMICALLY
+        // with the financial mutation — a crash between confirmation and
+        // booking can never leave a proposal EXECUTED with unbooked money.
+        await this.deps.proposals.updateStatus(proposal.id, 'CONFIRMED');
         await this.bookConfirmedFill(proposal, stored, outcome);
         logger.info(
           {
@@ -494,6 +514,75 @@ export class TradeExecutor {
           err,
         },
         'Booking failed — execution stays CONFIRMED-but-unbooked (persistent repair queue; new BUYs blocked until drained)',
+      );
+    }
+  }
+
+  /**
+   * MB-00B-R2 (B-14): immutable exact expense accounting for VERIFIED
+   * failed-transaction fees. Only a landed-but-FAILED transaction with its
+   * on-chain meta.fee evidence qualifies; a pre-submit failure (never
+   * broadcast) or unavailable fee evidence records NOTHING — the expense is
+   * never estimated. Durable pre-broadcast identity (which execution owns a
+   * broadcast attempt before any outcome exists) remains the MB-00C
+   * dependency and is deliberately not simulated here.
+   */
+  private async recordFailedTxExpense(
+    proposal: StoredProposal,
+    execution: StoredExecution,
+    outcome: { txSignature: string; failedFeeLamports?: string; verifiedFailedAtMs?: number },
+  ): Promise<void> {
+    if (
+      !outcome.failedFeeLamports ||
+      !/^\d+$/.test(outcome.failedFeeLamports) ||
+      !outcome.txSignature ||
+      outcome.txSignature === ''
+    ) {
+      return; // no verified fee evidence — nothing is recorded, nothing invented
+    }
+    if (!this.deps.failedTxExpenses) {
+      logger.error(
+        {
+          event: 'FAILED_TX_EXPENSE_UNRECORDED',
+          tradeRequestId: proposal.tradeRequestId,
+          txSignature: outcome.txSignature,
+          feeLamports: outcome.failedFeeLamports,
+        },
+        'Verified failed-tx fee evidence present but no expense ledger is wired — manual accounting required',
+      );
+      return;
+    }
+    try {
+      await this.deps.failedTxExpenses.recordFailedTxExpense({
+        executionId: execution.id,
+        proposalId: proposal.id,
+        tradeRequestId: proposal.tradeRequestId,
+        txSignature: outcome.txSignature,
+        feeLamports: outcome.failedFeeLamports,
+        verifiedAtMs: outcome.verifiedFailedAtMs ?? Date.now(),
+        // The expense belongs to the chain-verified failure day when known
+        // (never the recording wall clock — same B-08 policy as bookings).
+        accountingDate: new Date(outcome.verifiedFailedAtMs ?? Date.now())
+          .toISOString()
+          .slice(0, 10),
+      });
+      logger.warn(
+        {
+          event: 'FAILED_TX_EXPENSE_RECORDED',
+          tradeRequestId: proposal.tradeRequestId,
+          txSignature: outcome.txSignature,
+          feeLamports: outcome.failedFeeLamports,
+        },
+        'Verified failed-transaction fee recorded as an immutable expense (no position created)',
+      );
+    } catch (err) {
+      logger.error(
+        {
+          event: 'FAILED_TX_EXPENSE_RECORD_FAILED',
+          tradeRequestId: proposal.tradeRequestId,
+          err,
+        },
+        'Failed to persist the failed-transaction expense — the execution row still records the failure',
       );
     }
   }
