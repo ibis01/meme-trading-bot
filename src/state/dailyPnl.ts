@@ -19,6 +19,10 @@ export interface PnlStore {
  *   feesLamports            = Σ attributable selling fees (≥ 0).
  *   netRealizedLamports     = gross realized PnL − fees (SIGNED).
  *
+ * MB-00B-R2 (B-14): verified failed-transaction fee expenses are accounted
+ * in their own column (failedTxFeesLamports) — immutable exact expenses,
+ * never merged into the selling-fee definition.
+ *
  * Acquisition fees are capitalized into cost basis exactly once (BUY day)
  * and are never re-counted here.
  */
@@ -31,6 +35,18 @@ export interface DailyPnlExact {
   feesLamports: Lamports;
   /** Σ realized NET PnL of that date = gross realized PnL − fees (SIGNED). */
   netRealizedLamports: bigint;
+  /** Σ verified failed-transaction fee expenses of that date (≥ 0, B-14). */
+  failedTxFeesLamports: Lamports;
+  /**
+   * MB-00B-R2 (B-11): explicit provenance of the day's exact record.
+   *   RECORDED  — a daily_pnl record exists (the day's exact columns are
+   *               authoritative);
+   *   NO_RECORD — no record exists: the day's PnL is UNKNOWN, not verified
+   *               zero. "Distinguish verified zero PnL from unknown
+   *               historical PnL" — a missing record is never silently
+   *               reported as zero.
+   */
+  provenance: 'RECORDED' | 'NO_RECORD';
 }
 
 /** MB-00B: exact booking of one immutable fill into one accounting day. */
@@ -47,8 +63,39 @@ export interface ExactPnlBooking {
   netRealizedLamports: bigint;
 }
 
+/**
+ * MB-00B-R2 (B-11): completeness state of one accounting day, derived from
+ * authoritative evidence — NOT from the mere existence of a daily_pnl row
+ * (an empty automatic repair queue is not complete financial state):
+ *
+ *   VERIFIED_ZERO     — no canonical SELL fills and no failed-tx expenses
+ *                       exist for the date AND no record exists: the day's
+ *                       zero PnL is verified, not assumed.
+ *   RECORDED_COMPLETE — a record exists and every exact column equals the
+ *                       Σ of its booked fills (+ failed-tx expenses).
+ *   INCOMPLETE        — a record exists but does NOT reconcile with the
+ *                       booked fills/expenses (missing or double booking).
+ *   UNKNOWN           — the day's accounting cannot be verified (e.g.
+ *                       LEGACY fills whose exact amounts were never
+ *                       derivable), or the probe itself failed.
+ */
+export type DayAccountingState = 'VERIFIED_ZERO' | 'RECORDED_COMPLETE' | 'INCOMPLETE' | 'UNKNOWN';
+
+export interface DayAccountingStatus {
+  state: DayAccountingState;
+  provenance: 'RECORDED' | 'NO_RECORD';
+  /** Σ canonical SELL fills for the date, when the backend can compute it. */
+  fillSums: {
+    grossProceedsLamports: bigint;
+    grossRealizedPnlLamports: bigint;
+    feesLamports: bigint;
+    netRealizedLamports: bigint;
+    failedTxFeesLamports: bigint;
+  } | null;
+}
+
 export interface ExactPnlStore {
-  /** Exact day breakdown; zeroed day when absent. */
+  /** Exact day breakdown; zeroed day with provenance NO_RECORD when absent. */
   getExact(accountingDate: string): Promise<DailyPnlExact>;
   /**
    * Adds one immutable fill's exact contribution to the accounting day.
@@ -56,26 +103,45 @@ export interface ExactPnlStore {
    * processing date.
    */
   bookExact(booking: ExactPnlBooking): Promise<DailyPnlExact>;
+  /**
+   * MB-00B-R2 (B-14): records one verified failed-transaction fee expense
+   * into the day's accounting (immutable, idempotent at the expense store).
+   */
+  bookFailedTxFee(accountingDate: string, feeLamports: Lamports): Promise<void>;
+  /**
+   * MB-00B-R2 (B-11): authoritative completeness probe for one accounting
+   * day — reconciles the day record against its booked fills and expenses.
+   * Throws when the underlying state is unavailable; callers MUST fail
+   * closed on both throws and on INCOMPLETE/UNKNOWN states.
+   */
+  getDayAccountingStatus(accountingDate: string): Promise<DayAccountingStatus>;
 }
 
 function todayUtc(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-const ZERO_DAY: DailyPnlExact = {
-  grossProceedsLamports: lamports(0n),
-  grossRealizedPnlLamports: 0n,
-  feesLamports: lamports(0n),
-  netRealizedLamports: 0n,
-};
-
 function zeroDay(): DailyPnlExact {
-  return { ...ZERO_DAY, grossProceedsLamports: lamports(0n), feesLamports: lamports(0n) };
+  return {
+    grossProceedsLamports: lamports(0n),
+    grossRealizedPnlLamports: 0n,
+    feesLamports: lamports(0n),
+    netRealizedLamports: 0n,
+    failedTxFeesLamports: lamports(0n),
+    provenance: 'NO_RECORD',
+  };
 }
 
 export class InMemoryPnlStore implements PnlStore, ExactPnlStore {
   private store = new Map<string, number>();
   private exactStore = new Map<string, DailyPnlExact>();
+  /**
+   * MB-00B-R2 (B-11): the per-date booking journal — the authoritative
+   * record of what was booked into each day, used by the completeness probe
+   * to reconcile the stored day row against its inputs.
+   */
+  private journal = new Map<string, ExactPnlBooking[]>();
+  private failedFeeJournal = new Map<string, bigint>();
 
   async getToday(): Promise<number> {
     return this.store.get(todayUtc()) ?? 0;
@@ -89,24 +155,97 @@ export class InMemoryPnlStore implements PnlStore, ExactPnlStore {
 
   async getExact(accountingDate: string): Promise<DailyPnlExact> {
     const day = this.exactStore.get(accountingDate);
-    return day ? { ...day } : zeroDay();
+    // MB-00B-R2 (B-11): NO_RECORD is explicit — an absent day is unknown,
+    // never silently reported as verified zero.
+    return day ? { ...day, provenance: 'RECORDED' } : zeroDay();
   }
 
+  /**
+   * MB-00B-R2 (B-12): the read-modify-write is fully SYNCHRONOUS — the
+   * previous version awaited getExact between the read and the write, an
+   * asynchronous read-modify-write race where two concurrent bookings for
+   * the same accounting date could both observe the same "current" day and
+   * one update would be silently lost. In a single-threaded event loop a
+   * synchronous read-modify-write is atomic; a booking failure throws
+   * BEFORE any map mutation (failure atomicity).
+   */
   async bookExact(booking: ExactPnlBooking): Promise<DailyPnlExact> {
-    const cur = await this.getExact(booking.accountingDate);
+    const cur = this.exactStore.get(booking.accountingDate);
+    const provenance = cur ? 'RECORDED' : 'NO_RECORD';
+    const base = cur ?? zeroDay();
     const next: DailyPnlExact = {
-      grossProceedsLamports: lamports(cur.grossProceedsLamports + booking.grossProceedsLamports),
-      grossRealizedPnlLamports: cur.grossRealizedPnlLamports + booking.grossRealizedPnlLamports,
-      feesLamports: lamports(cur.feesLamports + booking.feesLamports),
-      netRealizedLamports: cur.netRealizedLamports + booking.netRealizedLamports,
+      grossProceedsLamports: lamports(base.grossProceedsLamports + booking.grossProceedsLamports),
+      grossRealizedPnlLamports: base.grossRealizedPnlLamports + booking.grossRealizedPnlLamports,
+      feesLamports: lamports(base.feesLamports + booking.feesLamports),
+      netRealizedLamports: base.netRealizedLamports + booking.netRealizedLamports,
+      failedTxFeesLamports: cur ? cur.failedTxFeesLamports : lamports(0n),
+      provenance,
     };
     this.exactStore.set(booking.accountingDate, next);
+    const journal = this.journal.get(booking.accountingDate) ?? [];
+    journal.push({ ...booking });
+    this.journal.set(booking.accountingDate, journal);
     // Keep the legacy float view consistent (derived from the exact values).
     this.store.set(
       booking.accountingDate,
       Number(next.netRealizedLamports) / 1_000_000_000,
     );
     return { ...next };
+  }
+
+  /** MB-00B-R2 (B-14): failed-fee expense into the day (atomic, same RMW). */
+  async bookFailedTxFee(accountingDate: string, feeLamports: Lamports): Promise<void> {
+    const cur = this.exactStore.get(accountingDate);
+    const next: DailyPnlExact = {
+      grossProceedsLamports: cur ? cur.grossProceedsLamports : lamports(0n),
+      grossRealizedPnlLamports: cur ? cur.grossRealizedPnlLamports : 0n,
+      feesLamports: cur ? cur.feesLamports : lamports(0n),
+      netRealizedLamports: cur ? cur.netRealizedLamports : 0n,
+      failedTxFeesLamports: lamports((cur ? cur.failedTxFeesLamports : 0n) + feeLamports),
+      provenance: 'RECORDED',
+    };
+    this.exactStore.set(accountingDate, next);
+    this.failedFeeJournal.set(
+      accountingDate,
+      (this.failedFeeJournal.get(accountingDate) ?? 0n) + feeLamports,
+    );
+    this.store.set(accountingDate, Number(next.netRealizedLamports) / 1_000_000_000);
+  }
+
+  /**
+   * MB-00B-R2 (B-11): completeness probe — reconciles the stored day against
+   * its booking journal. Mismatch → INCOMPLETE (a lost update or corrupt
+   * state); no fills and no record → VERIFIED_ZERO.
+   */
+  async getDayAccountingStatus(accountingDate: string): Promise<DayAccountingStatus> {
+    const day = this.exactStore.get(accountingDate);
+    const fills = this.journal.get(accountingDate) ?? [];
+    const failedFees = this.failedFeeJournal.get(accountingDate) ?? 0n;
+    const fillSums = {
+      grossProceedsLamports: fills.reduce((a, b) => a + b.grossProceedsLamports, 0n),
+      grossRealizedPnlLamports: fills.reduce((a, b) => a + b.grossRealizedPnlLamports, 0n),
+      feesLamports: fills.reduce((a, b) => a + b.feesLamports, 0n),
+      netRealizedLamports: fills.reduce((a, b) => a + b.netRealizedLamports, 0n),
+      failedTxFeesLamports: failedFees,
+    };
+    if (!day && fills.length === 0 && failedFees === 0n) {
+      return { state: 'VERIFIED_ZERO', provenance: 'NO_RECORD', fillSums };
+    }
+    if (!day) {
+      // Fills/expenses exist but no day record — booking anomaly.
+      return { state: 'INCOMPLETE', provenance: 'NO_RECORD', fillSums };
+    }
+    const matches =
+      day.grossProceedsLamports === fillSums.grossProceedsLamports &&
+      day.grossRealizedPnlLamports === fillSums.grossRealizedPnlLamports &&
+      day.feesLamports === fillSums.feesLamports &&
+      day.netRealizedLamports === fillSums.netRealizedLamports &&
+      day.failedTxFeesLamports === fillSums.failedTxFeesLamports;
+    return {
+      state: matches ? 'RECORDED_COMPLETE' : 'INCOMPLETE',
+      provenance: 'RECORDED',
+      fillSums,
+    };
   }
 }
 
@@ -140,8 +279,10 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
       gross_realized_pnl_lamports: string | number;
       fees_lamports: string | number;
       net_realized_lamports: string | number;
+      failed_tx_fees_lamports: string | number | null;
     }>(
-      `SELECT gross_proceeds_lamports, gross_realized_pnl_lamports, fees_lamports, net_realized_lamports
+      `SELECT gross_proceeds_lamports, gross_realized_pnl_lamports, fees_lamports,
+              net_realized_lamports, failed_tx_fees_lamports
          FROM daily_pnl WHERE date = $1`,
       [accountingDate],
     );
@@ -154,6 +295,8 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
       grossRealizedPnlLamports: BigInt(String(r.gross_realized_pnl_lamports)),
       feesLamports: lamports(String(r.fees_lamports)),
       netRealizedLamports: BigInt(String(r.net_realized_lamports)),
+      failedTxFeesLamports: lamports(String(r.failed_tx_fees_lamports ?? '0')),
+      provenance: 'RECORDED',
     };
   }
 
@@ -195,6 +338,113 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
       grossRealizedPnlLamports: BigInt(r.gross_realized_pnl_lamports),
       feesLamports: lamports(r.fees_lamports),
       netRealizedLamports: BigInt(r.net_realized_lamports),
+      failedTxFeesLamports: lamports(0n),
+      provenance: 'RECORDED',
+    };
+  }
+
+  /** MB-00B-R2 (B-14): failed-fee expense into the day (atomic upsert). */
+  async bookFailedTxFee(accountingDate: string, feeLamports: Lamports): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO daily_pnl (date, failed_tx_fees_lamports)
+       VALUES ($1, $2)
+       ON CONFLICT (date)
+       DO UPDATE SET failed_tx_fees_lamports = daily_pnl.failed_tx_fees_lamports + $2,
+                     updated_at = NOW()`,
+      [accountingDate, feeLamports.toString()],
+    );
+  }
+
+  /**
+   * MB-00B-R2 (B-11): completeness probe — reconciles the daily_pnl row
+   * against the Σ of its CANONICAL SELL fills and failed-tx expenses.
+   * LEGACY fills on the date make the day unverifiable (UNKNOWN — their
+   * exact amounts were never derivable); a row that disagrees with its
+   * fills is INCOMPLETE; a clean day with neither fills nor expenses nor a
+   * record is VERIFIED_ZERO.
+   */
+  async getDayAccountingStatus(accountingDate: string): Promise<DayAccountingStatus> {
+    const sums = await this.pool.query<{
+      proceeds: string;
+      gross_pnl: string;
+      fees: string;
+      net: string;
+      legacy_count: string;
+      failed_fees: string;
+    }>(
+      `WITH fill_sums AS (
+         SELECT
+           COALESCE(SUM(consideration_lamports)      FILTER (WHERE side = 'SELL'), 0)::text AS proceeds,
+           COALESCE(SUM(gross_realized_pnl_lamports) FILTER (WHERE side = 'SELL'), 0)::text AS gross_pnl,
+           COALESCE(SUM(fee_lamports)                FILTER (WHERE side = 'SELL'), 0)::text AS fees,
+           COALESCE(SUM(realized_pnl_lamports)       FILTER (WHERE side = 'SELL'), 0)::text AS net,
+           COUNT(*) FILTER (WHERE booking_provenance = 'LEGACY')::text AS legacy_count
+         FROM position_fills WHERE accounting_date = $1::date
+       ), expense_sums AS (
+         SELECT COALESCE(SUM(fee_lamports), 0)::text AS failed_fees
+         FROM failed_transaction_expenses WHERE accounting_date = $1::date
+       )
+       SELECT fill_sums.proceeds, fill_sums.gross_pnl, fill_sums.fees, fill_sums.net,
+              fill_sums.legacy_count, expense_sums.failed_fees
+         FROM fill_sums CROSS JOIN expense_sums`,
+      [accountingDate],
+    );
+    const s = sums.rows[0];
+    const fillSums = {
+      grossProceedsLamports: BigInt(s.proceeds),
+      grossRealizedPnlLamports: BigInt(s.gross_pnl),
+      feesLamports: BigInt(s.fees),
+      netRealizedLamports: BigInt(s.net),
+      failedTxFeesLamports: BigInt(s.failed_fees),
+    };
+    if (BigInt(s.legacy_count) > 0n) {
+      // Historical LEGACY fills: exact amounts unknowable — the day cannot
+      // be verified complete or zero (explicit historical classification).
+      const day = await this.getExact(accountingDate);
+      return {
+        state: 'UNKNOWN',
+        provenance: day.provenance,
+        fillSums,
+      };
+    }
+
+    const row = await this.pool.query<{
+      gross_proceeds_lamports: string | number;
+      gross_realized_pnl_lamports: string | number;
+      fees_lamports: string | number;
+      net_realized_lamports: string | number;
+      failed_tx_fees_lamports: string | number | null;
+    }>(
+      `SELECT gross_proceeds_lamports, gross_realized_pnl_lamports, fees_lamports,
+              net_realized_lamports, failed_tx_fees_lamports
+         FROM daily_pnl WHERE date = $1::date`,
+      [accountingDate],
+    );
+
+    if (row.rows.length === 0) {
+      if (
+        fillSums.grossProceedsLamports === 0n &&
+        fillSums.grossRealizedPnlLamports === 0n &&
+        fillSums.feesLamports === 0n &&
+        fillSums.netRealizedLamports === 0n &&
+        fillSums.failedTxFeesLamports === 0n
+      ) {
+        return { state: 'VERIFIED_ZERO', provenance: 'NO_RECORD', fillSums };
+      }
+      // Fills/expenses exist but the day record never received them.
+      return { state: 'INCOMPLETE', provenance: 'NO_RECORD', fillSums };
+    }
+    const r = row.rows[0];
+    const matches =
+      BigInt(String(r.gross_proceeds_lamports)) === fillSums.grossProceedsLamports &&
+      BigInt(String(r.gross_realized_pnl_lamports)) === fillSums.grossRealizedPnlLamports &&
+      BigInt(String(r.fees_lamports)) === fillSums.feesLamports &&
+      BigInt(String(r.net_realized_lamports)) === fillSums.netRealizedLamports &&
+      BigInt(String(r.failed_tx_fees_lamports ?? '0')) === fillSums.failedTxFeesLamports;
+    return {
+      state: matches ? 'RECORDED_COMPLETE' : 'INCOMPLETE',
+      provenance: 'RECORDED',
+      fillSums,
     };
   }
 }
