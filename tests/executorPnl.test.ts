@@ -100,9 +100,10 @@ function mkExecutor(oracle: SolAwarePriceOracle) {
   const killSwitch = new InMemoryKillSwitch();
   const pnl = new InMemoryPnlStore();
   const positions = new InMemoryPositionLedger();
-  const riskEngine = new RiskEngine({ killSwitch, pnl, positions });
+    const executions = new InMemoryExecutionStore();
+const riskEngine = new RiskEngine({ killSwitch, pnl, positions, unresolvedGate: executions });
+
   const proposals = new InMemoryProposalStore();
-  const executions = new InMemoryExecutionStore();
   const idempotency = new IdempotencyService(new MockRedis());
   const provider = new PaperExecutionProvider(oracle);
   const bookkeeper = new InMemoryFillBookkeeper(positions, pnl, executions, proposals);
