@@ -1,4 +1,6 @@
 import { TradeExecutor } from '../src/execution/executor';
+import { InMemoryFillBookkeeper } from '../src/execution/fillBookkeeper';
+
 import {
   PaperExecutionProvider,
   StaticPriceOracle,
@@ -81,6 +83,8 @@ function mkExecutor() {
   const provider = new PaperExecutionProvider(
     new StaticPriceOracle({ mint: 0.01 }),
   );
+  // MB-00B: the confirm path books through the canonical bookkeeper.
+  const bookkeeper = new InMemoryFillBookkeeper(positions, pnl, executions, proposals);
   const executor = new TradeExecutor({
     riskEngine,
     killSwitch,
@@ -90,46 +94,53 @@ function mkExecutor() {
     idempotency,
     provider,
     pnl,
+    bookkeeper,
   });
-  return { executor, proposals, executions, killSwitch, positions };
+  // MB-00B: identity binding requires the proposal to be PERSISTED before
+  // the fill books — save first, exactly as the orchestrator does.
+  const execute = async (p: StoredProposal) => {
+    await proposals.save(p);
+    return executor.execute(p);
+  };
+  return { executor, execute, proposals, executions, killSwitch, positions };
 }
 
 describe('TradeExecutor (Rules 11, 14, 24, 25, 34)', () => {
   it('CONFIRMS an approved proposal and increments positions', async () => {
-    const { executor, positions } = mkExecutor();
-    const r = await executor.execute(safeProposal());
+    const { executor: _executor, execute, positions } = mkExecutor();
+    const r = await execute(safeProposal());
     expect(r.kind).toBe('CONFIRMED');
     expect(await positions.getOpenCount()).toBe(1);
   });
 
   it('REJECTS a non-approved proposal', async () => {
-    const { executor } = mkExecutor();
-    const r = await executor.execute(safeProposal({ status: 'REJECTED' }));
+    const { executor: _executor, execute } = mkExecutor();
+    const r = await execute(safeProposal({ status: 'REJECTED' }));
     expect(r.kind).toBe('REJECTED');
   });
 
   it('REJECTS when kill switch activates between approval and execution', async () => {
-    const { executor, killSwitch, positions } = mkExecutor();
+    const { executor: _executor, execute, killSwitch, positions } = mkExecutor();
     await killSwitch.activate('EMERGENCY', '1');
-    const r = await executor.execute(safeProposal());
+    const r = await execute(safeProposal());
     expect(r.kind).toBe('REJECTED');
     expect(r.kind === 'REJECTED' && r.reason).toBe('KILL_SWITCH_ACTIVE');
     expect(await positions.getOpenCount()).toBe(0);
   });
 
   it('REJECTS stale quote on risk re-evaluation', async () => {
-    const { executor } = mkExecutor();
+    const { executor: _executor, execute } = mkExecutor();
     const stale = safeProposal();
     stale.proposal = { ...stale.proposal, quoteFetchedAt: Date.now() - 60_000 };
-    const r = await executor.execute(stale);
+    const r = await execute(stale);
     expect(r.kind).toBe('REJECTED');
     expect(r.kind === 'REJECTED' && r.reason).toBe('STALE_QUOTE');
   });
 
   it('second execute with same tradeRequestId returns the persisted outcome', async () => {
-    const { executor } = mkExecutor();
-    const first = await executor.execute(safeProposal());
-    const second = await executor.execute(safeProposal());
+    const { executor: _executor, execute } = mkExecutor();
+    const first = await execute(safeProposal());
+    const second = await execute(safeProposal());
     expect(first.kind).toBe('CONFIRMED');
     // P1-6: rather than a synthetic DUPLICATE wrapper, the executor replays
     // the persisted outcome so the caller learns the true state.
@@ -140,17 +151,17 @@ describe('TradeExecutor (Rules 11, 14, 24, 25, 34)', () => {
   });
 
   it('does not increment positions twice for duplicate attempts', async () => {
-    const { executor, positions } = mkExecutor();
-    await executor.execute(safeProposal());
-    await executor.execute(safeProposal());
+    const { executor: _executor, execute, positions } = mkExecutor();
+    await execute(safeProposal());
+    await execute(safeProposal());
     expect(await positions.getOpenCount()).toBe(1);
   });
 
   it('DECREMENTS positions on SELL', async () => {
-    const { executor, positions } = mkExecutor();
+    const { executor: _executor, execute, positions } = mkExecutor();
     // Open one position through the executor (ledger + paper wallet stay
     // consistent), and one directly through the ledger.
-    await executor.execute(safeProposal());
+    await execute(safeProposal());
     await positions.open({
       tokenMint: 'mintB',
       tradeRequestId: 'tr_b',
@@ -172,7 +183,7 @@ describe('TradeExecutor (Rules 11, 14, 24, 25, 34)', () => {
         sellPercentBps: 10_000,
       },
     });
-    const r = await executor.execute(sell);
+    const r = await execute(sell);
     expect(r.kind).toBe('CONFIRMED');
     expect(await positions.getOpenCount()).toBe(1);
   });
