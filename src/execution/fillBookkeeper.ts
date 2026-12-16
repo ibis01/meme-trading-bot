@@ -322,6 +322,7 @@ interface ProposalRowLocked {
   id: string;
   token_mint: string;
   side: string;
+  status: string;
 }
 
 interface PositionRowLocked {
@@ -347,6 +348,11 @@ interface FillRowLocked {
   execution_id: string | null;
   accounting_date: string | Date | null;
   executed_at: Date | null;
+  booking_provenance: string | null;
+  allocated_cost_basis_lamports: string | number | null;
+  net_proceeds_lamports: string | number | null;
+  realized_pnl_lamports: string | number | null;
+  gross_realized_pnl_lamports: string | number | null;
 }
 
 export class PostgresFillBookkeeper implements FillBookkeeper {
@@ -444,8 +450,11 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
         throw new Error('BOOKING_IDENTITY_MISMATCH:txSignature');
       }
       // The proposal is the mint/side source of truth — bind the fill to it.
+      // (The BOOKABLE-state check happens AFTER the idempotency gates: a
+      // replay of an already-booked fill legitimately arrives while the
+      // proposal is EXECUTED.)
       const propRes = await client.query<ProposalRowLocked>(
-        'SELECT id, token_mint, side FROM trade_proposals WHERE id = $1 FOR UPDATE',
+        'SELECT id, token_mint, side, status FROM trade_proposals WHERE id = $1 FOR UPDATE',
         [input.proposalId],
       );
       if (propRes.rows.length === 0) throw new Error('BOOKING_PROPOSAL_NOT_FOUND');
@@ -481,7 +490,10 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
       const existingFill = await client.query<FillRowLocked>(
         `SELECT id, token_mint, side, quantity_raw, consideration_lamports, fee_lamports,
                 rent_lamports, wallet_delta_lamports, other_flow_lamports, token_delta_raw,
-                token_decimals, execution_id, accounting_date, executed_at
+                token_decimals, execution_id, to_char(accounting_date, 'YYYY-MM-DD') AS accounting_date,
+                booking_provenance, executed_at,
+                allocated_cost_basis_lamports, net_proceeds_lamports,
+                realized_pnl_lamports, gross_realized_pnl_lamports
            FROM position_fills WHERE trade_request_id = $1 LIMIT 1`,
         [input.tradeRequestId],
       );
@@ -530,12 +542,71 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
         if (f.execution_id !== null && f.execution_id !== input.executionId) {
           conflicts.push({ field: 'executionId', existing: f.execution_id, incoming: input.executionId });
         }
+        // MB-00B-R2 (B-03-R): the ledger convergence branch previously
+        // retrieved token_mint, accounting_date and executed_at WITHOUT
+        // comparing them. Every authoritative ledger field is now validated
+        // before alreadyBooked is returned.
+        if (f.token_mint !== null && f.token_mint !== input.tokenMint) {
+          conflicts.push({ field: 'tokenMint', existing: f.token_mint, incoming: input.tokenMint });
+        }
+        if (f.accounting_date !== null && String(f.accounting_date) !== accountingDate) {
+          conflicts.push({ field: 'accountingDate', existing: String(f.accounting_date), incoming: accountingDate });
+        }
+        if (f.executed_at !== null && f.executed_at.getTime() !== input.executedAt) {
+          conflicts.push({
+            field: 'executedAt',
+            existing: String(f.executed_at.getTime()),
+            incoming: String(input.executedAt),
+          });
+        }
+        // MB-00B-R2 (B-03-R): incomplete historical evidence is distinguished
+        // from complete canonical evidence. The nullable both-present policy
+        // is an accommodation for LEGACY rows whose exact amounts were never
+        // derivable; a CANONICAL-provenance ledger row must carry EVERY
+        // authoritative field — a canonical row with a missing field is
+        // corrupt evidence, never a weaker historical record.
+        const canonicalComplete =
+          f.booking_provenance !== 'CANONICAL' ||
+          (f.token_mint !== null &&
+            f.quantity_raw !== null &&
+            f.consideration_lamports !== null &&
+            f.fee_lamports !== null &&
+            f.rent_lamports !== null &&
+            f.wallet_delta_lamports !== null &&
+            f.other_flow_lamports !== null &&
+            f.token_delta_raw !== null &&
+            f.token_decimals !== null &&
+            f.execution_id !== null &&
+            f.accounting_date !== null &&
+            f.executed_at !== null &&
+            (f.side === 'BUY' ||
+              (f.allocated_cost_basis_lamports !== null &&
+                f.net_proceeds_lamports !== null &&
+                f.realized_pnl_lamports !== null &&
+                f.gross_realized_pnl_lamports !== null)));
+        if (!canonicalComplete) {
+          conflicts.push({
+            field: 'canonicalCompleteness',
+            existing: `booking_provenance=${String(f.booking_provenance)} with missing canonical fields`,
+            incoming: 'complete canonical evidence',
+          });
+        }
         if (conflicts.length > 0) {
           throw new BookingEvidenceConflictError(input.executionId, conflicts);
         }
         await client.query('COMMIT');
         committed = true;
         return { alreadyBooked: true, evidence: 'LEDGER' };
+      }
+
+      // ── Stage 2.5: proposal bookability (B-15) — checked AFTER the
+      // idempotency gates (a replay of an already-booked fill legitimately
+      // arrives while the proposal is EXECUTED) and BEFORE the first
+      // mutation: network confirmation (CONFIRMED) is distinct from
+      // financial completion (EXECUTED), and EXECUTED is applied atomically
+      // with the financial mutation in stage 8, never before booking.
+      if (!['APPROVED', 'SUBMITTED', 'UNKNOWN', 'CONFIRMED'].includes(prop.status)) {
+        throw new Error(`BOOKING_INVALID_PROPOSAL_STATE(status=${prop.status})`);
       }
 
       // ── Stage 3: position locking ──
@@ -779,7 +850,8 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
                consideration_lamports = $9, rent_lamports = $10,
                wallet_delta_lamports = $11, other_flow_lamports = $12,
                token_delta_raw = $13,
-               verified_executed_at = COALESCE(verified_executed_at, $14)
+               verified_executed_at = COALESCE(verified_executed_at, $14),
+               accounting_date_uncertain = $15
          WHERE id = $1`,
         [
           input.executionId,
@@ -796,14 +868,31 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
           evidence.otherFlowLamports,
           evidence.tokenDeltaRaw,
           verifiedMs !== undefined ? new Date(verifiedMs) : null,
+          // MB-00B-R2 (B-08-R): explicit accounting-date uncertainty — when
+          // no chain-verified execution time exists, the accounting date
+          // could be off by a UTC-midnight boundary. The uncertainty is
+          // RECORDED (never silently accepted) and the entry gate refuses
+          // new exposure while uncertain SELLs sit in the applicable risk
+          // period.
+          verifiedMs === undefined,
         ],
       );
 
-      // ── Stage 8: proposal EXECUTED ──
+      // ── Stage 8: proposal EXECUTED — MB-00B-R2 (B-15): the final
+      // accounting status is applied INSIDE the booking transaction, so
+      // financial completion is atomic with the financial mutation. A crash
+      // between confirmation and booking leaves the proposal CONFIRMED
+      // (network state) — never EXECUTED. Guarded: only bookable states
+      // promote (the row is FOR UPDATE locked since stage 1).
       if (options?.faultAt === 'status') throw new Error('FAULT_INJECTED:status');
-      await client.query("UPDATE trade_proposals SET status = 'EXECUTED' WHERE id = $1", [
-        input.proposalId,
-      ]);
+      const promoted = await client.query(
+        `UPDATE trade_proposals SET status = 'EXECUTED'
+          WHERE id = $1 AND status IN ('APPROVED','SUBMITTED','UNKNOWN','CONFIRMED')`,
+        [input.proposalId],
+      );
+      if (promoted.rowCount === 0) {
+        throw new Error(`BOOKING_INVALID_PROPOSAL_STATE(status=${prop.status})`);
+      }
 
       await client.query('COMMIT');
       committed = true;
@@ -1015,6 +1104,14 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
 
     const evidence = buildExecutionEvidence(input);
 
+    // MB-00B-R2 (B-08-R): the accounting date derives from the authoritative
+    // execution-time policy — chain-verified time when present (row or
+    // provider evidence), else the persisted submission time — IDENTICAL to
+    // the Postgres bookkeeper. Uncertainty stays explicit: without a
+    // verified chain time the date could sit either side of a UTC midnight.
+    const verifiedMs = exec.fillEvidence?.verifiedExecutedAtMs ?? input.verifiedExecutedAtMs;
+    const accountingDate = utcAccountingDate(verifiedMs ?? input.executedAt);
+
     // Idempotency gate — CANONICAL.
     if (exec.bookedAt) {
       const conflicts = detectBookingEvidenceConflicts(exec, evidence);
@@ -1090,10 +1187,62 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
       ) {
         conflicts.push({ field: 'tokenDecimals', existing: String(existingFill.tokenDecimals), incoming: String(input.tokenDecimals) });
       }
+      // MB-00B-R2 (B-03-R): the retrieved-but-never-compared authoritative
+      // ledger fields (tokenMint, accountingDate, executedAt) are validated
+      // before alreadyBooked is returned — identical semantics to the
+      // Postgres bookkeeper.
+      if (existingFill.tokenMint !== undefined && existingFill.tokenMint !== input.tokenMint) {
+        conflicts.push({ field: 'tokenMint', existing: existingFill.tokenMint, incoming: input.tokenMint });
+      }
+      if (existingFill.accountingDate !== undefined && existingFill.accountingDate !== accountingDate) {
+        conflicts.push({ field: 'accountingDate', existing: existingFill.accountingDate, incoming: accountingDate });
+      }
+      if (existingFill.executedAt !== input.executedAt) {
+        conflicts.push({
+          field: 'executedAt',
+          existing: String(existingFill.executedAt),
+          incoming: String(input.executedAt),
+        });
+      }
+      // MB-00B-R2 (B-03-R): incomplete historical evidence vs complete
+      // canonical evidence — a CANONICAL-provenance ledger fill must carry
+      // every authoritative field; a missing field is corrupt evidence,
+      // never a weaker historical record.
+      const canonicalComplete =
+        existingFill.bookingProvenance !== 'CANONICAL' ||
+        (existingFill.tokenMint !== undefined &&
+          existingFill.quantityRaw !== undefined &&
+          existingFill.considerationLamports !== undefined &&
+          existingFill.feeLamports !== undefined &&
+          existingFill.rentLamports !== undefined &&
+          existingFill.walletDeltaLamports !== undefined &&
+          existingFill.otherFlowLamports !== undefined &&
+          existingFill.tokenDeltaRaw !== undefined &&
+          existingFill.tokenDecimals !== undefined &&
+          existingFill.accountingDate !== undefined &&
+          (existingFill.side === 'BUY' ||
+            (existingFill.allocatedCostBasisLamports !== undefined &&
+              existingFill.netProceedsLamports !== undefined &&
+              existingFill.realizedPnlLamports !== undefined &&
+              existingFill.grossRealizedPnlLamports !== undefined)));
+      if (!canonicalComplete) {
+        conflicts.push({
+          field: 'canonicalCompleteness',
+          existing: `booking_provenance=${String(existingFill.bookingProvenance)} with missing canonical fields`,
+          incoming: 'complete canonical evidence',
+        });
+      }
       if (conflicts.length > 0) {
         throw new BookingEvidenceConflictError(input.executionId, conflicts);
       }
       return { alreadyBooked: true, evidence: 'LEDGER' };
+    }
+
+    // ── Stage 2.5: proposal bookability (B-15) — AFTER the idempotency
+    // gates (a replay arrives while the proposal is EXECUTED) and BEFORE
+    // the first mutation.
+    if (!['APPROVED', 'SUBMITTED', 'UNKNOWN', 'CONFIRMED'].includes(proposal.status)) {
+      throw new Error(`BOOKING_INVALID_PROPOSAL_STATE(status=${proposal.status})`);
     }
 
     // ── Stage 3+4: exact position mutation (validation inside) ──
@@ -1135,7 +1284,7 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
       // MB-00B-R1 (B-01): gross proceeds, gross realized PnL (SIGNED) and
       // net realized PnL (SIGNED) are separate quantities.
       await this.pnl.bookExact({
-        accountingDate: utcAccountingDate(input.executedAt),
+        accountingDate,
         grossProceedsLamports: consideration,
         grossRealizedPnlLamports: BigInt(grossRealizedPnl!),
         feesLamports: fee,
@@ -1150,9 +1299,18 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
     await this.executions.markBooked(input.executionId, evidence, Date.now());
 
     this.booked.add(input.executionId);
-    // ── Stage 8: proposal EXECUTED (the runner mirrors this for the
-    //    reconciliation path; the executor path promotes separately) ──
+    // ── Stage 8: proposal EXECUTED — MB-00B-R2 (B-15): the final accounting
+    // status is part of the same ordered mutation sequence as the financial
+    // mutation (event-loop atomic in memory; one transaction in Postgres).
+    // Guarded: only bookable proposal states promote. A fault here mirrors
+    // the Postgres crash window (memory cannot roll back — the repair queue
+    // and the missing EXECUTED status surface the inconsistency).
     throwIfFault('status');
+    const promoted = ['APPROVED', 'SUBMITTED', 'UNKNOWN', 'CONFIRMED'].includes(proposal.status);
+    if (!promoted) {
+      throw new Error(`BOOKING_INVALID_PROPOSAL_STATE(status=${proposal.status})`);
+    }
+    await this.proposals.updateStatus(input.proposalId, 'EXECUTED');
     return { alreadyBooked: false };
   }
 
