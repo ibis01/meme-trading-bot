@@ -1,4 +1,6 @@
 import { TradeExecutor } from '../src/execution/executor';
+import { InMemoryFillBookkeeper } from '../src/execution/fillBookkeeper';
+
 import {
   PaperExecutionProvider,
   StaticPriceOracle,
@@ -99,6 +101,7 @@ function mkExecutor(provider: ExecutionProvider) {
   const proposals = new InMemoryProposalStore();
   const executions = new InMemoryExecutionStore();
   const idempotency = new IdempotencyService(new MockRedis());
+  const bookkeeper = new InMemoryFillBookkeeper(positions, pnl, executions, proposals);
   const executor = new TradeExecutor({
     riskEngine,
     killSwitch,
@@ -108,6 +111,7 @@ function mkExecutor(provider: ExecutionProvider) {
     idempotency,
     provider,
     pnl,
+    bookkeeper,
   });
   return { executor, proposals, executions, idempotency };
 }
@@ -201,15 +205,18 @@ describe('TradeExecutor — state machine (P1-6)', () => {
     const idempotency = new IdempotencyService(new MockRedis());
     const proposals = new InMemoryProposalStore();
     await proposals.save(proposal('ks'));
+    const killExecutions = new InMemoryExecutionStore();
+    const bookkeeper = new InMemoryFillBookkeeper(positions, pnl, killExecutions, proposals);
     const executor = new TradeExecutor({
       riskEngine,
       killSwitch,
       positions,
       proposals,
-      executions: new InMemoryExecutionStore(),
+      executions: killExecutions,
       idempotency,
       provider,
       pnl,
+      bookkeeper,
     });
     const r = await executor.execute(proposal('ks'));
     expect(r.kind).toBe('REJECTED');
