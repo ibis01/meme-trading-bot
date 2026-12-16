@@ -30,22 +30,44 @@ export type BookingState = 'BOOKED' | 'BOOKED_LEGACY' | 'UNKNOWN';
  * MB-00A: execution fill evidence (migration 015 columns, persisted verbatim).
  * Amounts are exact NUMERIC text — no float rounding at the storage boundary
  * (Gate 2). filledTokenAmountRaw is the bigint base-unit string when known.
+ *
+ * MB-00B-R1 (B-03): the evidence is the COMPLETE immutable financial record —
+ * every authoritative field a replay must be compared against is persisted
+ * here (consideration, signed rent, SIGNED wallet delta, attributed
+ * additional flows, SIGNED token delta) plus the wallet-delta magnitude for
+ * MB-00A compatibility. SIGNED quantities are exact signed decimal strings.
  */
 export interface ExecutionFillEvidence {
   /** SOL spent (BUY) or received (SELL) — exact text. */
   filledAmountSol: string;
   /** Token units (display units) — exact text. */
   filledTokenAmount: string;
-  /** EXACT raw base units when derivable (bigint string, Gate 2). */
+  /** EXACT raw base units (abs booked quantity) when derivable (Gate 2). */
   filledTokenAmountRaw?: string;
   /** Booking side; must match the proposal's side. */
   fillSide: 'BUY' | 'SELL';
-  /** MB-00B: total wallet SOL delta magnitude (lamports digit string). */
+  /** MB-00B: total wallet SOL delta magnitude (lamports digit string, ≥ 0). */
   filledLamports?: string;
   /** MB-00B: network + priority fee (lamports digit string, ≥ 0). */
   feeLamports?: string;
   /** MB-00B: validated token decimals of the traded mint. */
   tokenDecimals?: number;
+  /** MB-00B-R1: trade consideration (lamports digit string, > 0). */
+  considerationLamports?: string;
+  /** MB-00B-R1: wallet-attributed refundable rent, created − released (SIGNED). */
+  rentLamports?: string;
+  /** MB-00B-R1: actual wallet SOL delta (SIGNED lamports string). */
+  walletDeltaLamports?: string;
+  /** MB-00B-R1: attributed non-trade wallet SOL movements (SIGNED). */
+  otherFlowLamports?: string;
+  /** MB-00B-R1: SIGNED token base-unit delta (direction-verified). */
+  tokenDeltaRaw?: string;
+  /**
+   * MB-00B-R1 (B-08): chain-VERIFIED transaction execution time (epoch ms,
+   * e.g. RPC blockTime × 1000). Absent = verified chain time unavailable —
+   * the uncertainty is preserved, never fabricated.
+   */
+  verifiedExecutedAtMs?: number;
 }
 
 export interface StoredExecution {
@@ -110,6 +132,22 @@ export interface ExecutionStore {
 }
 
 /**
+ * MB-00B-R1 (B-09): the authoritative persistent unresolved-accounting state
+ * used by the fail-closed entry gate. Counts executions whose accounting is
+ * not settled:
+ *   • SUBMITTED / UNKNOWN — outcome not resolved on-chain yet;
+ *   • CONFIRMED but never canonically booked and not yet classified — the
+ *     persistent repair queue (booking_state IS NULL, booked_at IS NULL).
+ * Verified-booked rows (BOOKED / BOOKED_LEGACY) and quarantined historical
+ * rows (booking_state = UNKNOWN) do NOT count — they are final or frozen for
+ * human investigation, not an open accounting obligation.
+ * Consumers MUST fail closed when this count cannot be established.
+ */
+export interface AccountingUnresolvedGate {
+  countUnresolvedAccounting(): Promise<number>;
+}
+
+/**
  * MB-00A (acceptance item A-02): one field of contradictory booking
  * evidence — the value already recorded vs the value a replay claimed.
  */
@@ -122,6 +160,11 @@ export interface BookingEvidenceConflict {
     | 'filledLamports'
     | 'feeLamports'
     | 'tokenDecimals'
+    | 'considerationLamports'
+    | 'rentLamports'
+    | 'walletDeltaLamports'
+    | 'otherFlowLamports'
+    | 'tokenDeltaRaw'
     | 'executionId';
   existing: string;
   incoming: string;
@@ -238,6 +281,23 @@ export function detectBookingEvidenceConflicts(
       incoming: String(incoming.tokenDecimals),
     });
   }
+  // ── MB-00B-R1 (B-03): the remaining authoritative fields are compared the
+  // same way — a replay that cannot derive a field is LESS information (the
+  // recorded value survives via COALESCE); a replay that claims a DIFFERENT
+  // value for a recorded field is a typed conflict.
+  for (const field of [
+    'considerationLamports',
+    'rentLamports',
+    'walletDeltaLamports',
+    'otherFlowLamports',
+    'tokenDeltaRaw',
+  ] as const) {
+    const recorded = ev[field];
+    const claimed = incoming[field];
+    if (recorded !== undefined && claimed !== undefined && recorded !== claimed) {
+      conflicts.push({ field, existing: recorded, incoming: claimed });
+    }
+  }
   if (ev.fillSide !== incoming.fillSide) {
     conflicts.push({
       field: 'fillSide',
@@ -248,7 +308,7 @@ export function detectBookingEvidenceConflicts(
   return conflicts;
 }
 
-export class InMemoryExecutionStore implements ExecutionStore {
+export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresolvedGate {
   private readonly byId = new Map<string, StoredExecution>();
   private readonly byRequest = new Map<string, string>();
   private readonly bySignature = new Map<string, string>();
@@ -358,6 +418,24 @@ export class InMemoryExecutionStore implements ExecutionStore {
       .map((e) => this.clone(e)!);
   }
 
+  /**
+   * MB-00B-R1 (B-09): authoritative unresolved-accounting count — identical
+   * semantics to the Postgres store (contract parity). SUBMITTED/UNKNOWN
+   * outcomes plus CONFIRMED-but-unbooked repair-queue rows; verified and
+   * quarantined rows do not count.
+   */
+  async countUnresolvedAccounting(): Promise<number> {
+    return this.byIdOrder
+      .map((id) => this.byId.get(id)!)
+      .filter(
+        (e) =>
+          e.status === 'SUBMITTED' ||
+          e.status === 'UNKNOWN' ||
+          (e.status === 'CONFIRMED' && !e.bookedAt && (e.bookingState === undefined || e.bookingState === null)),
+      )
+      .length;
+  }
+
   /** Snapshot clones — callers must not mutate store state (Rule 32). */
   private clone(e: StoredExecution | undefined): StoredExecution | null {
     if (!e) return null;
@@ -385,9 +463,15 @@ interface ExecutionRow {
   filled_lamports: string | number | null;
   fee_lamports: string | number | null;
   token_decimals: number | null;
+  consideration_lamports: string | number | null;
+  rent_lamports: string | number | null;
+  wallet_delta_lamports: string | number | null;
+  other_flow_lamports: string | number | null;
+  token_delta_raw: string | null;
+  verified_executed_at: Date | null;
 }
 
-export class PostgresExecutionStore implements ExecutionStore {
+export class PostgresExecutionStore implements ExecutionStore, AccountingUnresolvedGate {
   constructor(private readonly pool: Pool) {}
 
   async save(e: StoredExecution): Promise<void> {
@@ -398,9 +482,10 @@ export class PostgresExecutionStore implements ExecutionStore {
       `INSERT INTO executions
          (id, proposal_id, trade_request_id, tx_signature, status, error, executed_at,
           booked_at, booking_state, filled_amount_sol, filled_token_amount, filled_token_amount_raw, fill_side,
-          filled_lamports, fee_lamports, token_decimals)
+          filled_lamports, fee_lamports, token_decimals,
+          consideration_lamports, rent_lamports, wallet_delta_lamports, other_flow_lamports, token_delta_raw)
        VALUES ($1,$2,$3,$4,$5,$6, to_timestamp($7/1000.0),
-               to_timestamp($8/1000.0), $9, $10, $11, $12, $13, $14, $15, $16)
+               to_timestamp($8/1000.0), $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
        ON CONFLICT (tx_signature) DO NOTHING`,
       [
         e.id, e.proposalId, e.tradeRequestId, e.txSignature, e.status, e.error ?? null, e.executedAt,
@@ -412,6 +497,11 @@ export class PostgresExecutionStore implements ExecutionStore {
         e.fillEvidence?.filledLamports ?? null,
         e.fillEvidence?.feeLamports ?? null,
         e.fillEvidence?.tokenDecimals ?? null,
+        e.fillEvidence?.considerationLamports ?? null,
+        e.fillEvidence?.rentLamports ?? null,
+        e.fillEvidence?.walletDeltaLamports ?? null,
+        e.fillEvidence?.otherFlowLamports ?? null,
+        e.fillEvidence?.tokenDeltaRaw ?? null,
       ],
     );
   }
@@ -521,7 +611,13 @@ export class PostgresExecutionStore implements ExecutionStore {
                fill_side = COALESCE(fill_side, $6),
                filled_lamports = COALESCE(filled_lamports, $7),
                fee_lamports = COALESCE(fee_lamports, $8),
-               token_decimals = COALESCE(token_decimals, $9)
+               token_decimals = COALESCE(token_decimals, $9),
+               consideration_lamports = COALESCE(consideration_lamports, $10),
+               rent_lamports = COALESCE(rent_lamports, $11),
+               wallet_delta_lamports = COALESCE(wallet_delta_lamports, $12),
+               other_flow_lamports = COALESCE(other_flow_lamports, $13),
+               token_delta_raw = COALESCE(token_delta_raw, $14),
+               verified_executed_at = COALESCE(verified_executed_at, to_timestamp($15/1000.0))
          WHERE id = $1`,
         [
           id,
@@ -533,6 +629,12 @@ export class PostgresExecutionStore implements ExecutionStore {
           evidence.filledLamports ?? null,
           evidence.feeLamports ?? null,
           evidence.tokenDecimals ?? null,
+          evidence.considerationLamports ?? null,
+          evidence.rentLamports ?? null,
+          evidence.walletDeltaLamports ?? null,
+          evidence.otherFlowLamports ?? null,
+          evidence.tokenDeltaRaw ?? null,
+          evidence.verifiedExecutedAtMs ?? null,
         ],
       );
 
@@ -570,6 +672,21 @@ export class PostgresExecutionStore implements ExecutionStore {
     return res.rows.map((r) => this.row(r));
   }
 
+  /**
+   * MB-00B-R1 (B-09): ONE authoritative SQL count over the persistent state —
+   * SUBMITTED/UNKNOWN outcomes plus CONFIRMED-unbooked-unclassified repair
+   * rows. Quarantined (booking_state='UNKNOWN') and verified-booked rows are
+   * excluded — identical semantics to the in-memory store.
+   */
+  async countUnresolvedAccounting(): Promise<number> {
+    const res = await this.pool.query<{ n: string }>(
+      `SELECT COUNT(*)::text AS n FROM executions
+       WHERE status IN ('SUBMITTED','UNKNOWN')
+          OR (status = 'CONFIRMED' AND booked_at IS NULL AND booking_state IS NULL)`,
+    );
+    return Number(res.rows[0].n);
+  }
+
   private row(r: ExecutionRow): StoredExecution {
     const fillEvidence: ExecutionFillEvidence | null =
       r.filled_amount_sol !== null &&
@@ -589,6 +706,27 @@ export class PostgresExecutionStore implements ExecutionStore {
                 ? String(r.fee_lamports)
                 : undefined,
             tokenDecimals: r.token_decimals ?? undefined,
+            considerationLamports:
+              r.consideration_lamports !== null && r.consideration_lamports !== undefined
+                ? String(r.consideration_lamports)
+                : undefined,
+            rentLamports:
+              r.rent_lamports !== null && r.rent_lamports !== undefined
+                ? String(r.rent_lamports)
+                : undefined,
+            walletDeltaLamports:
+              r.wallet_delta_lamports !== null && r.wallet_delta_lamports !== undefined
+                ? String(r.wallet_delta_lamports)
+                : undefined,
+            otherFlowLamports:
+              r.other_flow_lamports !== null && r.other_flow_lamports !== undefined
+                ? String(r.other_flow_lamports)
+                : undefined,
+            tokenDeltaRaw: r.token_delta_raw ?? undefined,
+            verifiedExecutedAtMs:
+              r.verified_executed_at !== null && r.verified_executed_at !== undefined
+                ? r.verified_executed_at.getTime()
+                : undefined,
           }
         : null;
     return {
