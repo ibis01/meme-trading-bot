@@ -58,32 +58,49 @@ export interface ExecutionOutcome {
   status: ExecutionStatus;
   error?: string;
   // ── MB-00B exact accounting fields ────────────────────────────────────
-  // REQUIRED (> 0 / non-empty) for CONFIRMED outcomes. Decimal digit
+  // REQUIRED for CONFIRMED outcomes (except display floats). Decimal digit
   // strings — never floats, never scientific notation. The canonical
   // bookkeeper refuses a CONFIRMED fill that lacks them (fail-closed).
   /**
-   * Trade-only SOL (wallet delta with fee and rent effects removed).
-   * Lamports — the BUY/SELL trade consideration, excluding fees and rent.
+   * Trade-only SOL (wallet delta with fee, rent and attributed other flows
+   * removed). Lamports — the BUY/SELL trade consideration.
    */
   considerationLamports?: string;
   /** Network + priority fee in lamports (0 for paper fills). */
   feeLamports?: string;
   /**
-   * Refundable account-rent balance change (created − released). SIGNED
-   * decimal string; excluded from cost basis by policy.
+   * Wallet-ATTRIBUTED refundable account-rent balance change (created −
+   * released). SIGNED decimal string; excluded from cost basis by policy.
    */
   rentLamports?: string;
   /**
-   * Total wallet SOL delta magnitude for the transaction (lamports digit
-   * string, ≥ 0). REQUIRED alongside signed rent (a rent-signed provider
-   * must supply it; rent-zero providers may derive it from
-   * consideration + fee).
+   * MB-00B-R1 (B-02): the AUTHORITATIVE actual wallet SOL delta, SIGNED
+   * decimal string. The bookkeeper validates the signed balance equation
+   * (walletDelta = tradeFlow − fees − signedRent + other) before any
+   * mutation. Providers MUST supply real evidence — no caller may
+   * reconstruct it from consideration + fee.
    */
-  filledLamports?: string;
-  /** EXACT token quantity in integer base units (decimal digit string). */
+  walletDeltaLamports?: string;
+  /**
+   * MB-00B-R1 (B-02): attributed non-trade wallet SOL movements, SIGNED
+   * decimal string. "0" is valid only when no other flow was evidenced.
+   */
+  otherAttributedNetFlowLamports?: string;
+  /** EXACT token quantity magnitude in integer base units (digit string). */
   tokenQuantityRaw?: string;
+  /**
+   * MB-00B-R1 (B-04): SIGNED token base-unit delta — positive for BUY,
+   * negative for SELL. Direction-validated before any booking.
+   */
+  tokenDeltaRaw?: string;
   /** Token decimals of the traded mint (validated 0..30 when booking). */
   tokenDecimals?: number;
+  /**
+   * MB-00B-R1 (B-08): chain-VERIFIED execution time (epoch ms, e.g. RPC
+   * blockTime × 1000) when the provider has it. Absent = uncertainty,
+   * never fabricated.
+   */
+  verifiedExecutedAtMs?: number;
 }
 
 export interface ExecutionProvider {
