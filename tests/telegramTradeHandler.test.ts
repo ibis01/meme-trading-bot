@@ -1,6 +1,8 @@
 import { TelegramTradeHandler } from '../src/telegram/tradeHandlers';
 import { ProposalOrchestrator } from '../src/orchestrator/orchestrator';
 import { TradeExecutor } from '../src/execution/executor';
+import { InMemoryFillBookkeeper } from '../src/execution/fillBookkeeper';
+
 import { RiskEngine } from '../src/risk/engine';
 import { MockSecurityProvider } from '../src/security';
 import { IdempotencyService, RedisLike } from '../src/infra/idempotency';
@@ -52,24 +54,31 @@ function build() {
   const pnl = new InMemoryPnlStore();
   const positions = new InMemoryPositionLedger();
   const riskEngine = new RiskEngine({ killSwitch, pnl, positions });
+  // MB-00B: the orchestrator and the executor's canonical bookkeeper MUST
+  // share ONE persisted proposal/execution store — identity binding reads it.
+  const sharedProposals = new InMemoryProposalStore();
+  const sharedExecutions = new InMemoryExecutionStore();
   const orchestrator = new ProposalOrchestrator({
     riskEngine,
     security: new MockSecurityProvider(),
     idempotency: new IdempotencyService(new MockRedis()),
-    proposals: new InMemoryProposalStore(),
+    proposals: sharedProposals,
     signals: new InMemorySignalStore(),
   });
+  const handlerIdempotency = new IdempotencyService(new MockRedis());
+  const bookkeeper = new InMemoryFillBookkeeper(positions, pnl, sharedExecutions, sharedProposals);
   const executor = new TradeExecutor({
     riskEngine,
     killSwitch,
     positions,
-    proposals: new InMemoryProposalStore(),
-    executions: new InMemoryExecutionStore(),
-    idempotency: new IdempotencyService(new MockRedis()),
+    proposals: sharedProposals,
+    executions: sharedExecutions,
+    idempotency: handlerIdempotency,
     provider: new PaperExecutionProvider(
       new StaticPriceOracle({ [MINT]: 0.01 }),
     ),
     pnl,
+    bookkeeper,
   });
   const handler = new TelegramTradeHandler({
     orchestrator,
