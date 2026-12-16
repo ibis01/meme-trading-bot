@@ -190,7 +190,7 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
     return { proposalId, executionId, tradeRequestId };
   };
 
-  // ── 1. fresh schema + DB-level enforcement ──────────────────────────
+  // ── 1. fresh schema + DB-level enforcement ────────────────────────────
 
   describe('fresh schema: exact-accounting columns and DB-level CHECKs', () => {
     beforeEach(reset);
@@ -256,7 +256,7 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
     });
   });
 
-  // ── 2. golden fixture E2E through the canonical bookkeeper ─────────
+  // ── 2. golden fixture E2E through the canonical bookkeeper ─────────────
 
   describe('golden fixture (§11) end-to-end via PostgresFillBookkeeper', () => {
     let bookkeeper: PostgresFillBookkeeper;
@@ -422,7 +422,7 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
     });
   });
 
-  // ── 3. PG / in-memory accounting parity ───────────────────────────
+  // ── 3. PG / in-memory accounting parity ───────────────────────────────
 
   describe('PostgreSQL / in-memory accounting parity', () => {
     it('the same golden scenario produces IDENTICAL exact outcomes on both backends', async () => {
@@ -490,7 +490,7 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
     });
   });
 
-  // ── 4. concurrency on the real server ─────────────────────────────
+  // ── 4. concurrency on the real server ─────────────────────────────────
 
   describe('concurrent booking (real PostgreSQL)', () => {
     let bookkeeper: PostgresFillBookkeeper;
@@ -581,7 +581,7 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
     });
   });
 
-  // ── 5. rollback fault injection at EVERY accounting mutation stage ─
+  // ── 5. rollback fault injection at EVERY accounting mutation stage ────
 
   describe('transaction rollback: fault injection at every stage', () => {
     let bookkeeper: PostgresFillBookkeeper;
@@ -648,7 +648,7 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
     });
   });
 
-  // ── 6. UTC midnight attribution + delayed reconciliation ──────────
+  // ── 6. UTC midnight attribution + delayed reconciliation ──────────────
 
   describe('UTC accounting-date attribution', () => {
     it('PnL lands on the EXECUTION-time UTC date even when booked later', async () => {
@@ -709,7 +709,7 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
     });
   });
 
-  // ── 7. upgrade path: historical quarantine + replay safety ─────────
+  // ── 7. upgrade path: historical quarantine + replay safety ────────────
 
   describe('upgrade: historical rows quarantined, stamp durable and replay-safe', () => {
     let admin: Pool;
