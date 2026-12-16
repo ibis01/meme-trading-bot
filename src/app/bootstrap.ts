@@ -2,6 +2,7 @@ import { RiskEngine } from '../risk/engine';
 import { ProposalOrchestrator } from '../orchestrator/orchestrator';
 import { TradeExecutor } from '../execution/executor';
 import { PaperExecutionProvider, StaticPriceOracle } from '../execution/paper';
+import { InMemoryFillBookkeeper } from '../execution/fillBookkeeper';
 import { MockSecurityProvider } from '../security';
 import { IdempotencyService, RedisLike } from '../infra/idempotency';
 import { InMemoryKillSwitch } from '../state/killSwitch';
@@ -45,8 +46,16 @@ export function buildPaperApp(prices: Record<string, number> = {}) {
   const orchestrator = new ProposalOrchestrator({
     riskEngine, security, idempotency, proposals, signals,
   });
+  // MB-00B: the confirm path books through the canonical bookkeeper.
+  const bookkeeper = new InMemoryFillBookkeeper(
+    positions,
+    pnl,
+    executions,
+    proposals,
+  );
   const executor = new TradeExecutor({
     riskEngine, killSwitch, positions, proposals, executions, idempotency, provider, pnl,
+    bookkeeper,
   });
 
   return {

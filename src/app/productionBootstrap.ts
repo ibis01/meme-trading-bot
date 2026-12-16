@@ -23,6 +23,7 @@ import {
   KillSwitchStore,
 } from '../state/killSwitch';
 import {
+  ExactPnlStore,
   InMemoryPnlStore,
   PostgresPnlStore,
   PnlStore,
@@ -30,6 +31,11 @@ import {
 import { InMemoryPositionLedger } from '../state/positions/inMemoryLedger';
 import { PostgresPositionLedger } from '../state/positions/postgresLedger';
 import { PositionLedger } from '../state/positions/types';
+import {
+  InMemoryFillBookkeeper,
+  PostgresFillBookkeeper,
+  FillBookkeeper,
+} from '../execution/fillBookkeeper';
 import {
   InMemoryProposalStore,
   PostgresProposalStore,
@@ -240,7 +246,11 @@ export function buildProductionApp(): ProductionApp {
         })
       : new PaperExecutionProvider(new StaticPriceOracle({}));
 
-  const riskEngine = new RiskEngine({ killSwitch, pnl, positions });
+  const riskEngine = new RiskEngine({
+    killSwitch,
+    pnl: pnl as PnlStore & ExactPnlStore,
+    positions,
+  });
 
   const orchestrator = new ProposalOrchestrator({
     riskEngine,
@@ -253,6 +263,18 @@ export function buildProductionApp(): ProductionApp {
     debateAdvisor,
   });
 
+  // MB-00B: one canonical bookkeeper per backend — the immediate confirm
+  // path and the reconciliation runner share the same accounting engine.
+  const bookkeeper: FillBookkeeper =
+    storeBackend === 'postgres'
+      ? new PostgresFillBookkeeper(getPool())
+      : new InMemoryFillBookkeeper(
+          positions as InMemoryPositionLedger,
+          pnl as InMemoryPnlStore,
+          executions,
+          proposals,
+        );
+
   const executor = new TradeExecutor({
     riskEngine,
     killSwitch,
@@ -262,6 +284,7 @@ export function buildProductionApp(): ProductionApp {
     idempotency,
     provider,
     pnl,
+    bookkeeper,
   });
 
   logger.info(
