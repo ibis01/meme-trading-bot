@@ -118,8 +118,10 @@ class MarketPricedProvider implements ExecutionProvider {
         considerationLamports: BigInt(Math.round(req.amountSol * 1e9)).toString(),
         feeLamports: '0',
         rentLamports: '0',
-        filledLamports: BigInt(Math.round(req.amountSol * 1e9)).toString(),
+        walletDeltaLamports: (-BigInt(Math.round(req.amountSol * 1e9))).toString(),
+        otherAttributedNetFlowLamports: '0',
         tokenQuantityRaw: BigInt(Math.round(tokens * 1e6)).toString(), // 6-decimal fixture mint
+        tokenDeltaRaw: BigInt(Math.round(tokens * 1e6)).toString(),
         tokenDecimals: 6,
       };
     }
@@ -133,8 +135,10 @@ class MarketPricedProvider implements ExecutionProvider {
       considerationLamports: BigInt(Math.round(tokens * priceSolPerToken * 1e9)).toString(),
       feeLamports: '0',
       rentLamports: '0',
-      filledLamports: BigInt(Math.round(tokens * priceSolPerToken * 1e9)).toString(),
+      walletDeltaLamports: BigInt(Math.round(tokens * priceSolPerToken * 1e9)).toString(),
+      otherAttributedNetFlowLamports: '0',
       tokenQuantityRaw: BigInt(Math.round(tokens * 1e6)).toString(), // 6-decimal fixture mint
+      tokenDeltaRaw: (-BigInt(Math.round(tokens * 1e6))).toString(),
       tokenDecimals: 6,
     };
   }
@@ -150,11 +154,11 @@ function buildHarness(opts: { rules?: Partial<ExitRulesConfig> } = {}) {
   const killSwitch = new InMemoryKillSwitch();
   const pnl = new InMemoryPnlStore();
   const positions = new InMemoryPositionLedger();
-  const riskEngine = new RiskEngine({ killSwitch, pnl, positions });
+  const sharedExecutions = new InMemoryExecutionStore();
+  const riskEngine = new RiskEngine({ killSwitch, pnl, positions, unresolvedGate: sharedExecutions });
   // MB-00B: the orchestrator and the executor's canonical bookkeeper MUST
   // share ONE persisted proposal store — identity binding reads it.
   const sharedProposals = new InMemoryProposalStore();
-  const sharedExecutions = new InMemoryExecutionStore();
   const orchestrator = new ProposalOrchestrator({
     riskEngine,
     security: new MockSecurityProvider(),
@@ -203,6 +207,9 @@ function buildHarness(opts: { rules?: Partial<ExitRulesConfig> } = {}) {
       considerationLamports: basisLamports,
       feeLamports: '0',
       rentLamports: '0',
+      walletDeltaLamports: (-BigInt(basisLamports)).toString(),
+      otherAttributedNetFlowLamports: '0',
+      tokenDeltaRaw: quantityRaw,
       tokenDecimals: 6,
       signature: 'sig_seed',
       executedAt: Date.now(),
@@ -285,6 +292,9 @@ describe('ExitMonitor (audit fix H1)', () => {
       considerationLamports: '50000000', // 0.05 SOL basis
       feeLamports: '0',
       rentLamports: '0',
+      walletDeltaLamports: '-50000000',
+      otherAttributedNetFlowLamports: '0',
+      tokenDeltaRaw: '500000000',
       tokenDecimals: 6,
       signature: 'sig_seed2',
       executedAt: Date.now(),
