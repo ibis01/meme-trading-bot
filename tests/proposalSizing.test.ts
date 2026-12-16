@@ -45,6 +45,8 @@ const proposal = (o: Partial<TradeProposal> = {}): TradeProposal => ({
 const snapshot = (o: Partial<RiskSnapshot> = {}): RiskSnapshot => ({
   killSwitchActive: false,
   dailyPnLSol: -0.1,
+  // MB-00B: exact lamport view is the authoritative gate input.
+  dailyNetRealizedLamports: '-100000000',
   currentOpenPositions: 1,
   now: Date.now(),
   ...o,

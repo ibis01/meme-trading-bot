@@ -3,6 +3,8 @@ import { MarketDataProvider } from '../src/data/types';
 import { MarketSnapshot } from '../src/strategy/types';
 import { ProposalOrchestrator } from '../src/orchestrator/orchestrator';
 import { TradeExecutor } from '../src/execution/executor';
+import { InMemoryFillBookkeeper } from '../src/execution/fillBookkeeper';
+
 import { RiskEngine } from '../src/risk/engine';
 import { MockSecurityProvider } from '../src/security';
 import { IdempotencyService, RedisLike } from '../src/infra/idempotency';
@@ -112,6 +114,13 @@ class MarketPricedProvider implements ExecutionProvider {
         filledTokenAmount: tokens,
         filledPriceUsd: priceUsd,
         status: 'CONFIRMED',
+        // MB-00B: exact fields required by the canonical bookkeeper.
+        considerationLamports: BigInt(Math.round(req.amountSol * 1e9)).toString(),
+        feeLamports: '0',
+        rentLamports: '0',
+        filledLamports: BigInt(Math.round(req.amountSol * 1e9)).toString(),
+        tokenQuantityRaw: BigInt(Math.round(tokens * 1e6)).toString(), // 6-decimal fixture mint
+        tokenDecimals: 6,
       };
     }
     const tokens = req.tokenAmount ?? 0;
@@ -121,6 +130,12 @@ class MarketPricedProvider implements ExecutionProvider {
       filledTokenAmount: tokens,
       filledPriceUsd: priceUsd,
       status: 'CONFIRMED',
+      considerationLamports: BigInt(Math.round(tokens * priceSolPerToken * 1e9)).toString(),
+      feeLamports: '0',
+      rentLamports: '0',
+      filledLamports: BigInt(Math.round(tokens * priceSolPerToken * 1e9)).toString(),
+      tokenQuantityRaw: BigInt(Math.round(tokens * 1e6)).toString(), // 6-decimal fixture mint
+      tokenDecimals: 6,
     };
   }
 }
@@ -136,24 +151,30 @@ function buildHarness(opts: { rules?: Partial<ExitRulesConfig> } = {}) {
   const pnl = new InMemoryPnlStore();
   const positions = new InMemoryPositionLedger();
   const riskEngine = new RiskEngine({ killSwitch, pnl, positions });
+  // MB-00B: the orchestrator and the executor's canonical bookkeeper MUST
+  // share ONE persisted proposal store — identity binding reads it.
+  const sharedProposals = new InMemoryProposalStore();
+  const sharedExecutions = new InMemoryExecutionStore();
   const orchestrator = new ProposalOrchestrator({
     riskEngine,
     security: new MockSecurityProvider(),
     idempotency: new IdempotencyService(new MockRedis()),
-    proposals: new InMemoryProposalStore(),
+    proposals: sharedProposals,
     signals: new InMemorySignalStore(),
   });
   const market = new MockMarket();
   const provider = new MarketPricedProvider(market);
+  const exitBookkeeper = new InMemoryFillBookkeeper(positions, pnl, sharedExecutions, sharedProposals);
   const executor = new TradeExecutor({
     riskEngine,
     killSwitch,
     positions,
-    proposals: new InMemoryProposalStore(),
-    executions: new InMemoryExecutionStore(),
+    proposals: sharedProposals,
+    executions: sharedExecutions,
     idempotency: new IdempotencyService(new MockRedis()),
     provider,
     pnl,
+    bookkeeper: exitBookkeeper,
   });
   const monitor = new ExitMonitor({
     positions,
@@ -169,12 +190,22 @@ function buildHarness(opts: { rules?: Partial<ExitRulesConfig> } = {}) {
   const seedPosition = async (
     over: Partial<{ quantity: number; avgCostSol: number }> = {},
   ): Promise<void> => {
-    await positions.open({
+    // MB-00B: seed through the EXACT open path — the canonical bookkeeper
+    // and the SELL sizing gate only trade EXACT positions.
+    const quantity = over.quantity ?? 500;
+    const priceSol = over.avgCostSol ?? 0.0001; // entry: $0.01 token at $100 SOL
+    const quantityRaw = BigInt(Math.round(quantity * 1e6)).toString(); // 6-decimal fixture mint
+    const basisLamports = BigInt(Math.round(quantity * priceSol * 1e9)).toString();
+    await positions.openExact({
       tokenMint: MINT,
       tradeRequestId: `tr_${Math.random()}`,
-      quantity: over.quantity ?? 500,
-      priceSol: over.avgCostSol ?? 0.0001, // entry: $0.01 token at $100 SOL
+      quantityRaw,
+      considerationLamports: basisLamports,
+      feeLamports: '0',
+      rentLamports: '0',
+      tokenDecimals: 6,
       signature: 'sig_seed',
+      executedAt: Date.now(),
     });
   };
 
@@ -247,12 +278,16 @@ describe('ExitMonitor (audit fix H1)', () => {
       priceSol: 0.0001,
       signature: 's',
     });
-    await h.positions.open({
+    await h.positions.openExact({
       tokenMint: MINT,
       tradeRequestId: 'tr_y',
-      quantity: 500,
-      priceSol: 0.0001,
+      quantityRaw: '500000000', // 500 tokens, 6-decimal fixture mint
+      considerationLamports: '50000000', // 0.05 SOL basis
+      feeLamports: '0',
+      rentLamports: '0',
+      tokenDecimals: 6,
       signature: 'sig_seed2',
+      executedAt: Date.now(),
     });
     // Patch the ledger's internal map directly (test-only access).
     const internal = (
