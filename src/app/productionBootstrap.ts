@@ -46,6 +46,9 @@ import {
   PostgresExecutionStore,
   ExecutionStore,
   AccountingUnresolvedGate,
+  FailedTxExpenseStore,
+  InMemoryFailedTxExpenseStore,
+  PostgresFailedTxExpenseStore,
 } from '../state/executions';
 import {
   InMemorySignalStore,
@@ -279,6 +282,14 @@ export function buildProductionApp(): ProductionApp {
           proposals,
         );
 
+  // MB-00B-R2 (B-14): the immutable failed-transaction expense ledger —
+  // wired per backend; the in-memory variant mirrors the day's expense
+  // aggregate into the PnL store.
+  const failedTxExpenses: FailedTxExpenseStore =
+    storeBackend === 'postgres'
+      ? new PostgresFailedTxExpenseStore(getPool())
+      : new InMemoryFailedTxExpenseStore(pnl as InMemoryPnlStore);
+
   const executor = new TradeExecutor({
     riskEngine,
     killSwitch,
@@ -289,6 +300,7 @@ export function buildProductionApp(): ProductionApp {
     provider,
     pnl,
     bookkeeper,
+    failedTxExpenses,
   });
 
   logger.info(
