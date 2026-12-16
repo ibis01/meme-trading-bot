@@ -48,17 +48,25 @@ const exitProposal = (): TradeProposal => ({
   sellPercentBps: 10_000,
 });
 
-/** Configurable unresolved-accounting gate fixture (B-09). */
-function mkGate(over: { count?: number; throwOnCall?: boolean } = {}): AccountingUnresolvedGate & { calls: number } {
+/** Configurable unresolved-accounting gate fixture (B-09 + B-08-R/B-11). */
+function mkGate(
+  over: { count?: number; throwOnCall?: boolean; uncertain?: number; throwOnUncertain?: boolean } = {},
+): AccountingUnresolvedGate & { calls: number; uncertainCalls: number } {
   const gate = {
     calls: 0,
+    uncertainCalls: 0,
     async countUnresolvedAccounting(): Promise<number> {
       gate.calls += 1;
       if (over.throwOnCall) throw new Error('DB_UNAVAILABLE');
       return over.count ?? 0;
     },
+    async countUncertainTiming(_fromUtcDate: string): Promise<number> {
+      gate.uncertainCalls += 1;
+      if (over.throwOnUncertain) throw new Error('DB_UNAVAILABLE');
+      return over.uncertain ?? 0;
+    },
   };
-  return gate as AccountingUnresolvedGate & { calls: number };
+  return gate as AccountingUnresolvedGate & { calls: number; uncertainCalls: number };
 }
 
 interface EngineEnv {
