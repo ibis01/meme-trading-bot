@@ -1,6 +1,7 @@
 import { config } from '../config';
 import { RiskDecision, RiskSnapshot, TradeProposal } from './types';
 import { validateTradeSizing, requireBuyAmountSol } from './sizing';
+import { exactLamportsFromDisplay } from '../financial/exact';
 
 /**
  * Pure, deterministic. No I/O. No global state.
@@ -88,7 +89,20 @@ export function evaluateRisk(
   // Rule 7 — daily loss limit. Entries blocked; exits allowed (FLATTEN mode):
   // when the day's loss limit trips, the safest action is to reduce exposure,
   // not to freeze the portfolio with positions still open.
-  const dailyLossTripped = snapshot.dailyPnLSol <= -config.MAX_DAILY_LOSS_SOL;
+  //
+  // MB-00B: the gate compares EXACT integer lamports against the limit (the
+  // limit itself is converted exact-or-reject from the config decimal). A
+  // limit that is not exactly representable in lamports — or a snapshot
+  // without the exact value — fails CLOSED (gate tripped, BUYs blocked):
+  // an unconvertible loss limit is never a pass.
+  const dailyLossLimitLamports = exactLamportsFromDisplay(config.MAX_DAILY_LOSS_SOL);
+  const dailyLossTripped =
+    dailyLossLimitLamports === null ||
+    snapshot.dailyNetRealizedLamports === undefined ||
+    BigInt(snapshot.dailyNetRealizedLamports) <= -dailyLossLimitLamports;
+  if (dailyLossLimitLamports === null || snapshot.dailyNetRealizedLamports === undefined) {
+    evidence.dailyLossGateDegraded = 'EXACT_LIMIT_UNCONVERTIBLE_OR_MISSING';
+  }
 
   if (isBuy) {
     // Rule 8 — token security gates (entry-only; exits bypass, see C2)
