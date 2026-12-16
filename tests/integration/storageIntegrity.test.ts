@@ -68,6 +68,19 @@ const ADMIN_DB_URL = toIpv4Loopback(
 );
 
 /**
+ * MB-00B-R1: database-name substitution that is robust to URIs carrying a
+ * query suffix (e.g. unix-socket ?host=… URIs) — the last path segment of a
+ * query parameter is NOT the database name. CI TCP URIs are unaffected.
+ */
+const dbUrlFor = (name: string): string => {
+  if (TEST_DB_URL.includes('?')) {
+    const [base, query] = TEST_DB_URL.split('?');
+    return `${base.slice(0, base.lastIndexOf('/'))}/${name}?${query}`;
+  }
+  return TEST_DB_URL.replace(/\/[^/]+$/, `/${name}`);
+};
+
+/**
  * Emit the REAL setup failure as a CI annotation (visible on the checks
  * page) before rethrowing — the raw jest log is often truncated in the UI,
  * and a red integration job must be diagnosable from annotations alone.
@@ -227,7 +240,7 @@ describeIf('migration: fresh initialization 001 → 016 (empty database)', () =>
       await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
       await admin.query(`CREATE DATABASE ${dbName}`);
       await admin.end();
-      pool = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, `/${dbName}`) });
+      pool = new Pool({ connectionString: dbUrlFor(dbName) });
       await applyMigrations(pool, ALL_FILES);
     } catch (err) {
       annotateSetup('fresh-init-migrations', err);
@@ -355,7 +368,7 @@ describeIf('migration: forward upgrade with historical rows (013 → 016)', () =
       await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
       await admin.query(`CREATE DATABASE ${dbName}`);
       await admin.end();
-      pool = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, `/${dbName}`) });
+      pool = new Pool({ connectionString: dbUrlFor(dbName) });
 
       // 1. Schema as of 013 (pre-014): the layout persistent environments had.
       await applyMigrations(pool, PRE_014);
@@ -533,7 +546,7 @@ describeIf('A-01 regression: replay safety of the one-time historical classifica
       await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
       await admin.query(`CREATE DATABASE ${dbName}`);
       await admin.end();
-      pool = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, `/${dbName}`) });
+      pool = new Pool({ connectionString: dbUrlFor(dbName) });
 
       // 1. The forward-upgrade path: 013-era schema + historical rows.
       await applyMigrations(pool, PRE_014);
@@ -717,8 +730,15 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
 
   // MB-00B: the stub carries the EXACT integer amounts the runner now
   // requires — derived exact-or-reject from the fixture SOL value.
-  const confirmed = (sol: number, tokens: number, raw?: string): ReconciliationResult => {
+  const confirmed = (sol: number, tokens: number, raw?: string, side: 'BUY' | 'SELL' = 'BUY'): ReconciliationResult => {
     const consideration = exactLamportsFromDisplay(sol)!;
+    // MB-00B-R1 signed conventions: the wallet PAYS on a BUY (delta < 0) and
+    // RECEIVES tokens (+); it RECEIVES SOL on a SELL (delta > 0) and pays out
+    // tokens (−). The equation (fee = rent = other = 0 in these stubs):
+    //   walletDelta = ±consideration, tokenDelta = ∓|qty|.
+    const walletSign = side === 'BUY' ? -1n : 1n;
+    const tokenSign = side === 'BUY' ? 1n : -1n;
+    const rawQty = raw !== undefined ? BigInt(raw) : undefined;
     return {
       status: 'CONFIRMED',
       filledAmountSol: sol,
@@ -727,8 +747,10 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
       considerationLamports: consideration.toString(),
       feeLamports: '0',
       rentLamports: '0',
-      filledLamports: consideration.toString(),
+      walletDeltaLamports: (walletSign * consideration).toString(),
+      otherAttributedNetFlowLamports: '0',
       tokenQuantityRaw: raw ?? undefined,
+      tokenDeltaRaw: rawQty !== undefined ? (tokenSign * rawQty).toString() : undefined,
       tokenDecimals: 6,
     };
   };
@@ -833,8 +855,10 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
       considerationLamports: '50000000',
       feeLamports: '0',
       rentLamports: '0',
-      filledLamports: '50000000',
+      walletDeltaLamports: '-50000000',
+      otherAttributedNetFlowLamports: '0',
       tokenQuantityRaw: '100000000',
+      tokenDeltaRaw: '100000000',
       tokenDecimals: 6,
       txSignature: exec.txSignature,
       executedAt: exec.executedAt,
@@ -864,7 +888,7 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
     // The SELL: same position, partial proceeds.
     const sell = await seedUnbooked('R-mint-sell', 'SELL', 10_000);
     const sellRunner = new ReconciliationRunner(
-      executions, proposals, new StubReconciler(confirmed(0.06, 100, '100000000')), bookkeeper,
+      executions, proposals, new StubReconciler(confirmed(0.06, 100, '100000000', 'SELL')), bookkeeper,
       { bookingAuthorized: true },
     );
     const r = await sellRunner.runOnce();
@@ -875,10 +899,13 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
     // no fee → allocated = ENTIRE basis (50_000_000), net proceeds
     // 60_000_000, realized = 10_000_000 lamports.
     const pnl = (await pool.query(
-      `SELECT gross_realized_lamports, fees_lamports, net_realized_lamports, realized_pnl_sol
+      `SELECT gross_proceeds_lamports, gross_realized_pnl_lamports, fees_lamports, net_realized_lamports, realized_pnl_sol
          FROM daily_pnl ORDER BY date DESC LIMIT 1`,
     )).rows[0];
-    expect(String(pnl.gross_realized_lamports)).toBe('60000000');
+    // MB-00B-R1 (B-01): gross proceeds, GROSS realized PnL (signed) and NET
+    // realized PnL (signed) are separate columns; gross = proceeds − allocated.
+    expect(String(pnl.gross_proceeds_lamports)).toBe('60000000');
+    expect(String(pnl.gross_realized_pnl_lamports)).toBe('10000000');
     expect(String(pnl.fees_lamports)).toBe('0');
     expect(String(pnl.net_realized_lamports)).toBe('10000000');
     expect(Number(pnl.realized_pnl_sol)).toBeCloseTo(0.01, 12); // derived display
@@ -983,7 +1010,7 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
     // SELL with no open position → the canonical bookkeeper must refuse.
     const { exec } = await seedUnbooked('R-mint-fail', 'SELL', 10_000);
     const runner = new ReconciliationRunner(
-      executions, proposals, new StubReconciler(confirmed(0.06, 100, '100000000')), bookkeeper,
+      executions, proposals, new StubReconciler(confirmed(0.06, 100, '100000000', 'SELL')), bookkeeper,
       { bookingAuthorized: true },
     );
     const r = await runner.runOnce();
