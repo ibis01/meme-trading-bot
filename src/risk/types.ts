@@ -41,4 +41,11 @@ export interface RiskSnapshot {
   dailyPnLSol: number;
   currentOpenPositions: number;
   now: number;
+  /**
+   * MB-00B: the AUTHORITATIVE day PnL in integer lamports (SIGNED — a
+   * losing day is negative). When present, the daily-loss gate compares
+   * EXACTLY against the limit; `dailyPnLSol` remains as a derived display
+   * value only and is never used for the gate.
+   */
+  dailyNetRealizedLamports?: string;
 }

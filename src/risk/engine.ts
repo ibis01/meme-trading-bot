@@ -6,10 +6,12 @@ export interface OpenPositionCounter {
 }
 import { evaluateRisk } from './evaluate';
 import { RiskDecision, RiskSnapshot, TradeProposal } from './types';
+import { Lamports } from '../financial/exact';
 
 export interface RiskEngineStores {
   killSwitch: KillSwitchStore;
-  pnl: PnlStore;
+  /** MB-00B: the store must expose the exact lamport PnL view. */
+  pnl: PnlStore & { getExact(accountingDate: string): Promise<{ netRealizedLamports: bigint; grossRealizedLamports: Lamports; feesLamports: Lamports }> };
   positions: OpenPositionCounter;
 }
 
@@ -29,14 +31,19 @@ export class RiskEngine {
   private async buildSnapshot(): Promise<RiskSnapshot> {
     const [ks, pnl, openPositions] = await Promise.all([
       this.stores.killSwitch.get(),
-      this.stores.pnl.getToday(),
+      this.stores.pnl.getExact(new Date().toISOString().slice(0, 10)),
       this.stores.positions.getOpenCount(),
     ]);
+    // MB-00B: the gate input is the EXACT net realized lamports of the UTC
+    // accounting day (signed). The float dailyPnLSol is derived from it for
+    // display/evidence only — never used for the gate comparison.
+    const netLamports = pnl.netRealizedLamports;
     return {
       killSwitchActive: ks.active,
-      dailyPnLSol: pnl,
       currentOpenPositions: openPositions,
       now: Date.now(),
+      dailyNetRealizedLamports: netLamports.toString(),
+      dailyPnLSol: Number(netLamports) / 1_000_000_000,
     };
   }
 }
