@@ -384,7 +384,7 @@ describeIf('migration: forward upgrade with historical rows (013 → 016)', () =
       );
 
       // Historical executions spanning every evidence class.
-      const insExec = async (trId: string, sigText: string): Promise<string> =>
+      const insExec = async (trId: string, sigText: string, status: string): Promise<string> =>
         (
           await pool.query(
             `INSERT INTO executions (proposal_id, trade_request_id, tx_signature, status)
