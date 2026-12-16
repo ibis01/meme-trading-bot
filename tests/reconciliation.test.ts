@@ -64,8 +64,13 @@ const CONFIRMED_BUY = {
   considerationLamports: '50000000',
   feeLamports: '0',
   rentLamports: '0',
-  filledLamports: '50000000',
+  // MB-00B-R1 (B-02): authoritative SIGNED wallet-delta evidence
+  // (BUY: the wallet pays the consideration; equation: −C − fee − rent + other).
+  walletDeltaLamports: '-50000000',
+  otherAttributedNetFlowLamports: '0',
   tokenQuantityRaw: '100000000',
+  // MB-00B-R1 (B-04): SIGNED token delta — a BUY receives tokens.
+  tokenDeltaRaw: '100000000',
   tokenDecimals: 6,
 };
 
@@ -86,8 +91,10 @@ const confirmedBuyConflicting = (): ReconciliationResult => ({
   considerationLamports: '42000000',
   feeLamports: '0',
   rentLamports: '0',
-  filledLamports: '42000000',
+  walletDeltaLamports: '-42000000',
+  otherAttributedNetFlowLamports: '0',
   tokenQuantityRaw: '777000000',
+  tokenDeltaRaw: '777000000',
   tokenDecimals: 6,
 });
 
@@ -170,7 +177,9 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
     expect(exec.bookedAt).not.toBeNull();
     expect(exec.bookingState).toBe('BOOKED');
     // MB-00B: the recorded evidence is EXACT — derived from the integer
-    // lamports / base units, never from floats.
+    // lamports / base units, never from floats. MB-00B-R1 (B-03): the
+    // COMPLETE immutable evidence (signed wallet delta, signed token delta,
+    // consideration, rent, attributed other flows).
     expect(exec.fillEvidence).toEqual({
       filledAmountSol: '0.05',
       filledTokenAmount: '100',
@@ -179,6 +188,11 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
       filledLamports: '50000000',
       feeLamports: '0',
       tokenDecimals: 6,
+      considerationLamports: '50000000',
+      rentLamports: '0',
+      walletDeltaLamports: '-50000000',
+      otherFlowLamports: '0',
+      tokenDeltaRaw: '100000000',
     });
     expect((await proposals.listRecent(1))[0].status).toBe('EXECUTED');
     // Booked rows leave every queue.
@@ -275,11 +289,14 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
     const bookkeeper = new InMemoryFillBookkeeper(
       new InMemoryPositionLedger(), new InMemoryPnlStore(), executions, proposals,
     );
+    // MB-00B-R1 (B-08): the booking timestamp must equal the persisted
+    // execution row's submission time.
+    const savedExec = (await executions.getByRequestId('sig:1'))!;
     await bookkeeper.applyConfirmedFill({
       executionId: 'e1', proposalId: 'p1', tradeRequestId: 'sig:1',
       tokenMint: 'mint', side: 'BUY' as const,
       ...CONFIRMED_BUY,
-      txSignature: 'sig_xyz', executedAt: Date.now(),
+      txSignature: 'sig_xyz', executedAt: savedExec.executedAt,
     });
     // MB-00B: booking and evidence stamping happen together — the row left
     // the repair queue the moment the fill was booked.
@@ -315,6 +332,9 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
       considerationLamports: CONFIRMED_BUY.considerationLamports,
       feeLamports: CONFIRMED_BUY.feeLamports,
       rentLamports: CONFIRMED_BUY.rentLamports,
+      walletDeltaLamports: CONFIRMED_BUY.walletDeltaLamports,
+      otherAttributedNetFlowLamports: CONFIRMED_BUY.otherAttributedNetFlowLamports,
+      tokenDeltaRaw: CONFIRMED_BUY.tokenDeltaRaw,
       tokenDecimals: CONFIRMED_BUY.tokenDecimals,
       signature: 'sig_xyz', executedAt: Date.now(),
     });
@@ -375,6 +395,9 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
       considerationLamports: CONFIRMED_BUY.considerationLamports,
       feeLamports: CONFIRMED_BUY.feeLamports,
       rentLamports: CONFIRMED_BUY.rentLamports,
+      walletDeltaLamports: CONFIRMED_BUY.walletDeltaLamports,
+      otherAttributedNetFlowLamports: CONFIRMED_BUY.otherAttributedNetFlowLamports,
+      tokenDeltaRaw: CONFIRMED_BUY.tokenDeltaRaw,
       tokenDecimals: CONFIRMED_BUY.tokenDecimals,
       signature: 'sig_xyz', executedAt: Date.now(),
     });
