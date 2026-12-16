@@ -1,4 +1,5 @@
 import { RiskEngine } from '../src/risk/engine';
+import { lamports } from '../src/financial/exact';
 import { InMemoryKillSwitch } from '../src/state/killSwitch';
 import { InMemoryPnlStore } from '../src/state/dailyPnl';
 import { InMemoryPositionStore } from '../src/state/positions/countStore';
@@ -61,7 +62,14 @@ describe('RiskEngine (Rule 6 — final authority)', () => {
   it('reads daily PnL from the store', async () => {
     const env = mkEngine();
     env.engine = new RiskEngine(env);
-    await env.pnl.addSol(-0.6);
+    // MB-00B: the gate reads the EXACT lamport view (bookExact), never the
+    // legacy float accumulator.
+    await env.pnl.bookExact({
+      accountingDate: new Date().toISOString().slice(0, 10),
+      grossRealizedLamports: lamports(0n),
+      feesLamports: lamports(0n),
+      netRealizedLamports: -600000000n,
+    });
     const r = await env.engine.evaluate(safeProposal());
     expect(r.reason).toBe('MAX_DAILY_LOSS_EXCEEDED');
   });

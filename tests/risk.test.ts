@@ -40,13 +40,23 @@ const proposal = (o: Partial<TradeProposal> = {}): TradeProposal => ({
   ...o,
 });
 
-const snapshot = (o: Partial<RiskSnapshot> = {}): RiskSnapshot => ({
-  killSwitchActive: false,
-  dailyPnLSol: -0.1,
-  currentOpenPositions: 1,
-  now: Date.now(),
-  ...o,
-});
+const snapshot = (o: Partial<RiskSnapshot> = {}): RiskSnapshot => {
+  const merged = {
+    killSwitchActive: false,
+    dailyPnLSol: -0.1,
+    currentOpenPositions: 1,
+    now: Date.now(),
+    ...o,
+  };
+  return {
+    ...merged,
+    // MB-00B: the exact lamport view is the authoritative gate input; the
+    // float dailyPnLSol is its derived display value. Overrides keep both
+    // consistent unless the exact field itself is overridden.
+    dailyNetRealizedLamports:
+      o.dailyNetRealizedLamports ?? String(Math.round(merged.dailyPnLSol * 1e9)),
+  };
+};
 
 describe('evaluateRisk (Rules 6, 7, 8, 11, 14)', () => {
   it('ALLOWS a safe trade', () => {
