@@ -378,9 +378,18 @@ export class LiveExecutionProvider implements ExecutionProvider {
       considerationLamports: exact.considerationLamports,
       feeLamports: exact.feeLamports,
       rentLamports: exact.rentLamports,
-      filledLamports: exact.filledLamports,
+      // MB-00B-R1 (B-02): authoritative signed wallet-delta evidence —
+      // derived from the chain's pre/post balances, never reconstructed.
+      walletDeltaLamports: exact.walletDeltaLamports,
+      otherAttributedNetFlowLamports: exact.otherAttributedNetFlowLamports,
       tokenQuantityRaw: exact.tokenQuantityRaw,
+      tokenDeltaRaw: exact.tokenDeltaRaw,
       tokenDecimals: exact.tokenDecimals,
+      // MB-00B-R1 (B-08): chain-verified execution time when the RPC
+      // provides blockTime; absent stays absent (never fabricated).
+      ...(tx.meta.blockTime !== undefined && tx.meta.blockTime !== null
+        ? { verifiedExecutedAtMs: tx.meta.blockTime * 1000 }
+        : {}),
     };
   }
 
@@ -581,10 +590,13 @@ interface LiveTransaction {
     postBalances?: number[];
     preTokenBalances?: TokenBalance[];
     postTokenBalances?: TokenBalance[];
+    /** Chain-verified block time (unix seconds) when available (B-08). */
+    blockTime?: number | null;
   } | null;
   transaction?: {
     message?: {
       accountKeys?: Array<string | { pubkey: string }>;
+      instructions?: import('./fillDerivation').DerivableInstruction[];
     };
   };
 }
