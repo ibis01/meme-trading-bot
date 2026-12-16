@@ -50,6 +50,10 @@ const snapshot = (o: Partial<RiskSnapshot> = {}): RiskSnapshot => {
     // unresolved-accounting count; tests override it explicitly when
     // exercising the fail-closed gate.
     unresolvedAccountingCount: 0,
+    // MB-00B-R2 (B-11/B-08-R): the completeness and timing gates; tests
+    // override them explicitly when exercising the fail-closed behavior.
+    dayAccountingStatus: { state: 'VERIFIED_ZERO' as const, provenance: 'NO_RECORD' as const },
+    uncertainTimingCount: 0,
     ...o,
   };
   return {
@@ -128,7 +132,9 @@ describe('evaluateRisk (Rules 6, 7, 8, 11, 14)', () => {
   it('REJECTS holder concentration', () => {
     expect(
       evaluateRisk(
-        proposal({ security: { ...safeSecurity, top10HolderPercent: 80 } }),
+        proposal({
+          security: { ...safeSecurity, top10HolderPercent: 80 },
+        }),
         snapshot(),
       ).reason,
     ).toBe('HOLDER_CONCENTRATION_TOO_HIGH');
@@ -137,7 +143,9 @@ describe('evaluateRisk (Rules 6, 7, 8, 11, 14)', () => {
   it('REJECTS dev wallet concentration', () => {
     expect(
       evaluateRisk(
-        proposal({ security: { ...safeSecurity, devWalletPercent: 20 } }),
+        proposal({
+          security: { ...safeSecurity, devWalletPercent: 20 },
+        }),
         snapshot(),
       ).reason,
     ).toBe('DEV_WALLET_TOO_HIGH');

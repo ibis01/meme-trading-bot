@@ -119,7 +119,7 @@ function build(opts: { gateEnabled: boolean }) {
     positions: new InMemoryPositionStore(),
     // MB-00B-R1 (B-09): persistent unresolved-accounting gate (no open
     // accounting in these fixtures).
-    unresolvedGate: { countUnresolvedAccounting: async () => 0 },
+    unresolvedGate: { countUnresolvedAccounting: async () => 0, countUncertainTiming: async () => 0 },
   });
   const signals = new InMemorySignalStore();
   const proposals = new InMemoryProposalStore();
