@@ -46,6 +46,10 @@ const snapshot = (o: Partial<RiskSnapshot> = {}): RiskSnapshot => {
     dailyPnLSol: -0.1,
     currentOpenPositions: 1,
     now: Date.now(),
+    // MB-00B-R1 (B-09): the pure evaluator requires the authoritative
+    // unresolved-accounting count; tests override it explicitly when
+    // exercising the fail-closed gate.
+    unresolvedAccountingCount: 0,
     ...o,
   };
   return {
@@ -238,5 +242,30 @@ describe('evaluateRisk — side-aware gating (audit fix C2)', () => {
       snapshot({ now }),
     );
     expect(r.reason).toBe('STALE_QUOTE');
+  });
+});
+
+// ── MB-00B-R1 (B-09): fail-closed unresolved-accounting entry gate ────────
+describe('evaluateRisk B-09 — unresolved-accounting entry gate', () => {
+  it('blocks BUYs while unresolved accounting exists', () => {
+    const r = evaluateRisk(proposal(), snapshot({ unresolvedAccountingCount: 1 }));
+    expect(r.allowed).toBe(false);
+    expect(r.reason).toBe('UNRESOLVED_ACCOUNTING_BLOCKED');
+  });
+
+  it('blocks BUYs when the count cannot be established (missing state)', () => {
+    const s = snapshot();
+    delete (s as Partial<RiskSnapshot>).unresolvedAccountingCount;
+    const r = evaluateRisk(proposal(), s);
+    expect(r.allowed).toBe(false);
+    expect(r.reason).toBe('ACCOUNTING_GATE_UNAVAILABLE');
+  });
+
+  it('never blocks risk-reducing exits (flatten-mode parity)', () => {
+    const r = evaluateRisk(
+      proposal({ side: 'SELL', amountSol: undefined, sellPercentBps: 10_000 }),
+      snapshot({ unresolvedAccountingCount: 4 }),
+    );
+    expect(r.allowed).toBe(true);
   });
 });
