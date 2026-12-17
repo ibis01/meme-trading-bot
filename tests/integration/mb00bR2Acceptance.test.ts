@@ -490,14 +490,20 @@ describeIf('MB-00B-R2 acceptance closure (real PostgreSQL)', () => {
 
     it('the migrations one-time backfill stamps already-booked rows without verified time (upgrade path)', async () => {
       // Simulate an R1-era row: booked, no verified time, flag FALSE.
-      // MB-00B-R3 (migration 020): such a row is the GRANDFATHERED historical
-      // shape — the direct BOOKED stamp must carry the grandfathered
-      // classification (a NON-grandfathered BOOKED write without complete
-      // canonical evidence is refused by the forward-binding trigger, which
-      // the migration-020 suite asserts separately).
+      // MB-00B-R3 FINAL BLOCKER (migration 021): canonical_evidence_grandfathered
+      // is IMMUTABLE after migration classification — a direct write setting it
+      // to TRUE is refused at the database boundary, so the historical shape is
+      // simulated through a COMPLETE canonical BOOKED write (the only legal
+      // non-grandfathered booking stamp) instead of the forbidden
+      // grandfathered self-declaration the pre-021 fixture used.
       const s = await seed('SELL', Date.UTC(2026, 11, 15, 12, 0, 0));
       await pool.query(
-        `UPDATE executions SET booked_at = NOW(), booking_state = 'BOOKED', canonical_evidence_grandfathered = TRUE, accounting_date_uncertain = FALSE WHERE id = $1`,
+        `UPDATE executions SET booked_at = NOW(), booking_state = 'BOOKED', accounting_date_uncertain = FALSE,
+           fill_side = 'SELL', filled_token_amount_raw = '60000000', filled_lamports = '42000000',
+           fee_lamports = '5000', token_decimals = 6, consideration_lamports = '42000000',
+           rent_lamports = '0', wallet_delta_lamports = '41995000', other_flow_lamports = '0',
+           token_delta_raw = '-60000000'
+         WHERE id = $1`,
         [s.executionId],
       );
       // Replay migration 019 upgrade semantics: reset its marker, re-apply.

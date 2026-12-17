@@ -188,7 +188,13 @@ export interface BookingEvidenceConflict {
     // the ledger fill's signature (and its execution reference) is part of
     // the authoritative evidence a convergence replay must agree with.
     | 'txSignature'
-    | 'duplicateLedgerRows';
+    | 'duplicateLedgerRows'
+    // MB-00B-R3 FINAL BLOCKER (migration 021 parity): the canonical-booked-
+    // identity completeness refusal — a BOOKED stamp without a finite
+    // booking timestamp. This is a COMPLETENESS refusal (no timestamp was
+    // derivable for the stamp), NOT the A-02 replay-contradiction rule:
+    // identical replays keep the original timestamp via COALESCE unchanged.
+    | 'bookedAt';
   existing: string;
   incoming: string;
 }
@@ -452,6 +458,33 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
             field: 'canonicalCompleteness',
             existing: `canonical booking evidence missing: ${missing.join(', ')}`,
             incoming: 'complete canonical evidence (migration 020 booking contract)',
+          },
+        ]);
+      }
+      // MB-00B-R3 FINAL BLOCKER (migration 021 parity): a canonical BOOKED
+      // stamp must additionally carry a NON-EMPTY transaction signature and a
+      // finite booking timestamp — the in-memory twin of migration 021's
+      // canonical-booked-identity database trigger. The in-memory backend has
+      // no grandfathered rows (every row is canonical), so the contract
+      // applies unconditionally here. Execution identity (id) and proposal
+      // identity (proposalId) are structurally guaranteed by StoredExecution.
+      if (!e.txSignature || e.txSignature === '') {
+        throw new BookingEvidenceConflictError(id, [
+          {
+            field: 'txSignature',
+            existing: e.txSignature ?? 'null',
+            incoming:
+              'non-empty transaction signature (migration 021 canonical-booked identity contract)',
+          },
+        ]);
+      }
+      if (!Number.isFinite(bookedAt)) {
+        throw new BookingEvidenceConflictError(id, [
+          {
+            field: 'bookedAt',
+            existing: String(bookedAt),
+            incoming:
+              'a finite booking timestamp (migration 021 canonical-booked identity contract)',
           },
         ]);
       }

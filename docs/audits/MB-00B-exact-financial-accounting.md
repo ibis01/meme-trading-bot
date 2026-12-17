@@ -762,6 +762,64 @@ not an assertion change. Source anchors refer to the final revision.
   direct `migrate.ts` fresh + double-replay runs against PostgreSQL 16.
   Grade: CI_VERIFIED.
 
+**Finding 10 — MB-00B-R3 FINAL BLOCKER: the grandfathered-evidence bypass is closed at
+the database boundary** (`db/migrations/021_mb00b_r3_grandfathered_immutability.sql`,
+`src/state/executions.ts`)
+- THE BYPASS: migration 020's forward-binding trigger enforced the canonical
+  booking-evidence gate only when `canonical_evidence_grandfathered = FALSE` — but the
+  flag itself was writable by ANY new INSERT or UPDATE, so a new row could self-declare
+  grandfathered = TRUE and escape the gate entirely (a database-boundary bypass of the
+  MB-00B accounting contract).
+- THE FIX (forward-only migration 021; migrations 001–020 untouched; fully idempotent
+  under migrate.ts's re-run-everything semantics): `prohibit_grandfathered_flag_assignment()`
+  refuses, at the database boundary (23514), every INSERT of a new row carrying TRUE,
+  every FALSE→TRUE transition and every TRUE→FALSE transition. TRUE is reserved
+  EXCLUSIVELY for migration 020's one-time ledger-guarded backfill, which always
+  precedes 021 on every legitimate path (fresh and 001→019 upgrade) — the controlled
+  historical classification window closes permanently the moment 021 exists, and no
+  application code is involved.
+- CANONICAL BOOKED IDENTITY: `enforce_canonical_booked_identity()` additionally requires
+  a new NON-grandfathered BOOKED execution to carry a NON-EMPTY transaction signature,
+  its proposal identity, its execution identity and a consistent booked_at — incomplete
+  or identity-free canonical BOOKED rows are unwritable even where the 020 evidence gate
+  alone would not catch them. Historical rows stay exempt through their grandfathered
+  stamp (never re-scanned; replays inert).
+- CONTROLLED PATH PRESERVED (verified against real PostgreSQL 16 with the real
+  migrate.ts runner): fresh, upgrade-from-R2 (001→019 + historical rows → 020 → 021:
+  ONLY evidence-less historical BOOKED/BOOKED_LEGACY rows grandfathered, exactly once;
+  complete canonical rows stay FALSE) and ≥2 full replays byte-identical; all five
+  `mb00a_migration_ledger` markers (016/017/019/020/021) remain exactly one row each.
+- APPLICATION WRITE AUDIT: `canonical_evidence_grandfathered` has ZERO references in
+  `src/` — the only writers of the flag are migration 020's guarded backfill (historical
+  TRUE stamps) and nothing else. `save`/`updateStatus`/`markBooked`/`markLegacyBooked`
+  and the bookkeeper's booking UPDATE never touch it; markBooked cannot create
+  grandfathered rows (the INSERT path does not carry the flag column at all); the
+  reconciliation runner books exclusively through the bookkeeper/store, which cannot
+  bypass the triggers. The in-memory backend has NO grandfathered rows (every row is
+  canonical) and gains the migration-021 identity parity guard: a canonical BOOKED
+  stamp without a non-empty signature or finite booked_at is a typed
+  `BookingEvidenceConflictError` BEFORE any mutation (`missingCanonicalBookingEvidenceFields`
+  keeps the migration-020 completeness contract unchanged).
+- DIRECT-SQL BYPASS TESTS (all refused with 23514, row state verifiably unchanged):
+  new BOOKED row with grandfathered = TRUE — refused even WITH complete canonical
+  evidence; new unbooked row with TRUE — refused; FALSE→TRUE — refused; TRUE→FALSE —
+  refused (on the evidence-less BOOKED historical row by two independent layers —
+  migration 020's evidence gate AND the immutability trigger; on the BOOKED_LEGACY
+  historical row by the immutability trigger ALONE, proving the trigger itself enforces
+  the contract); the toggle-then-strip bypass chain — refused at the toggle. Complete
+  canonical BOOKED rows are ACCEPTED and stay non-grandfathered; grandfathered rows
+  still receive converging evidence (TRUE → TRUE unchanged).
+- Tests: `tests/integration/mb00bR3GrandfatheredImmutability.test.ts` (19 adversarial
+  cases on real PostgreSQL 16: refusals, acceptance, production-path flag audit,
+  in-memory parity, upgrade + double-replay scratch databases); the B-08-R upgrade
+  fixture in `mb00bR2Acceptance.test.ts` replaced its now-forbidden grandfathered
+  self-declaration with a complete canonical BOOKED write (test intent — migration
+  019's uncertainty backfill stamps unverified rows on upgrade replay — unchanged);
+  migration-021 parity unit coverage in `tests/executions.test.ts`.
+  Grade: LOCAL_VERIFIED on real PostgreSQL 16.4 + Redis 7.2.5 (unit 97 suites / 817
+  tests; integration 5 suites / 142 tests); remote CI asserted on the exact final
+  commit — see the MB-00B-R3 final-blocker delivery report.
+
 **WP4 — independent reference model extends to failed expenses (finding 9 evidence)**
 `tests/financial/referenceModel.test.ts` imports NO production accounting formulas and
 now also tracks each day's failed-expense column independently: out-of-order booking,
