@@ -40,6 +40,20 @@ export interface ReconciliationResult {
   tokenDecimals?: number;
   /** Chain-verified execution time (epoch ms) when available (B-08). */
   verifiedExecutedAtMs?: number;
+  // ── MB-00B-R3 (findings 3+5): verified failed-transaction fee evidence ──
+  /**
+   * Exact fee of a landed-but-FAILED transaction (lamports digit string, ≥ 0)
+   * — populated when status === 'FAILED' and the chain supplies meta.fee.
+   * The runner records it as an immutable expense bound to the FAILED
+   * execution identity; absent = no verified fee evidence (never estimated).
+   */
+  failedFeeLamports?: string;
+  /**
+   * Chain-verified failure time (TOP-LEVEL blockTime × 1000) when the RPC
+   * supplies it. Absent = uncertainty preserved — the observation time is
+   * never labeled chain-verified (finding 3).
+   */
+  verifiedFailedAtMs?: number;
 }
 
 /** Mint/side of the trade behind an execution, resolved by the runner. */

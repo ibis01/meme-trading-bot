@@ -50,11 +50,32 @@ export class RpcReconciler implements Reconciler {
     }
 
     if ((tx as { meta?: { err?: unknown } }).meta?.err) {
+      // MB-00B-R3 (findings 3+5): the transaction landed and FAILED — it
+      // still paid its exact network fee. The fee evidence and the
+      // chain-verified failure time (TOP-LEVEL blockTime — never
+      // meta.blockTime, which does not exist; absent stays absent so the
+      // observation time is never labeled chain-verified) are attached to
+      // the FAILED result so the runner can record an immutable expense
+      // bound to the genuine FAILED execution identity.
+      let failedFeeLamports: string | undefined;
+      let verifiedFailedAtMs: number | undefined;
+      const meta = (tx as { meta?: { fee?: unknown } }).meta;
+      if (meta && typeof meta.fee === 'number' && Number.isSafeInteger(meta.fee) && meta.fee >= 0) {
+        failedFeeLamports = String(meta.fee);
+        const blockTime = (tx as { blockTime?: number | null }).blockTime;
+        if (typeof blockTime === 'number' && Number.isFinite(blockTime) && blockTime > 0) {
+          verifiedFailedAtMs = blockTime * 1000;
+        }
+      }
       logger.warn(
         { event: 'RECONCILE_FAILED_ONCHAIN', signature: execution.txSignature, err: (tx as { meta?: { err?: unknown } }).meta?.err },
         'Transaction landed but failed on-chain',
       );
-      return { status: 'FAILED', error: 'ONCHAIN_FAILED' };
+      return {
+        status: 'FAILED',
+        error: 'ONCHAIN_FAILED',
+        ...(failedFeeLamports !== undefined ? { failedFeeLamports, ...(verifiedFailedAtMs !== undefined ? { verifiedFailedAtMs } : {}) } : {}),
+      };
     }
 
     // Confirmed on-chain. Without the trade context (mint/side) or the
@@ -73,9 +94,13 @@ export class RpcReconciler implements Reconciler {
       return { status: 'STILL_UNKNOWN', error: 'RECONCILE_DECIMALS_UNAVAILABLE' };
     }
 
-    // MB-00B-R1 (B-08): chain-verified execution time — present only when
-    // the RPC supplies blockTime; uncertainty is preserved otherwise.
-    const blockTime = (tx as { meta?: { blockTime?: number | null } }).meta?.blockTime;
+    // MB-00B-R1 (B-08) + MB-00B-R3 (finding 3): chain-verified execution
+    // time — read from the TOP-LEVEL blockTime field of the getTransaction
+    // response (never meta.blockTime, which does not exist; the R2 shape
+    // silently discarded the chain's verified time). Absent stays absent —
+    // uncertainty is preserved and the observation time is never labeled
+    // chain-verified.
+    const blockTime = (tx as { blockTime?: number | null }).blockTime;
 
     // MB-00B: THE canonical exact derivation — integer lamports and integer
     // base units only, shared with the immediate confirm path. A CONFIRMED

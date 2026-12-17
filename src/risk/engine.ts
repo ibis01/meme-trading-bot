@@ -18,7 +18,7 @@ export interface RiskEngineStores {
       grossProceedsLamports: Lamports;
       grossRealizedPnlLamports: bigint;
       feesLamports: Lamports;
-      failedTxFeesLamports?: Lamports;
+      failedTxFeesLamports: Lamports;
       provenance?: 'RECORDED' | 'NO_RECORD';
     }>;
     /** MB-00B-R2 (B-11): authoritative accounting-day completeness probe. */
@@ -82,10 +82,14 @@ export class RiskEngine {
         .then((g) => (g ? g.countUncertainTiming(yesterday) : undefined))
         .catch(() => undefined),
     ]);
-    // MB-00B: the gate input is the EXACT net realized lamports of the UTC
-    // accounting day (signed). The float dailyPnLSol is derived from it for
-    // display/evidence only — never used for the gate comparison.
-    const netLamports = pnl.netRealizedLamports;
+    // MB-00B: the gate input is the EXACT OPERATIONAL LOSS of the UTC
+    // accounting day (signed): net realized PnL MINUS the day's verified
+    // failed-transaction fee expenses (MB-00B-R3, finding 5 — a failed
+    // trade's fee is real money lost that day and must deepen the loss the
+    // same way a losing sell does). The float dailyPnLSol is derived from
+    // the same exact value for display/evidence only — never used for the
+    // gate comparison.
+    const netLamports = pnl.netRealizedLamports - pnl.failedTxFeesLamports;
     return {
       killSwitchActive: ks.active,
       currentOpenPositions: openPositions,
