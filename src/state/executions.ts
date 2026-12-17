@@ -183,7 +183,12 @@ export interface BookingEvidenceConflict {
     | 'tokenMint'
     | 'accountingDate'
     | 'executedAt'
-    | 'canonicalCompleteness';
+    | 'canonicalCompleteness'
+    // MB-00B-R3 (finding 8): signature and execution-identity consistency —
+    // the ledger fill's signature (and its execution reference) is part of
+    // the authoritative evidence a convergence replay must agree with.
+    | 'txSignature'
+    | 'duplicateLedgerRows';
   existing: string;
   incoming: string;
 }
@@ -326,6 +331,32 @@ export function detectBookingEvidenceConflicts(
   return conflicts;
 }
 
+/**
+ * MB-00B-R3 (migration 020 booking contract): the canonical fill evidence
+ * fields a NON-grandfathered BOOKED execution must carry — byte-identical to
+ * migration 020's forward-binding database trigger and to migration 019's
+ * ALL-OR-NOTHING executions binding. The legacy display columns
+ * (filled_amount_sol / filled_token_amount) are deliberately NOT part of the
+ * completeness contract: the EXACT raw fields are the authoritative evidence.
+ */
+export function missingCanonicalBookingEvidenceFields(e: ExecutionFillEvidence): string[] {
+  const required: Array<[string, unknown]> = [
+    ['fill_side', e.fillSide],
+    ['filled_token_amount_raw', e.filledTokenAmountRaw],
+    ['filled_lamports', e.filledLamports],
+    ['fee_lamports', e.feeLamports],
+    ['token_decimals', e.tokenDecimals],
+    ['consideration_lamports', e.considerationLamports],
+    ['rent_lamports', e.rentLamports],
+    ['wallet_delta_lamports', e.walletDeltaLamports],
+    ['other_flow_lamports', e.otherFlowLamports],
+    ['token_delta_raw', e.tokenDeltaRaw],
+  ];
+  return required
+    .filter(([, v]) => v === undefined || v === null)
+    .map(([name]) => name);
+}
+
 export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresolvedGate {
   private readonly byId = new Map<string, StoredExecution>();
   private readonly byRequest = new Map<string, string>();
@@ -403,13 +434,35 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
     if (conflicts.length > 0) throw new BookingEvidenceConflictError(id, conflicts);
     // COALESCE semantics: identical replay is a no-op; existing evidence,
     // timestamp and classification are never overwritten.
+    const mergedBookingState = e.bookingState ?? 'BOOKED';
+    const mergedEvidence = e.fillEvidence ?? { ...evidence };
+    // MB-00B-R3 (migration 020 parity): a CANONICAL booking stamp (BOOKED —
+    // distinct from the grandfathered/legacy classifications) must carry
+    // COMPLETE canonical fill evidence. This is the in-memory twin of
+    // migration 020's forward-binding database trigger: an incomplete
+    // canonical claim is a typed refusal BEFORE any mutation, never a
+    // booked row with missing immutable evidence. A replay that cannot
+    // derive a field is LESS information (A-02) and keeps the already-stored
+    // evidence — so completeness is evaluated on the MERGED evidence.
+    if (mergedBookingState === 'BOOKED') {
+      const missing = missingCanonicalBookingEvidenceFields(mergedEvidence);
+      if (missing.length > 0) {
+        throw new BookingEvidenceConflictError(id, [
+          {
+            field: 'canonicalCompleteness',
+            existing: `canonical booking evidence missing: ${missing.join(', ')}`,
+            incoming: 'complete canonical evidence (migration 020 booking contract)',
+          },
+        ]);
+      }
+    }
     const merged: StoredExecution = {
       ...e,
       status: 'CONFIRMED',
       error: undefined,
       bookedAt: e.bookedAt ?? bookedAt,
-      bookingState: e.bookingState ?? 'BOOKED',
-      fillEvidence: e.fillEvidence ?? { ...evidence },
+      bookingState: mergedBookingState,
+      fillEvidence: mergedEvidence,
     };
     this.byId.set(id, merged);
   }
@@ -473,6 +526,46 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
           utcAccountingDate(e.fillEvidence?.verifiedExecutedAtMs ?? e.executedAt) >= fromUtcDate,
       )
       .length;
+  }
+
+  /**
+   * MB-00B-R3 (finding 6): submission-date-scoped day-obligation counts —
+   * identical semantics to the Postgres completeness probe (contract
+   * parity). `hasExpense` consults the expense ledger for landed-FAILED
+   * signatures without a store dependency.
+   */
+  countDayObligations(
+    accountingDate: string,
+    hasExpense: (txSignature: string) => boolean,
+  ): DayObligationCounts {
+    const counts: DayObligationCounts = { open: 0, quarantined: 0, missingExpenses: 0 };
+    for (const id of this.byIdOrder) {
+      const e = this.byId.get(id)!;
+      // Submission-date scoping: a booking can only land on or after its
+      // submission date, so only obligations submitted on or before the
+      // probed day can belong to it.
+      if (utcAccountingDate(e.executedAt) > accountingDate) continue;
+      if (e.bookingState === 'UNKNOWN') {
+        counts.quarantined += 1;
+        continue;
+      }
+      if (
+        e.status === 'SUBMITTED' ||
+        e.status === 'UNKNOWN' ||
+        (e.status === 'CONFIRMED' && !e.bookedAt && (e.bookingState === undefined || e.bookingState === null))
+      ) {
+        counts.open += 1;
+      }
+      if (
+        e.status === 'FAILED' &&
+        e.txSignature &&
+        !e.txSignature.startsWith(PAPER_TX_SIGNATURE_PREFIX) &&
+        !hasExpense(e.txSignature)
+      ) {
+        counts.missingExpenses += 1;
+      }
+    }
+    return counts;
   }
 
   /** Snapshot clones — callers must not mutate store state (Rule 32). */
@@ -826,8 +919,14 @@ export interface FailedTxExpenseRecord {
   txSignature: string;
   /** Exact fee expense of the failed transaction (lamports digit string, ≥ 0). */
   feeLamports: string;
-  /** Chain-verified failure observation time (epoch ms). */
-  verifiedAtMs: number;
+  /**
+   * Chain-verified failure time (epoch ms) when the RPC supplied the
+   * TOP-LEVEL blockTime (MB-00B-R3 finding 3). ABSENT = uncertainty
+   * preserved — the accounting date was derived from the authoritative
+   * submission-time policy and the observation time is NEVER labeled
+   * chain-verified.
+   */
+  verifiedAtMs?: number;
   /** UTC accounting date of the expense (YYYY-MM-DD). */
   accountingDate: string;
 }
@@ -836,6 +935,60 @@ export interface FailedTxExpenseStore {
   /** Idempotent by tx signature — a re-observed failure never double-counts. */
   recordFailedTxExpense(rec: FailedTxExpenseRecord): Promise<void>;
   listFailedTxExpenses(limit: number): Promise<FailedTxExpenseRecord[]>;
+}
+
+/**
+ * MB-00B-R3 (finding 5): a replay of the SAME expense signature claiming
+ * DIFFERENT evidence (fee, execution identity or accounting day) is a
+ * contradictory replay — REJECTED with this typed error, the original
+ * immutable record preserved. An identical replay stays an idempotent
+ * no-op (re-observed failures never double-count).
+ */
+export class FailedTxExpenseConflictError extends Error {
+  constructor(
+    readonly txSignature: string,
+    readonly conflicts: readonly string[],
+  ) {
+    super(
+      `FAILED_TX_EXPENSE_CONFLICT(${txSignature}): ` +
+        conflicts.join('; ') +
+        ' — a contradictory replay of a recorded immutable expense was refused; the original record is preserved',
+    );
+    this.name = 'FailedTxExpenseConflictError';
+  }
+}
+
+/** Shared backend-independent contradictory-replay detection (contract parity). */
+function failedExpenseConflicts(
+  existing: FailedTxExpenseRecord,
+  incoming: FailedTxExpenseRecord,
+): string[] {
+  const conflicts: string[] = [];
+  if (existing.feeLamports !== incoming.feeLamports) {
+    conflicts.push(`feeLamports recorded=${existing.feeLamports} replay=${incoming.feeLamports}`);
+  }
+  if (existing.executionId !== incoming.executionId) {
+    conflicts.push(`executionId recorded=${existing.executionId} replay=${incoming.executionId}`);
+  }
+  if (existing.proposalId !== incoming.proposalId) {
+    conflicts.push(`proposalId recorded=${existing.proposalId} replay=${incoming.proposalId}`);
+  }
+  if (existing.tradeRequestId !== incoming.tradeRequestId) {
+    conflicts.push(`tradeRequestId recorded=${existing.tradeRequestId} replay=${incoming.tradeRequestId}`);
+  }
+  if (existing.accountingDate !== incoming.accountingDate) {
+    conflicts.push(`accountingDate recorded=${existing.accountingDate} replay=${incoming.accountingDate}`);
+  }
+  // Verified-time presence is part of the immutable evidence: a replay
+  // claiming a DIFFERENT verified time contradicts the record; claiming a
+  // time when none was recorded (or vice versa) contradicts the recorded
+  // uncertainty.
+  if ((existing.verifiedAtMs ?? null) !== (incoming.verifiedAtMs ?? null)) {
+    conflicts.push(
+      `verifiedAtMs recorded=${existing.verifiedAtMs !== undefined ? String(existing.verifiedAtMs) : 'null'} replay=${incoming.verifiedAtMs !== undefined ? String(incoming.verifiedAtMs) : 'null'}`,
+    );
+  }
+  return conflicts;
 }
 
 export class InMemoryFailedTxExpenseStore implements FailedTxExpenseStore {
@@ -850,7 +1003,16 @@ export class InMemoryFailedTxExpenseStore implements FailedTxExpenseStore {
   constructor(private readonly pnl?: { bookFailedTxFee(accountingDate: string, feeLamports: bigint): Promise<void> }) {}
 
   async recordFailedTxExpense(rec: FailedTxExpenseRecord): Promise<void> {
-    if (this.bySignature.has(rec.txSignature)) return;
+    const existing = this.bySignature.get(rec.txSignature);
+    if (existing) {
+      // MB-00B-R3 (finding 5): identical replay → idempotent no-op;
+      // CONTRADICTORY replay → typed rejection, original preserved.
+      const conflicts = failedExpenseConflicts(existing, rec);
+      if (conflicts.length > 0) {
+        throw new FailedTxExpenseConflictError(rec.txSignature, conflicts);
+      }
+      return;
+    }
     this.bySignature.set(rec.txSignature, { ...rec });
     this.order.push(rec.txSignature);
     if (this.pnl) {
@@ -866,27 +1028,145 @@ export class InMemoryFailedTxExpenseStore implements FailedTxExpenseStore {
   }
 }
 
+// ── MB-00B-R3 (finding 5): FAILED-identity binding + expense construction ─
+
+/**
+ * The paper provider's documented simulation-signature convention
+ * (paper.ts): `paper_<uuid>` / `paper_fail_<uuid>`. Simulation failures
+ * never landed on chain and paid no fee — they carry NO expense obligation
+ * and are excluded from missing-expense completeness obligations.
+ */
+export const PAPER_TX_SIGNATURE_PREFIX = 'paper_';
+
+/**
+ * MB-00B-R3 (finding 5): the authoritative expense-record construction.
+ * The accounting date follows the B-08 policy: the chain-verified failure
+ * time when present, else the execution's persisted SUBMISSION time — the
+ * observation time is never labeled chain-verified (finding 3), and the
+ * uncertainty stays explicit through the absent verifiedAtMs.
+ */
+export function buildFailedTxExpenseRecord(params: {
+  executionId: string;
+  proposalId: string;
+  tradeRequestId: string;
+  txSignature: string;
+  feeLamports: string;
+  verifiedFailedAtMs?: number;
+  /** The execution row's persisted submission time (epoch ms). */
+  submissionTimeMs: number;
+}): FailedTxExpenseRecord {
+  if (!/^\d+$/.test(params.feeLamports)) {
+    throw new Error(`FAILED_TX_EXPENSE_INVALID_FEE(${params.feeLamports})`);
+  }
+  const accountingTimeMs = params.verifiedFailedAtMs ?? params.submissionTimeMs;
+  return {
+    executionId: params.executionId,
+    proposalId: params.proposalId,
+    tradeRequestId: params.tradeRequestId,
+    txSignature: params.txSignature,
+    feeLamports: params.feeLamports,
+    ...(params.verifiedFailedAtMs !== undefined ? { verifiedAtMs: params.verifiedFailedAtMs } : {}),
+    accountingDate: utcAccountingDate(accountingTimeMs),
+  };
+}
+
+/**
+ * MB-00B-R3 (finding 5): an expense must bind to a GENUINE FAILED execution
+ * identity — the referenced execution row must exist, carry status FAILED,
+ * and carry the SAME transaction signature as the expense. Anything else is
+ * a binding refusal: expenses are never attached to executions that did not
+ * verifiably land and fail on chain.
+ */
+export async function assertFailedExecutionBinding(
+  executions: Pick<ExecutionStore, 'getById'>,
+  executionId: string,
+  txSignature: string,
+): Promise<void> {
+  const exec = await executions.getById(executionId);
+  if (!exec || exec.status !== 'FAILED' || exec.txSignature !== txSignature) {
+    throw new Error(
+      `FAILED_TX_EXPENSE_BINDING_REFUSED(execution=${executionId}): a failed-transaction expense must bind to a genuine FAILED execution carrying the same transaction signature`,
+    );
+  }
+}
+
+/**
+ * MB-00B-R3 (finding 6): day-obligation counts for the completeness probe.
+ * Every count is submission-date-scoped (`submission date ≤ the probed day`)
+ * — a booking can only land on or after its submission date, so an open
+ * obligation submitted on or before the day could still belong to it, and
+ * no day can claim VERIFIED_ZERO while such an obligation exists.
+ */
+export interface DayObligationCounts {
+  /** Open accounting obligations: SUBMITTED/UNKNOWN outcomes plus CONFIRMED-unbooked-unclassified repair rows. */
+  open: number;
+  /** Quarantined financial events (booking_state = UNKNOWN) — amounts unknowable, days unverifiable. */
+  quarantined: number;
+  /** Landed-FAILED executions with a real (non-simulation) signature and NO expense record — missing known fee obligations. */
+  missingExpenses: number;
+}
+
+/** Backend-neutral obligation probe used by the completeness probe. */
+export interface DayObligationProbe {
+  countsForDay(accountingDate: string): Promise<DayObligationCounts>;
+}
+
 export class PostgresFailedTxExpenseStore implements FailedTxExpenseStore {
   constructor(private readonly pool: Pool) {}
 
   async recordFailedTxExpense(rec: FailedTxExpenseRecord): Promise<void> {
-    // MB-00B-R2 (B-14): the immutable expense row AND the day's expense
-    // aggregate are written in ONE transaction — the accounting day and the
-    // expense ledger can never disagree. Idempotent by tx signature (the
-    // interface contract, mirrored from the in-memory store): the day
-    // aggregate moves ONLY when the expense row was actually inserted — a
-    // re-observed failure (duplicate signature) writes nothing, so a replay
-    // can never double-count the day's expense.
+    // MB-00B-R2 (B-14) + MB-00B-R3 (finding 5): the immutable expense row
+    // AND the day's expense aggregate are written in ONE transaction — the
+    // accounting day and the expense ledger can never disagree. Idempotent
+    // by tx signature: an IDENTICAL replay writes nothing (the day
+    // aggregate moves only when the row was actually inserted); a
+    // CONTRADICTORY replay (different fee, execution identity or accounting
+    // day for the same signature) is a typed rejection — the original
+    // immutable record is preserved verbatim.
     const client = await this.pool.connect();
     let finished = false;
     try {
       await client.query('BEGIN');
+      const existing = await client.query<{
+        execution_id: string;
+        proposal_id: string;
+        trade_request_id: string;
+        fee_lamports: string | number;
+        verified_at: Date | null;
+        accounting_date: string | Date;
+      }>(
+        `SELECT execution_id, proposal_id, trade_request_id, fee_lamports,
+                verified_at, accounting_date
+           FROM failed_transaction_expenses WHERE tx_signature = $1 FOR UPDATE`,
+        [rec.txSignature],
+      );
+      if (existing.rows.length > 0) {
+        const e = existing.rows[0];
+        const recorded: FailedTxExpenseRecord = {
+          executionId: e.execution_id,
+          proposalId: e.proposal_id,
+          tradeRequestId: e.trade_request_id,
+          txSignature: rec.txSignature,
+          feeLamports: String(e.fee_lamports),
+          ...(e.verified_at !== null ? { verifiedAtMs: e.verified_at.getTime() } : {}),
+          accountingDate:
+            e.accounting_date instanceof Date
+              ? e.accounting_date.toISOString().slice(0, 10)
+              : String(e.accounting_date).slice(0, 10),
+        };
+        const conflicts = failedExpenseConflicts(recorded, rec);
+        await client.query('COMMIT');
+        finished = true;
+        if (conflicts.length > 0) {
+          throw new FailedTxExpenseConflictError(rec.txSignature, conflicts);
+        }
+        return; // identical replay — idempotent no-op
+      }
       const inserted = await client.query(
         `INSERT INTO failed_transaction_expenses
            (execution_id, proposal_id, trade_request_id, tx_signature,
-            fee_lamports, verified_at, accounting_date)
-         VALUES ($1, $2, $3, $4, $5, to_timestamp($6/1000.0), $7::date)
-         ON CONFLICT (tx_signature) DO NOTHING
+            fee_lamports, verified_at, accounting_date, accounting_date_uncertain)
+         VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7::date, $6::timestamptz IS NULL)
          RETURNING id`,
         [
           rec.executionId,
@@ -894,7 +1174,10 @@ export class PostgresFailedTxExpenseStore implements FailedTxExpenseStore {
           rec.tradeRequestId,
           rec.txSignature,
           rec.feeLamports,
-          rec.verifiedAtMs,
+          // MB-00B-R3 (finding 3): verified_at stays NULL when no
+          // chain-verified failure time exists — uncertainty is persisted,
+          // the observation time is never labeled chain-verified.
+          rec.verifiedAtMs !== undefined ? new Date(rec.verifiedAtMs) : null,
           rec.accountingDate,
         ],
       );
@@ -944,7 +1227,7 @@ export class PostgresFailedTxExpenseStore implements FailedTxExpenseStore {
       tradeRequestId: r.trade_request_id,
       txSignature: r.tx_signature,
       feeLamports: String(r.fee_lamports),
-      verifiedAtMs: r.verified_at.getTime(),
+      ...(r.verified_at !== null ? { verifiedAtMs: r.verified_at.getTime() } : {}),
       accountingDate:
         r.accounting_date instanceof Date
           ? r.accounting_date.toISOString().slice(0, 10)
