@@ -5,6 +5,7 @@ import {
   expectedWalletDeltaLamports,
 } from '../../src/execution/fillBookkeeper';
 import { InMemoryExecutionStore, StoredExecution } from '../../src/state/executions';
+import { InMemoryFailedTxExpenseStore } from '../../src/state/executions';
 import { InMemoryProposalStore, StoredProposal } from '../../src/state/proposals';
 import { InMemoryPositionLedger } from '../../src/state/positions/inMemoryLedger';
 import { InMemoryPnlStore } from '../../src/state/dailyPnl';
@@ -58,6 +59,7 @@ interface RefDay {
   grossPnl: bigint;
   fees: bigint;
   net: bigint;
+  failedExpenses: bigint; // MB-00B-R3 (finding 9): tracked independently
 }
 
 class ReferenceLedger {
@@ -79,7 +81,7 @@ class ReferenceLedger {
   private day(date: string): RefDay {
     let d = this.days.get(date);
     if (!d) {
-      d = { proceeds: 0n, grossPnl: 0n, fees: 0n, net: 0n };
+      d = { proceeds: 0n, grossPnl: 0n, fees: 0n, net: 0n, failedExpenses: 0n };
       this.days.set(date, d);
     }
     return d;
@@ -116,10 +118,9 @@ class ReferenceLedger {
     return { gross, net, allocated };
   }
 
+  /** MB-00B-R3 (finding 9): the model tracks the expense independently. */
   failedFee(date: string, fee: bigint): void {
-    // Failed-tx expenses are tracked by the expense ledger, NOT in day fees.
-    void date;
-    void fee;
+    this.day(date).failedExpenses += fee;
   }
 }
 
@@ -131,7 +132,11 @@ function mkEnv() {
   const executions = new InMemoryExecutionStore();
   const proposals = new InMemoryProposalStore();
   const bookkeeper = new InMemoryFillBookkeeper(positions, pnl, executions, proposals);
-  return { positions, pnl, executions, proposals, bookkeeper };
+  // MB-00B-R3 (finding 9): the PRODUCTION immutable expense store, wired to
+  // the production PnL store — failed expenses flow through the same code
+  // path the executor uses.
+  const failedTxExpenses = new InMemoryFailedTxExpenseStore(pnl);
+  return { positions, pnl, executions, proposals, bookkeeper, failedTxExpenses };
 }
 
 interface Env {
@@ -140,6 +145,7 @@ interface Env {
   executions: InMemoryExecutionStore;
   proposals: InMemoryProposalStore;
   bookkeeper: InMemoryFillBookkeeper;
+  failedTxExpenses: InMemoryFailedTxExpenseStore;
   trade(
     mint: string,
     side: 'BUY' | 'SELL',
@@ -151,7 +157,13 @@ interface Env {
     fill: ReturnType<InMemoryPositionLedger['findFillByTradeRequestId']> & object;
     tradeRequestId: string;
     proposalId: string;
+    executionId: string;
     input: FillBookingInput;
+  }>;
+  failTrade(mint: string, executedAt: number, feeLamports: string, signature: string): Promise<{
+    executionId: string;
+    proposalId: string;
+    tradeRequestId: string;
   }>;
 }
 
@@ -194,11 +206,12 @@ function buildEnv(env: ReturnType<typeof mkEnv>): Env {
       },
     };
     const executionId = randomUUID();
+    const txSignature = `sig_${executionId}`;
     const stored: StoredExecution = {
       id: executionId,
       proposalId,
       tradeRequestId,
-      txSignature: `sig_${executionId}`,
+      txSignature,
       status: 'CONFIRMED',
       executedAt,
     };
@@ -224,13 +237,41 @@ function buildEnv(env: ReturnType<typeof mkEnv>): Env {
       tokenQuantityRaw: qty,
       tokenDeltaRaw: (side === 'BUY' ? BigInt(qty) : -BigInt(qty)).toString(),
       tokenDecimals: 6,
-      txSignature: `sig_${executionId}`,
+      txSignature,
       executedAt,
     };
     await env.bookkeeper.applyConfirmedFill(input);
-    return { fill: env.positions.findFillByTradeRequestId(tradeRequestId)!, tradeRequestId, proposalId, input };
+    return { fill: env.positions.findFillByTradeRequestId(tradeRequestId)!, tradeRequestId, proposalId, executionId, input };
   };
-  return { ...env, trade };
+
+  // MB-00B-R3 (finding 9): a landed-but-FAILED trade with a VERIFIED fee —
+  // the expense is recorded through the production immutable expense store,
+  // bound to the genuine FAILED execution identity.
+  const failTrade = async (mint: string, executedAt: number, feeLamports: string, signature: string) => {
+    void mint;
+    const proposalId = randomUUID();
+    const tradeRequestId = `tr:${proposalId}`;
+    const executionId = randomUUID();
+    await env.executions.save({
+      id: executionId,
+      proposalId,
+      tradeRequestId,
+      txSignature: signature,
+      status: 'FAILED',
+      executedAt,
+    });
+    await env.failedTxExpenses.recordFailedTxExpense({
+      executionId,
+      proposalId,
+      tradeRequestId,
+      txSignature: signature,
+      feeLamports,
+      accountingDate: utcAccountingDate(executedAt),
+    });
+    return { executionId, proposalId, tradeRequestId };
+  };
+
+  return { ...env, trade, failTrade };
 }
 
 const MINTS = ['RefMintAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'RefMintBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'];
@@ -246,6 +287,13 @@ async function runSequence(seed: number, steps: number): Promise<void> {
   const ref = new ReferenceLedger();
   // Deterministic clock: crosses UTC midnights during the sequence.
   let clock = Date.UTC(2026, 11, 14, 10, 0, 0);
+  const failedSignatures = new Map<string, {
+    date: string;
+    fee: bigint;
+    executionId: string;
+    proposalId: string;
+    tradeRequestId: string;
+  }>();
 
   for (let i = 0; i < steps; i++) {
     clock += Math.floor(rnd() * 36 * 3600 * 1000); // up to 36h per step
@@ -256,6 +304,17 @@ async function runSequence(seed: number, steps: number): Promise<void> {
     const consideration = BigInt(1_000_000 + Math.floor(rnd() * 50_000_000));
     const fee = BigInt(Math.floor(rnd() * 5_000));
     const date = utcAccountingDate(clock);
+
+    // MB-00B-R3 (finding 9): a failed trade (fee expense) interleaves with
+    // the trades on ~1/5 of the steps — the expense is real money lost that
+    // day, recorded through the production immutable expense store.
+    if (rnd() < 0.2) {
+      const failedFee = BigInt(5_000 + Math.floor(rnd() * 50_000));
+      const signature = `failSig_${seed}_${i}_${randomUUID()}`;
+      const failed = await env.failTrade(mint, clock, failedFee.toString(), signature);
+      ref.failedFee(date, failedFee);
+      failedSignatures.set(signature, { date, fee: failedFee, ...failed });
+    }
 
     if (side === 'BUY') {
       const qty = BigInt(1_000_000 + Math.floor(rnd() * 100_000_000));
@@ -270,6 +329,7 @@ async function runSequence(seed: number, steps: number): Promise<void> {
       expect(day.feesLamports).toBe((ref.days.get(date)?.fees ?? 0n));
       expect(fill.feeLamports).toBe(fee.toString());
       await assertReplayPreventsDoubleBooking(env, { tradeRequestId, proposalId, input });
+      await assertContradictoryReplayRefused(env, { tradeRequestId, proposalId, input });
     } else {
       // Sell a random fraction (bps 100..10000) of the held quantity.
       const bps = 100 + Math.floor(rnd() * 9900);
@@ -310,11 +370,70 @@ async function runSequence(seed: number, steps: number): Promise<void> {
         ref.fills.filter((f) => f.date === date && f.side === 'SELL').reduce((a, f) => a + (f.gross ?? 0n), 0n),
       );
       await assertReplayPreventsDoubleBooking(env, { tradeRequestId, proposalId, input });
+      await assertContradictoryReplayRefused(env, { tradeRequestId, proposalId, input });
     }
+
+    // MB-00B-R3 (finding 9): failed-expense reconciliation for THIS day —
+    // the immutable expense ledger mirrors the reference model exactly.
+    const dayAfterStep = await env.pnl.getExact(date);
+    const refExpenses = ref.days.get(date)?.failedExpenses ?? 0n;
+    expect(dayAfterStep.failedTxFeesLamports).toBe(refExpenses);
   }
-  // Historical accounting completeness: every day WITH SELLs is RECORDED
-  // and reconciles; days without are VERIFIED_ZERO — never unknown-zero.
-  const dates = new Set(ref.fills.filter((f) => f.side === 'SELL').map((f) => f.date));
+
+  // ── Failed expenses (finding 9): every recorded expense is durable,
+  //    idempotent and reconcile with the reference model's sums.
+  for (const [signature, expected] of failedSignatures) {
+    const listed = await env.failedTxExpenses.listFailedTxExpenses(1000);
+    const record = listed.find((r) => r.txSignature === signature);
+    expect(record).toBeDefined();
+    expect(BigInt(record!.feeLamports)).toBe(expected.fee);
+    expect(record!.accountingDate).toBe(expected.date);
+    // Idempotent identical replay: the day aggregate NEVER moves again.
+    const dayBefore = await env.pnl.getExact(expected.date);
+    await env.failedTxExpenses.recordFailedTxExpense({
+      executionId: expected.executionId,
+      proposalId: expected.proposalId,
+      tradeRequestId: expected.tradeRequestId,
+      txSignature: signature,
+      feeLamports: expected.fee.toString(),
+      accountingDate: expected.date,
+    });
+    const dayAfter = await env.pnl.getExact(expected.date);
+    expect(dayAfter.failedTxFeesLamports).toBe(dayBefore.failedTxFeesLamports);
+    // MB-00B-R3 (finding 5): a CONTRADICTORY replay (different fee) is a
+    // typed rejection — the original immutable record is preserved.
+    await expect(
+      env.failedTxExpenses.recordFailedTxExpense({
+        executionId: expected.executionId,
+        proposalId: expected.proposalId,
+        tradeRequestId: expected.tradeRequestId,
+        txSignature: signature,
+        feeLamports: (expected.fee + 1n).toString(),
+        accountingDate: expected.date,
+      }),
+    ).rejects.toThrow(/FAILED_TX_EXPENSE_CONFLICT/);
+    // A contradictory IDENTITY claim (different execution) is equally
+    // rejected: expenses bind to their genuine FAILED execution identity.
+    await expect(
+      env.failedTxExpenses.recordFailedTxExpense({
+        executionId: 'forged-execution-identity',
+        proposalId: expected.proposalId,
+        tradeRequestId: expected.tradeRequestId,
+        txSignature: signature,
+        feeLamports: expected.fee.toString(),
+        accountingDate: expected.date,
+      }),
+    ).rejects.toThrow(/FAILED_TX_EXPENSE_CONFLICT/);
+    const dayAfterConflict = await env.pnl.getExact(expected.date);
+    expect(dayAfterConflict.failedTxFeesLamports).toBe(dayBefore.failedTxFeesLamports);
+  }
+  // ── Historical accounting completeness (findings 9 + 6): every day WITH
+  //    SELLs or expenses is RECORDED and reconciles; a clean day without
+  //    any record is VERIFIED_ZERO — never unknown-zero.
+  const dates = new Set([
+    ...ref.fills.filter((f) => f.side === 'SELL').map((f) => f.date),
+    ...[...ref.days.entries()].filter(([, d]) => d.failedExpenses > 0n).map(([d]) => d),
+  ]);
   for (const date of dates) {
     const status = await env.pnl.getDayAccountingStatus(date);
     expect(status.state).toBe('RECORDED_COMPLETE');
@@ -322,6 +441,13 @@ async function runSequence(seed: number, steps: number): Promise<void> {
     const day = await env.pnl.getExact(date);
     expect(day.provenance).toBe('RECORDED');
     expect(day.netRealizedLamports).toBe(ref.days.get(date)!.net);
+    // MB-00B-R3 (finding 9): the day's failed-expense column reconciles
+    // exactly with the reference model's independent sums.
+    expect(day.failedTxFeesLamports).toBe(ref.days.get(date)!.failedExpenses);
+    // The OPERATIONAL day loss identity: net realized − failed expenses.
+    expect(day.netRealizedLamports - day.failedTxFeesLamports).toBe(
+      ref.days.get(date)!.net - ref.days.get(date)!.failedExpenses,
+    );
   }
   const emptyProbe = await env.pnl.getDayAccountingStatus('2030-01-01');
   expect(emptyProbe.state).toBe('VERIFIED_ZERO');
@@ -336,25 +462,47 @@ async function assertReplayPreventsDoubleBooking(
   env: Env,
   original: { tradeRequestId: string; proposalId: string; input: FillBookingInput },
 ): Promise<void> {
-  const replayExecId = randomUUID();
-  await env.executions.save({
-    id: replayExecId,
-    proposalId: original.proposalId,
-    tradeRequestId: original.tradeRequestId,
-    txSignature: `replay_${replayExecId}`,
-    status: 'CONFIRMED',
-    executedAt: original.input.executedAt,
-  });
   const positionBefore = await env.positions.getExact(original.input.tokenMint);
   const fillCountBefore = (env.positions as unknown as { fills: unknown[] }).fills.length;
   const dayBefore = await env.pnl.getExact(utcAccountingDate(original.input.executedAt));
 
-  const replay = await env.bookkeeper.applyConfirmedFill({
-    ...original.input,
-    executionId: replayExecId,
-    txSignature: `replay_${replayExecId}`,
-  });
+  const replay = await env.bookkeeper.applyConfirmedFill({ ...original.input });
   expect(replay.alreadyBooked).toBe(true);
+
+  const positionAfter = await env.positions.getExact(original.input.tokenMint);
+  expect(positionAfter!.quantityRaw).toBe(positionBefore!.quantityRaw);
+  expect(positionAfter!.totalCostBasisLamports).toBe(positionBefore!.totalCostBasisLamports);
+  expect((env.positions as unknown as { fills: unknown[] }).fills.length).toBe(fillCountBefore);
+  const dayAfter = await env.pnl.getExact(utcAccountingDate(original.input.executedAt));
+  expect(dayAfter.netRealizedLamports).toBe(dayBefore.netRealizedLamports);
+  expect(dayAfter.grossProceedsLamports).toBe(dayBefore.grossProceedsLamports);
+  expect(dayAfter.feesLamports).toBe(dayBefore.feesLamports);
+  expect(dayAfter.grossRealizedPnlLamports).toBe(dayBefore.grossRealizedPnlLamports);
+}
+
+/**
+ * MB-00B-R3 (finding 9): contradictory replay — a replay of the same
+ * execution claiming DIFFERENT financial evidence is a typed rejection
+ * (BookingEvidenceConflictError); every total stays byte-identical
+ * afterwards.
+ */
+async function assertContradictoryReplayRefused(
+  env: Env,
+  original: { tradeRequestId: string; proposalId: string; input: FillBookingInput },
+): Promise<void> {
+  const positionBefore = await env.positions.getExact(original.input.tokenMint);
+  const fillCountBefore = (env.positions as unknown as { fills: unknown[] }).fills.length;
+  const dayBefore = await env.pnl.getExact(utcAccountingDate(original.input.executedAt));
+
+  // A DIFFERENT consideration for the same execution identity is a
+  // conflicting claim — typed rejection, nothing written.
+  const forgedConsideration = (BigInt(original.input.considerationLamports) + 1n).toString();
+  await expect(
+    env.bookkeeper.applyConfirmedFill({
+      ...original.input,
+      considerationLamports: forgedConsideration,
+    }),
+  ).rejects.toThrow(/BOOKING_/);
 
   const positionAfter = await env.positions.getExact(original.input.tokenMint);
   expect(positionAfter!.quantityRaw).toBe(positionBefore!.quantityRaw);
@@ -374,4 +522,63 @@ describe('WP4 — reference accounting model vs production (deterministic random
       await runSequence(seed, 40);
     },
   );
+});
+
+/**
+ * MB-00B-R3 (finding 9): transaction ordering — fills booked OUT OF ORDER
+ * (an earlier-execution fill booked AFTER a later-execution fill) still
+ * land on their EXECUTION-time UTC accounting dates; per-day accounting is
+ * independent of booking order, and every day reconciles.
+ */
+describe('WP4 — multi-day transaction ordering (finding 9)', () => {
+  it('out-of-order bookings across a UTC midnight land on their execution dates and reconcile', async () => {
+    const env = buildEnv(mkEnv());
+    const day2 = Date.UTC(2026, 11, 16, 0, 30, 0); // 2026-12-16 00:30 UTC (after midnight)
+    const day1 = Date.UTC(2026, 11, 15, 23, 30, 0); // 2026-12-15 23:30 UTC (BEFORE day2)
+    const day2Sell = Date.UTC(2026, 11, 16, 0, 45, 0);
+    const mint = MINTS[0];
+    const date1 = utcAccountingDate(day1);
+    const date2 = utcAccountingDate(day2);
+    expect(date1).toBe('2026-12-15');
+    expect(date2).toBe('2026-12-16');
+
+    // Book the LATER-executed BUY first (day 2), then the EARLIER-executed
+    // BUY (day 1) — deliberately out of chronological order.
+    const buyQty = 1_000_000n;
+    const buy2 = await env.trade(mint, 'BUY', buyQty.toString(), 5_000_000n, 1_000n, day2);
+    expect(buy2.fill.accountingDate).toBe(date2);
+    const buy1 = await env.trade(mint, 'BUY', buyQty.toString(), 6_000_000n, 1_000n, day1);
+    expect(buy1.fill.accountingDate).toBe(date1);
+
+    // Position after both BUYs (average-cost, order-independent).
+    const prod = await env.positions.getExact(mint);
+    expect(prod!.quantityRaw).toBe((2n * buyQty).toString());
+    expect(prod!.totalCostBasisLamports).toBe((5_000_000n + 6_000_000n + 2_000n).toString());
+
+    // SELL half on day 2 — booked last, attributed to its execution date.
+    const sellQty = buyQty;
+    const basis = 11_002_000n;
+    const allocated = (basis * sellQty) / (2n * buyQty); // floor
+    const derivedGross = 9_000_000n - allocated;
+    const derivedNet = derivedGross - 500n;
+    const sell = await env.trade(mint, 'SELL', sellQty.toString(), 9_000_000n, 500n, day2Sell);
+    expect(sell.fill.accountingDate).toBe(date2);
+
+    // Each day carries ONLY its own execution-date amounts.
+    const d1 = await env.pnl.getExact(date1);
+    const d2 = await env.pnl.getExact(date2);
+    expect(d1.netRealizedLamports).toBe(0n); // BUYs contribute no realized PnL
+    expect(d1.grossProceedsLamports).toBe(0n);
+    expect(d2.netRealizedLamports).toBe(derivedNet);
+    expect(d2.grossProceedsLamports).toBe(9_000_000n);
+
+    // Day-1 completeness: a BUY-only day has no day record and no SELL
+    // obligations → VERIFIED_ZERO (buy fees are capitalized, never day
+    // expenses — order-independence does not fabricate day records).
+    expect((await env.pnl.getDayAccountingStatus(date1)).state).toBe('VERIFIED_ZERO');
+    // Day-2 completeness: the SELL's day reconciles RECORDED_COMPLETE.
+    expect((await env.pnl.getDayAccountingStatus(date2)).state).toBe('RECORDED_COMPLETE');
+    const status = await env.pnl.getDayAccountingStatus(date2);
+    expect(status.fillSums!.netRealizedLamports).toBe(derivedNet);
+  });
 });

@@ -54,7 +54,7 @@ describeIf('E2E: pipeline + restart durability', () => {
         await pool.query(fs.readFileSync(path.join(dir, f), 'utf8'));
       }
       // Clean slate — order matters (FKs).
-      await pool.query('TRUNCATE position_fills, positions, executions, trade_proposals, signals, tokens RESTART IDENTITY CASCADE');
+      await pool.query('TRUNCATE failed_transaction_expenses, position_fills, positions, executions, trade_proposals, signals, tokens RESTART IDENTITY CASCADE');
       // portfolio_state is legacy (P0-4 moved live position state to `positions`).
       // Reset it anyway so any leftover consumers see a clean slate.
       await pool.query('UPDATE portfolio_state SET open_positions = 0');
