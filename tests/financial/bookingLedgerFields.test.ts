@@ -17,6 +17,11 @@ import { InMemoryPnlStore } from '../../src/state/dailyPnl';
  *            executed_at, which the previous revision retrieved without
  *            comparing) and distinguishes incomplete historical evidence
  *            from complete canonical evidence.
+ *   MB-00B-R3 (finding 8) — signature and execution-identity consistency:
+ *            the ledger fill's signature and execution reference are part
+ *            of the authoritative evidence a convergence replay must agree
+ *            with; a second execution row claiming the same trade request
+ *            with a DIFFERENT signature is a typed conflict.
  *   B-15   — network confirmation (proposal CONFIRMED) is distinct from
  *            financial completion (EXECUTED): the bookkeeper applies
  *            EXECUTED atomically with the financial mutation, and a
@@ -145,14 +150,40 @@ const T0 = Date.UTC(2026, 11, 15, 12, 0, 0);
 // ── B-03-R: every authoritative ledger field is compared ─────────────
 
 describe('B-03-R — the ledger convergence branch validates EVERY authoritative field', () => {
-  it('an identical LEDGER replay (same trade_request_id, unbooked execution row) converges idempotently', async () => {
+  it('an identical LEDGER replay (B-15 crash-window pre-state: fill written, booking stamp lost) converges idempotently', async () => {
     const env = mkEnv();
     const s = await env.seed('BUY', T0);
-    await env.book(s, { side: 'BUY', considerationLamports: '50000000', feeLamports: '5000', tokenQuantityRaw: '100000000', executedAt: T0 });
-    // A replay through a SECOND unbooked execution row (e.g. a legacy
-    // convergence claim) hits the LEDGER branch with byte-identical evidence.
-    const s2 = await env.seedExecutionFor(s);
-    const r = await env.book(s2, { side: 'BUY', considerationLamports: '50000000', feeLamports: '5000', tokenQuantityRaw: '100000000', executedAt: T0 });
+    // The production-faithful LEDGER convergence shape (MB-00B-R3 finding 8):
+    // the position_fills row EXISTS for this trade request, written by the
+    // canonical path with THIS execution row's own signature, while the
+    // execution row itself is unbooked (the B-15 crash window: fill
+    // inserted, booking stamp lost). A convergence replay of the SAME
+    // execution identity (same signature) hits the LEDGER branch with
+    // byte-identical evidence.
+    env.positions['fills'].push({
+      id: 'crash-window-fill',
+      positionId: 'p',
+      tradeRequestId: s.tradeRequestId,
+      side: 'BUY',
+      quantity: 100,
+      priceSol: 0.5,
+      totalSol: 50,
+      signature: `sig_${s.executionId}`,
+      executedAt: T0,
+      bookingProvenance: 'CANONICAL',
+      tokenMint: MINT,
+      quantityRaw: '100000000',
+      considerationLamports: '50000000',
+      feeLamports: '5000',
+      rentLamports: '0',
+      walletDeltaLamports: '-50005000',
+      otherFlowLamports: '0',
+      tokenDeltaRaw: '100000000',
+      tokenDecimals: DECIMALS,
+      executionId: s.executionId,
+      accountingDate: '2026-12-15',
+    } as never);
+    const r = await env.book(s, { side: 'BUY', considerationLamports: '50000000', feeLamports: '5000', tokenQuantityRaw: '100000000', executedAt: T0 });
     expect(r.alreadyBooked).toBe(true);
     expect(r.evidence).toBe('LEDGER');
   });
@@ -218,11 +249,26 @@ describe('B-03-R — the ledger convergence branch validates EVERY authoritative
     ).rejects.toThrow(/canonicalCompleteness/);
   });
 
-  it('a LEGACY fill row (nullable historical evidence) still converges under the both-present policy', async () => {
+  it('a ledger fill whose signature differs from the replay claim is a typed conflict (finding 8)', async () => {
+    const env = mkEnv();
+    const s = await env.seed('BUY', T0);
+    await env.book(s, { side: 'BUY', considerationLamports: '50000000', feeLamports: '5000', tokenQuantityRaw: '100000000', executedAt: T0 });
+    // A SECOND execution row claiming the same trade request with a
+    // DIFFERENT on-chain signature is a conflicting claim — two different
+    // transactions cannot be the same fill (MB-00B-R3 finding 8).
+    const s2 = await env.seedExecutionFor(s);
+    await expect(
+      env.book(s2, { side: 'BUY', considerationLamports: '50000000', feeLamports: '5000', tokenQuantityRaw: '100000000', executedAt: T0 }),
+    ).rejects.toThrow(/txSignature/);
+  });
+
+  it('a LEGACY fill row (nullable historical evidence, same signature) still converges under the both-present policy', async () => {
     const env = mkEnv();
     const s = await env.seed('BUY', T0);
     // Simulate a LEGACY ledger row: booked outside the canonical contract,
-    // exact columns absent, provenance LEGACY.
+    // exact columns absent, provenance LEGACY — carrying the SAME on-chain
+    // signature as the execution row (the same landed transaction; a
+    // different signature would be a conflicting claim, finding 8).
     env.positions['fills'].push({
       id: 'legacy',
       positionId: 'p',
@@ -231,7 +277,7 @@ describe('B-03-R — the ledger convergence branch validates EVERY authoritative
       quantity: 100,
       priceSol: 0.5,
       totalSol: 50,
-      signature: 'legacy-sig',
+      signature: `sig_${s.executionId}`,
       executedAt: T0,
       bookingProvenance: 'LEGACY',
     } as never);
