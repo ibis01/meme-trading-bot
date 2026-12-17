@@ -20,6 +20,13 @@
  *     aggregate and is idempotent by signature;
  *   - B-15: the proposal is EXECUTED only when the booking commits, and a
  *     non-bookable proposal refuses before any mutation.
+ *   - MB-00B-R3: migration 020 — expense identity foreign keys (23503 on
+ *     orphan identities), the verified_at ⇔ accounting_date_uncertain
+ *     complement invariant, one canonical ledger row per trade request,
+ *     the grandfathered/canonical execution distinction with the
+ *     forward-binding BOOKED-evidence trigger, fresh + upgrade + double
+ *     replay migration paths, and day obligations in the completeness
+ *     probe (open/quarantined/missing-expense obligations).
  *
  * Run with: npm run test:integration (requires INTEGRATION=1).
  */
@@ -301,10 +308,21 @@ describeIf('MB-00B-R2 acceptance closure (real PostgreSQL)', () => {
     });
 
     it('the failed-transaction expense ledger is APPEND-ONLY at the database boundary', async () => {
+      // MB-00B-R3 (migration 020 FK contract): the fixture binds the expense
+      // to a GENUINE FAILED execution (production-faithful identity).
+      const proposalId = randomUUID();
+      const tradeRequestId = `tr:${proposalId}`;
+      await proposals.save(mkProposal(proposalId, tradeRequestId, 'BUY'));
+      const boundExecutionId = randomUUID();
+      await pool.query(
+        `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, executed_at)
+         VALUES ($1, $2, $3, 'ExpSig111111111111111111111111111111111111111111', 'FAILED', NOW())`,
+        [boundExecutionId, proposalId, tradeRequestId],
+      );
       const rec: FailedTxExpenseRecord = {
-        executionId: randomUUID(),
-        proposalId: randomUUID(),
-        tradeRequestId: 'tr-exp',
+        executionId: boundExecutionId,
+        proposalId,
+        tradeRequestId,
         txSignature: 'ExpSig111111111111111111111111111111111111111111',
         feeLamports: '5000',
         verifiedAtMs: Date.now(),
@@ -322,7 +340,7 @@ describeIf('MB-00B-R2 acceptance closure (real PostgreSQL)', () => {
         pool.query(
           `INSERT INTO failed_transaction_expenses (execution_id, tx_signature, fee_lamports, accounting_date)
            VALUES ($1, 'NegFee1111111111111111111111111111111111111111111', -5, CURRENT_DATE)`,
-          [randomUUID()],
+          [boundExecutionId],
         ),
       ).rejects.toMatchObject({ code: '23514' });
     });
@@ -472,9 +490,14 @@ describeIf('MB-00B-R2 acceptance closure (real PostgreSQL)', () => {
 
     it('the migrations one-time backfill stamps already-booked rows without verified time (upgrade path)', async () => {
       // Simulate an R1-era row: booked, no verified time, flag FALSE.
+      // MB-00B-R3 (migration 020): such a row is the GRANDFATHERED historical
+      // shape — the direct BOOKED stamp must carry the grandfathered
+      // classification (a NON-grandfathered BOOKED write without complete
+      // canonical evidence is refused by the forward-binding trigger, which
+      // the migration-020 suite asserts separately).
       const s = await seed('SELL', Date.UTC(2026, 11, 15, 12, 0, 0));
       await pool.query(
-        `UPDATE executions SET booked_at = NOW(), booking_state = 'BOOKED', accounting_date_uncertain = FALSE WHERE id = $1`,
+        `UPDATE executions SET booked_at = NOW(), booking_state = 'BOOKED', canonical_evidence_grandfathered = TRUE, accounting_date_uncertain = FALSE WHERE id = $1`,
         [s.executionId],
       );
       // Replay migration 019 upgrade semantics: reset its marker, re-apply.
@@ -527,13 +550,28 @@ describeIf('MB-00B-R2 acceptance closure (real PostgreSQL)', () => {
 
     it('a failed-tx expense reconciles into the day (B-14) and the probe stays complete', async () => {
       const date = '2026-12-15';
+      // MB-00B-R3 (migration 020 FK contract): the expense binds to a GENUINE
+      // FAILED execution identity — the fixture seeds the real execution row
+      // (production-faithful; an expense for a non-existent execution is
+      // refused at the database boundary with 23503, asserted separately).
+      const proposalId = randomUUID();
+      const tradeRequestId = `tr:${proposalId}`;
+      await proposals.save(mkProposal(proposalId, tradeRequestId, 'BUY'));
+      const executionId = randomUUID();
+      const signature = 'ExpSig111111111111111111111111111111111111111111';
+      await pool.query(
+        `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, executed_at)
+         VALUES ($1, $2, $3, $4, 'FAILED', to_timestamp($5/1000.0))`,
+        [executionId, proposalId, tradeRequestId, signature, Date.UTC(2026, 11, 15, 11, 59, 0)],
+      );
+      const verifiedAt = Date.UTC(2026, 11, 15, 12, 0, 0);
       await expenses.recordFailedTxExpense({
-        executionId: randomUUID(),
-        proposalId: randomUUID(),
-        tradeRequestId: 'tr-exp',
-        txSignature: 'ExpSig111111111111111111111111111111111111111111',
+        executionId,
+        proposalId,
+        tradeRequestId,
+        txSignature: signature,
         feeLamports: '5000',
-        verifiedAtMs: Date.UTC(2026, 11, 15, 12, 0, 0),
+        verifiedAtMs: verifiedAt,
         accountingDate: date,
       });
       const status = await pnl.getDayAccountingStatus(date);
@@ -542,17 +580,418 @@ describeIf('MB-00B-R2 acceptance closure (real PostgreSQL)', () => {
       const day = await pnl.getExact(date);
       expect(day.failedTxFeesLamports).toBe(5_000n);
       // Idempotent by signature — the day aggregate never double-counts.
+      // MB-00B-R3: an IDENTICAL replay (same immutable evidence) is a no-op.
       await expenses.recordFailedTxExpense({
-        executionId: randomUUID(),
-        proposalId: randomUUID(),
-        tradeRequestId: 'tr-exp',
-        txSignature: 'ExpSig111111111111111111111111111111111111111111',
+        executionId,
+        proposalId,
+        tradeRequestId,
+        txSignature: signature,
         feeLamports: '5000',
-        verifiedAtMs: Date.now(),
+        verifiedAtMs: verifiedAt,
         accountingDate: date,
       });
       const day2 = await pnl.getExact(date);
       expect(day2.failedTxFeesLamports).toBe(5_000n);
+    });
+  });
+
+  // ── MB-00B-R3: migration 020 — financial integrity at the DB boundary ──
+
+  describe('MB-00B-R3 — migration 020 (expense identity FKs, uncertainty flag, grandfathered/canonical distinction)', () => {
+    beforeEach(reset);
+
+    const seedFailedExecution = async (signature: string, executedAt = Date.UTC(2026, 11, 14, 12, 0, 0)) => {
+      const proposalId = randomUUID();
+      const tradeRequestId = `tr:${proposalId}`;
+      await proposals.save(mkProposal(proposalId, tradeRequestId, 'BUY'));
+      const executionId = randomUUID();
+      await pool.query(
+        `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, executed_at)
+         VALUES ($1, $2, $3, $4, 'FAILED', to_timestamp($5/1000.0))`,
+        [executionId, proposalId, tradeRequestId, signature, executedAt],
+      );
+      return { proposalId, tradeRequestId, executionId };
+    };
+
+    it('an expense for a NON-EXISTENT execution is refused (foreign key, 23503)', async () => {
+      const { proposalId, tradeRequestId } = await seedFailedExecution('FkOrphanSig1111111111111111111111111111111111');
+      await expect(
+        expenses.recordFailedTxExpense({
+          executionId: randomUUID(), // orphan — no such execution row
+          proposalId,
+          tradeRequestId,
+          txSignature: 'OrphanExecSig111111111111111111111111111111111',
+          feeLamports: '5000',
+          verifiedAtMs: Date.now(),
+          accountingDate: '2026-12-15',
+        }),
+      ).rejects.toMatchObject({ code: '23503' });
+    });
+
+    it('an expense with a NON-EXISTENT proposal identity is refused (foreign key, 23503)', async () => {
+      const { executionId, tradeRequestId } = await seedFailedExecution('FkOrphanPropSig11111111111111111111111111111111');
+      await expect(
+        expenses.recordFailedTxExpense({
+          executionId,
+          proposalId: randomUUID(), // orphan — no such proposal row
+          tradeRequestId,
+          txSignature: 'OrphanPropSig111111111111111111111111111111111',
+          feeLamports: '5000',
+          verifiedAtMs: Date.now(),
+          accountingDate: '2026-12-15',
+        }),
+      ).rejects.toMatchObject({ code: '23503' });
+    });
+
+    it('verified_at and accounting_date_uncertain are EXACT complements at the database boundary', async () => {
+      const { proposalId, tradeRequestId, executionId } = await seedFailedExecution(
+        'UncertSig11111111111111111111111111111111111111',
+      );
+      // (a) a chain-verified failure time → the flag is FALSE.
+      await expenses.recordFailedTxExpense({
+        executionId,
+        proposalId,
+        tradeRequestId,
+        txSignature: 'UncertSig11111111111111111111111111111111111111',
+        feeLamports: '5000',
+        verifiedAtMs: Date.UTC(2026, 11, 14, 12, 0, 0),
+        accountingDate: '2026-12-14',
+      });
+      const verified = (
+        await pool.query(
+          `SELECT verified_at, accounting_date_uncertain FROM failed_transaction_expenses WHERE tx_signature = 'UncertSig11111111111111111111111111111111111111'`,
+        )
+      ).rows[0];
+      expect(verified.accounting_date_uncertain).toBe(false);
+      expect(verified.verified_at).not.toBeNull();
+      // (b) NO chain-verified failure time → the uncertainty flag is TRUE and
+      // verified_at stays NULL (uncertainty persisted, never fabricated).
+      const { proposalId: p2, tradeRequestId: tr2, executionId: e2 } = await seedFailedExecution(
+        'UncertSig22222222222222222222222222222222222222',
+      );
+      await expenses.recordFailedTxExpense({
+        executionId: e2,
+        proposalId: p2,
+        tradeRequestId: tr2,
+        txSignature: 'UncertSig22222222222222222222222222222222222222',
+        feeLamports: '7000',
+        accountingDate: '2026-12-14',
+      });
+      const uncertain = (
+        await pool.query(
+          `SELECT verified_at, accounting_date_uncertain FROM failed_transaction_expenses WHERE tx_signature = 'UncertSig22222222222222222222222222222222222222'`,
+        )
+      ).rows[0];
+      expect(uncertain.accounting_date_uncertain).toBe(true);
+      expect(uncertain.verified_at).toBeNull();
+      // (c) a DIRECT SQL write claiming verified_at WITH the uncertainty flag
+      // is refused (the invariant binds at the database boundary).
+      await expect(
+        pool.query(
+          `INSERT INTO failed_transaction_expenses
+             (execution_id, proposal_id, trade_request_id, tx_signature, fee_lamports, verified_at, accounting_date, accounting_date_uncertain)
+           VALUES ($1, $2, $3, 'UncertSig33333333333333333333333333333333333333', 1, NOW(), CURRENT_DATE, TRUE)`,
+          [executionId, proposalId, tradeRequestId],
+        ),
+      ).rejects.toMatchObject({ code: '23514' });
+    });
+
+    it('a second CANONICAL ledger row for one trade request is refused (unique canonical fill, 23505)', async () => {
+      const bookkeeper = new PostgresFillBookkeeper(pool);
+      const t = Date.UTC(2026, 11, 15, 12, 0, 0);
+      const s = await seed('BUY', t);
+      await bookkeeper.applyConfirmedFill(bookingFor(s, { side: 'BUY', considerationLamports: '50000000', feeLamports: '5000', tokenQuantityRaw: '100000000', executedAt: t }));
+      // A DIFFERENT execution row claiming the SAME trade request tries to
+      // book a second CANONICAL ledger row — ambiguous double-booked
+      // evidence is refused at the database boundary (migration 020 partial
+      // unique index; the app-level duplicateLedgerRows refusal is its twin).
+      const second = await seedSecondExecution(s, t);
+      const pos = (
+        await pool.query(`SELECT id FROM positions WHERE token_mint = $1`, [MINT])
+      ).rows[0];
+      await expect(
+        pool.query(
+          `INSERT INTO position_fills
+             (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature,
+              execution_id, token_mint, token_decimals, quantity_raw,
+              consideration_lamports, fee_lamports, rent_lamports,
+              wallet_delta_lamports, other_flow_lamports, token_delta_raw,
+              booking_provenance, accounting_date, executed_at)
+           VALUES ($1, $2, 'BUY', 100, 0.5, 50, $3, $4, '${MINT}', 6, '100',
+                   50, 5, 0, -55, 0, '100', 'CANONICAL', to_date($5, 'YYYY-MM-DD'), to_timestamp($6/1000.0))`,
+          [pos.id, s.tradeRequestId, `sig_${second.executionId}`, second.executionId, '2026-12-15', t],
+        ),
+      ).rejects.toMatchObject({ code: '23505' });
+    });
+
+    it('migration 020 objects exist after the fresh full-migration path', async () => {
+      const objects = await pool.query(
+        `SELECT 1 FROM pg_constraint WHERE conname = 'failed_expenses_execution_fk'
+         UNION ALL
+         SELECT 1 FROM pg_constraint WHERE conname = 'failed_expenses_uncertainty_binding_check'
+         UNION ALL
+         SELECT 1 FROM pg_proc WHERE proname = 'enforce_canonical_booking_evidence'
+         UNION ALL
+         SELECT 1 FROM pg_indexes WHERE indexname = 'idx_position_fills_canonical_trade_request'
+         UNION ALL
+         SELECT 1 FROM information_schema.columns WHERE table_name = 'executions' AND column_name = 'canonical_evidence_grandfathered'
+         UNION ALL
+         SELECT 1 FROM information_schema.columns WHERE table_name = 'failed_transaction_expenses' AND column_name = 'accounting_date_uncertain'`,
+      );
+      expect(objects.rowCount).toBe(6);
+    });
+  });
+
+  // ── MB-00B-R3: migration 020 upgrade path + replay safety (scratch DB) ──
+
+  describe('MB-00B-R3 — migration 020 upgrade from the accepted R2 state + double replay', () => {
+    let scratchPool: Pool | null = null;
+    let scratchDbName: string | null = null;
+
+    const makeScratch = async (): Promise<Pool> => {
+      const name = `mb00b_r3_upgrade_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const admin = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, '/postgres') });
+      await admin.query(`CREATE DATABASE ${name}`);
+      await admin.end();
+      const p = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, `/${name}`) });
+      scratchPool = p;
+      scratchDbName = name;
+      return p;
+    };
+
+    const dropScratch = async (name: string): Promise<void> => {
+      const admin = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, '/postgres') });
+      await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+      await admin.end();
+    };
+
+    afterEach(async () => {
+      if (scratchPool) {
+        try { await scratchPool.end(); } catch { /* already closed */ }
+        scratchPool = null;
+      }
+      if (scratchDbName) {
+        await dropScratch(scratchDbName);
+        scratchDbName = null;
+      }
+    });
+
+    it('upgrade 001→019 → grandfathered rows stamped once → 020 binds new writes; full-migration replays stay inert', async () => {
+      const p = await makeScratch();
+      // 1. Upgrade shape: the accepted R2 state (001 → 019) on an empty DB.
+      await applyMigrations(p, ALL_FILES.filter((f) => f < '020'));
+      const scratchProposals = new PostgresProposalStore(p);
+      // The token row must exist before proposals reference it (FK).
+      await p.query(`INSERT INTO tokens (mint) VALUES ($1) ON CONFLICT DO NOTHING`, [MINT]);
+      // 2. Seed the pre-020 world: a historical BOOKED row WITHOUT canonical
+      //    evidence (the shape migration 016 legitimately classified), a
+      //    canonically-booked row WITH complete evidence, and an expense row
+      //    written by the R2 store (verified_at always present then).
+      const histProposal = mkProposal(randomUUID(), 'tr-hist', 'BUY');
+      await scratchProposals.save(histProposal);
+      const histExecution = randomUUID();
+      await p.query(
+        `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, executed_at, booked_at, booking_state)
+         VALUES ($1, $2, 'tr-hist', 'sig-hist', 'CONFIRMED', NOW(), NOW(), 'BOOKED')`,
+        [histExecution, histProposal.id],
+      );
+      const canonicalProposal = mkProposal(randomUUID(), 'tr-canonical', 'BUY');
+      await scratchProposals.save(canonicalProposal);
+      const canonicalExecution = randomUUID();
+      await p.query(
+        `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, executed_at, booked_at, booking_state,
+            fill_side, filled_token_amount_raw, filled_lamports, fee_lamports, token_decimals,
+            consideration_lamports, rent_lamports, wallet_delta_lamports, other_flow_lamports, token_delta_raw)
+         VALUES ($1, $2, 'tr-canonical', 'sig-canonical', 'CONFIRMED', NOW(), NOW(), 'BOOKED',
+            'BUY', '100', '50000000', '5000', 6, '50000000', '0', '-50005000', '0', '100')`,
+        [canonicalExecution, canonicalProposal.id],
+      );
+      const expenseId = randomUUID();
+      await p.query(
+        `INSERT INTO failed_transaction_expenses (id, execution_id, proposal_id, trade_request_id, tx_signature, fee_lamports, verified_at, accounting_date)
+         VALUES ($1, $2, $3, 'tr-exp-hist', 'sig-expense', 5000, NOW(), CURRENT_DATE)`,
+        [expenseId, canonicalExecution, canonicalProposal.id],
+      );
+      // 3. Apply migration 020 (the upgrade step).
+      await applyMigrations(p, ALL_FILES.filter((f) => f >= '020'));
+      // 4. The grandfathered backfill: the evidence-less BOOKED row is
+      //    explicitly GRANDFATHERED; the complete canonical row stays FALSE;
+      //    the marker exists exactly once.
+      const hist = (await p.query(`SELECT canonical_evidence_grandfathered FROM executions WHERE id = $1`, [histExecution])).rows[0];
+      const canonical = (await p.query(`SELECT canonical_evidence_grandfathered FROM executions WHERE id = $1`, [canonicalExecution])).rows[0];
+      expect(hist.canonical_evidence_grandfathered).toBe(true);
+      expect(canonical.canonical_evidence_grandfathered).toBe(false);
+      const marker = await p.query(`SELECT count(*)::int AS n FROM mb00a_migration_ledger WHERE id = '020_mb00b_r3_financial_integrity'`);
+      expect(marker.rows[0].n).toBe(1);
+      // 5. New CANONICAL bookings need complete evidence; GRANDFATHERED rows
+      //    keep receiving converging evidence (COALESCE) — both at the DB
+      //    boundary.
+      const newProposal = mkProposal(randomUUID(), 'tr-new', 'BUY');
+      await scratchProposals.save(newProposal);
+      const newExecution = randomUUID();
+      await expect(
+        p.query(
+          `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, executed_at, booked_at, booking_state, fill_side)
+           VALUES ($1, $2, 'tr-new', 'sig-new', 'CONFIRMED', NOW(), NOW(), 'BOOKED', 'BUY')`,
+          [newExecution, newProposal.id],
+        ),
+      ).rejects.toMatchObject({ code: '23514' }); // incomplete canonical booking — forward-binding trigger
+      // A grandfathered row may receive converging evidence (COALESCE — the
+      // historical record is completed from verified ledger evidence, never
+      // fabricated).
+      await p.query(
+        `UPDATE executions SET fill_side = 'BUY', filled_token_amount_raw = '100',
+           filled_lamports = '50000000', fee_lamports = '5000', token_decimals = 6,
+           consideration_lamports = '50000000', rent_lamports = '0',
+           wallet_delta_lamports = '-50005000', other_flow_lamports = '0',
+           token_delta_raw = '100'
+         WHERE id = $1`,
+        [histExecution],
+      );
+      // 6. FULL migration replay TWICE — every one-time stamp stays inert and
+      //    the replayed runner never rewrites history (A-01 contract).
+      const stateBefore = (await p.query(
+        `SELECT id, booking_state, canonical_evidence_grandfathered, booked_at FROM executions ORDER BY id`,
+      )).rows;
+      await applyMigrations(p, ALL_FILES);
+      await applyMigrations(p, ALL_FILES);
+      const stateAfter = (await p.query(
+        `SELECT id, booking_state, canonical_evidence_grandfathered, booked_at FROM executions ORDER BY id`,
+      )).rows;
+      expect(stateAfter).toEqual(stateBefore);
+      const markerAfter = await p.query(`SELECT count(*)::int AS n FROM mb00a_migration_ledger WHERE id = '020_mb00b_r3_financial_integrity'`);
+      expect(markerAfter.rows[0].n).toBe(1);
+      await p.end();
+      scratchPool = null;
+      await dropScratch(scratchDbName!);
+      scratchDbName = null;
+    });
+  });
+
+  // ── MB-00B-R3: the completeness probe counts day obligations (PG) ──────
+
+  describe('MB-00B-R3 — day obligations in the completeness probe (finding 6, Postgres)', () => {
+    beforeEach(reset);
+
+    it('a day with an OPEN obligation (SUBMITTED outcome) is never VERIFIED_ZERO', async () => {
+      const date = '2026-12-15';
+      const proposalId = randomUUID();
+      const tradeRequestId = `tr:${proposalId}`;
+      await proposals.save(mkProposal(proposalId, tradeRequestId, 'BUY'));
+      await pool.query(
+        `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, executed_at)
+         VALUES ($1, $2, $3, 'sig-open', 'SUBMITTED', to_timestamp($4/1000.0))`,
+        [randomUUID(), proposalId, tradeRequestId, Date.UTC(2026, 11, 15, 12, 0, 0)],
+      );
+      const status = await pnl.getDayAccountingStatus(date);
+      expect(status.state).toBe('INCOMPLETE'); // NOT VERIFIED_ZERO — an open obligation could belong to the day
+      expect(status.provenance).toBe('NO_RECORD');
+    });
+
+    it('a day with a QUARANTINED financial event is UNKNOWN', async () => {
+      const date = '2026-12-15';
+      const proposalId = randomUUID();
+      const tradeRequestId = `tr:${proposalId}`;
+      await proposals.save(mkProposal(proposalId, tradeRequestId, 'BUY'));
+      await pool.query(
+        `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, executed_at, booking_state)
+         VALUES ($1, $2, $3, 'sig-quarantine', 'CONFIRMED', to_timestamp($4/1000.0), 'UNKNOWN')`,
+        [randomUUID(), proposalId, tradeRequestId, Date.UTC(2026, 11, 15, 12, 0, 0)],
+      );
+      const status = await pnl.getDayAccountingStatus(date);
+      expect(status.state).toBe('UNKNOWN');
+    });
+
+    it('a landed-FAILED execution with NO expense record makes the day INCOMPLETE; recording the expense completes it', async () => {
+      const date = '2026-12-15';
+      const proposalId = randomUUID();
+      const tradeRequestId = `tr:${proposalId}`;
+      await proposals.save(mkProposal(proposalId, tradeRequestId, 'BUY'));
+      const executionId = randomUUID();
+      const signature = 'MissingExpSig111111111111111111111111111111111';
+      await pool.query(
+        `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, executed_at)
+         VALUES ($1, $2, $3, $4, 'FAILED', to_timestamp($5/1000.0))`,
+        [executionId, proposalId, tradeRequestId, signature, Date.UTC(2026, 11, 15, 12, 0, 0)],
+      );
+      let status = await pnl.getDayAccountingStatus(date);
+      expect(status.state).toBe('INCOMPLETE'); // missing known fee obligation
+      // The expense is recorded (bound to the genuine FAILED identity) —
+      // the day's obligation is discharged.
+      await expenses.recordFailedTxExpense({
+        executionId,
+        proposalId,
+        tradeRequestId,
+        txSignature: signature,
+        feeLamports: '5000',
+        verifiedAtMs: Date.UTC(2026, 11, 15, 12, 30, 0),
+        accountingDate: date,
+      });
+      status = await pnl.getDayAccountingStatus(date);
+      expect(status.state).toBe('RECORDED_COMPLETE'); // recorded + reconciled, no open obligation
+      expect(status.fillSums?.failedTxFeesLamports).toBe(5_000n);
+    });
+
+    it('a paper-simulation FAILED execution carries NO expense obligation', async () => {
+      const date = '2026-12-15';
+      const proposalId = randomUUID();
+      const tradeRequestId = `tr:${proposalId}`;
+      await proposals.save(mkProposal(proposalId, tradeRequestId, 'BUY'));
+      await pool.query(
+        `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, executed_at)
+         VALUES ($1, $2, $3, $4, 'FAILED', to_timestamp($5/1000.0))`,
+        [randomUUID(), proposalId, tradeRequestId, 'paper_fail_sim', Date.UTC(2026, 11, 15, 12, 0, 0)],
+      );
+      const status = await pnl.getDayAccountingStatus(date);
+      expect(status.state).toBe('VERIFIED_ZERO'); // simulation failures never landed on chain — no fee, no obligation
+    });
+
+    it('a RECORDED day with an open obligation is INCOMPLETE until the obligation resolves', async () => {
+      const date = '2026-12-15';
+      const bookkeeper = new PostgresFillBookkeeper(pool);
+      const t = Date.UTC(2026, 11, 15, 12, 0, 0);
+      const s = await seed('BUY', t);
+      const s2 = await seed('SELL', t + 60_000);
+      await bookkeeper.applyConfirmedFill(bookingFor(s, { side: 'BUY', considerationLamports: '50000000', feeLamports: '5000', tokenQuantityRaw: '100000000', executedAt: t }));
+      await bookkeeper.applyConfirmedFill(bookingFor(s2, { side: 'SELL', considerationLamports: '42000000', feeLamports: '5000', tokenQuantityRaw: '60000000', executedAt: t + 60_000 }));
+      expect((await pnl.getDayAccountingStatus(date)).state).toBe('RECORDED_COMPLETE');
+      // An open obligation appears (a new SUBMITTED outcome later in the day).
+      const proposalId = randomUUID();
+      const tradeRequestId = `tr:${proposalId}`;
+      await proposals.save(mkProposal(proposalId, tradeRequestId, 'BUY'));
+      const execId = randomUUID();
+      await pool.query(
+        `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, executed_at)
+         VALUES ($1, $2, $3, 'sig-later-open', 'SUBMITTED', to_timestamp($4/1000.0))`,
+        [execId, proposalId, tradeRequestId, t + 120_000],
+      );
+      expect((await pnl.getDayAccountingStatus(date)).state).toBe('INCOMPLETE');
+      // The obligation resolves: the execution is CONFIRMED and canonically
+      // booked (complete evidence) — no longer an open obligation.
+      await pool.query(
+        `UPDATE executions SET status = 'CONFIRMED', booked_at = to_timestamp($2/1000.0), booking_state = 'BOOKED',
+           fill_side = 'BUY', filled_token_amount_raw = '100', filled_lamports = '50000000',
+           fee_lamports = '5000', token_decimals = 6, consideration_lamports = '50000000',
+           rent_lamports = '0', wallet_delta_lamports = '-50005000', other_flow_lamports = '0',
+           token_delta_raw = '100'
+         WHERE id = $1`,
+        [execId, t + 180_000],
+      );
+      expect((await pnl.getDayAccountingStatus(date)).state).toBe('RECORDED_COMPLETE'); // obligation discharged; the day row reconciles with its fills
+    });
+
+    it('obligations submitted AFTER the probed day do not contaminate it', async () => {
+      const date = '2026-12-15';
+      const proposalId = randomUUID();
+      const tradeRequestId = `tr:${proposalId}`;
+      await proposals.save(mkProposal(proposalId, tradeRequestId, 'BUY'));
+      await pool.query(
+        `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, executed_at)
+         VALUES ($1, $2, $3, 'sig-next-day', 'SUBMITTED', to_timestamp($4/1000.0))`,
+        [randomUUID(), proposalId, tradeRequestId, Date.UTC(2026, 11, 16, 0, 0, 0)], // 2026-12-16 — AFTER the probed day
+      );
+      const status = await pnl.getDayAccountingStatus(date);
+      expect(status.state).toBe('VERIFIED_ZERO'); // submission-date scoping: cannot belong to 2026-12-15
     });
   });
 
