@@ -60,6 +60,43 @@
  *   restored as a structural integrity check. Unsupported attribution
  *   returns a typed unresolved result and never mutates accounting state.
  *
+ * ── MB-00B-R3 corrections (independent acceptance corrections) ───────────
+ *
+ * FINDING 1 — PER-ACCOUNT token validation across BOTH boundaries. The
+ *   R2 shape summed (mint, owner) amounts PER BOUNDARY (Σpost − Σpre), so
+ *   a pre list showing one wallet account with 10 units and a post list
+ *   showing a DIFFERENT wallet account with 1,010 units — neither created
+ *   nor closed in the transaction — derived a false +1,000 acquisition
+ *   from incomplete pre-transaction metadata. The delta is now computed
+ *   PER TOKEN ACCOUNT (resolved through its account index against the
+ *   effective key list, consistent across both boundaries): every account
+ *   observed on only one boundary without affirmative lifecycle evidence
+ *   (a verified creation instruction pre-side, a verified parsed
+ *   closeAccount post-side) is a typed refusal — never a zero, never a
+ *   sum. Ownership, mint and decimals must agree for the same account
+ *   across both boundaries; conflicts (including a different account
+ *   index for the same address) are malformed evidence.
+ *
+ * FINDING 2 — consideration is bound to VERIFIED SWAP-ROUTE evidence.
+ *   An arbitrary program reference is INSUFFICIENT: a non-system program
+ *   invocation qualifies as swap-route evidence ONLY when it (or its CPI
+ *   subtree) references the traded mint's own token accounts — a program
+ *   that never touches the traded token cannot be the route that moved it.
+ *   Consideration transfers must additionally be route-bound: a parsed
+ *   System transfer counts as a trade leg only when it executes inside a
+ *   route invocation's CPI tree or its counterparty is referenced by one —
+ *   every other wallet-involved transfer is an attributed OTHER flow.
+ *   PRE-EXISTING wallet-owned wrapped-SOL accounts (native-mint token
+ *   accounts) are wallet-side principal storage: actual wrapped-SOL
+ *   principal movement is supported (top-ups are internal funding; route-
+ *   bound legs carry the full trade SOL), and principal committed from
+ *   pre-wrapped storage is attributed as an explicit other flow — never
+ *   silently absorbed. The refundable rent of a CLOSED account is its
+ *   balance at close (pre + net transfer flow) minus the inflows already
+ *   attributed through classified transfers — rent and principal never
+ *   merge, and a release never double-counts consideration that arrived
+ *   by transfer during the transaction.
+ *
  * ── Supported transaction structures (B-02-R documentation) ──────────────
  *
  * The derivation accepts jsonParsed `getTransaction` responses in which
@@ -67,9 +104,9 @@
  * of exactly three evidence channels (outer OR inner instructions):
  *
  *   1. parsed System `transfer` instructions (verified source, destination
- *      and lamports) — the SOL leg of the trade (wallet-side ↔ swap
- *      accounts), attributed other flows (wallet ↔ non-trade peers) and
- *      swap plumbing;
+ *      and lamports) — the SOL leg of the trade (wallet-side ↔ route-
+ *      bound swap accounts), attributed other flows (wallet ↔ non-trade
+ *      peers) and swap plumbing;
  *   2. parsed System `createAccount`/`createAccountWithSeed` (verified
  *      funder and rent-exempt lamports) or ATA-program create instructions
  *      (verified payer) — account creation funding and its rent component;
@@ -80,19 +117,24 @@
  * funded account created and closed inside the transaction nets zero rent,
  * its principal flows are transfer-evidenced, and its rent component is
  * derived from the createAccount lamports — principal and rent never
- * merge. Versioned transactions are supported via meta.loadedAddresses
- * (merged in RPC order: static keys, writable, readonly). Any structure
- * that carries an unexplained lamport movement, an unparsable wallet-
- * involved transfer, or a trade SOL leg without transfer evidence is
- * rejected with a typed error before any accounting state can change.
+ * merge. A PRE-EXISTING wallet wrapped-SOL account is equally supported:
+ * top-ups are internal funding, route-bound legs carry the trade SOL, and
+ * the close releases only the account's rent (plus principal already
+ * attributed through classified transfers). Versioned transactions are
+ * supported via meta.loadedAddresses (merged in RPC order: static keys,
+ * writable, readonly). Any structure that carries an unexplained lamport
+ * movement, an unparsable wallet-involved transfer, or a trade SOL leg
+ * without route-bound transfer evidence is rejected with a typed error
+ * before any accounting state can change.
  *
- * Fee attribution (docs/audits/MB-00B §6, R2 §B-02-R):
+ * Fee attribution (docs/audits/MB-00B §6, R2 §B-02-R, R3 §finding 2):
  *   walletDelta   = postBalances[wallet] − preBalances[wallet]  (SIGNED,
  *                   includes the fee burn — it is real paid SOL)
  *   fee           = meta.fee (network + priority)
  *   rent          = wallet-attributed created − released rent (SIGNED)
- *   other         = attributed non-trade wallet SOL movements (SIGNED)
- *   consideration = INDEPENDENT transfer evidence (see above), then
+ *   other         = attributed non-trade wallet SOL movements (SIGNED),
+ *                   including pre-wrapped principal committed to the trade
+ *   consideration = INDEPENDENT route-bound transfer evidence, then
  *                   cross-checked against
  *   walletDelta   = (BUY ? −consideration : +consideration) − fee − rent + other
  */
@@ -176,8 +218,12 @@ export interface DerivableTransaction {
     postBalances?: number[];
     preTokenBalances?: TokenBalance[];
     postTokenBalances?: TokenBalance[];
-    /** Inner instructions (CPIs) — jsonParsed parses System transfers inside them too. */
-    innerInstructions?: Array<{ instructions?: DerivableInstruction[] }>;
+    /**
+     * Inner instructions (CPIs) — jsonParsed parses System transfers inside
+     * them too. `index` is the OUTER instruction the bundle belongs to; the
+     * CPI-containment evidence (R3 finding 2) relies on it when present.
+     */
+    innerInstructions?: Array<{ index?: number; instructions?: DerivableInstruction[] }>;
     /** ALT-loaded addresses for versioned transactions (writable then readonly). */
     loadedAddresses?: {
       writable?: Array<string | { pubkey: string }>;
@@ -192,8 +238,9 @@ export interface DerivableTransaction {
   };
 }
 
-// ── known program ids (attribution taxonomy) ─────────────────────────
+// ── known program ids (attribution taxonomy) ─────────────────────────────
 const SYSTEM_PROGRAM = '11111111111111111111111111111111';
+const NATIVE_SOL_MINT = 'So11111111111111111111111111111111111111112';
 const TOKEN_PROGRAMS = new Set([
   'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
   'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', // Token-2022
@@ -255,7 +302,7 @@ function infoLamports(ixn: DerivableInstruction): bigint | null {
 type AccountLifecycle = 'unchanged' | 'created' | 'closed' | 'modified';
 type AccountRole =
   | 'wallet'
-  | 'trade'              // SOL leg of the swap (transfer-evidenced)
+  | 'trade'              // route-bound swap-route account
   | 'wallet-rent'        // wallet-funded created rent / wallet-directed release
   | 'external-rent'      // rent funded/released by a non-wallet account
   | 'transfer'           // attributed SOL transfer
@@ -295,6 +342,37 @@ interface VerifiedTransfer {
   amount: bigint;
 }
 
+// ── R3 finding 2: transfer classification (route-bound evidence) ─────────
+
+/**
+ * How one verified parsed transfer is attributed, from INSTRUCTION-LINKED
+ * evidence only:
+ *   internal  — wallet-side → wallet-side (funding of a wallet-owned
+ *               account, incl. wrapped-SOL top-ups): never consideration.
+ *   trade-out — wallet-side → route-bound swap account (the paid SOL leg).
+ *   trade-in  — route-bound swap account → wallet-side (the received leg).
+ *   other     — exactly one endpoint wallet-side, neither trade: an
+ *               attributed non-trade wallet movement.
+ *   plumbing  — neither endpoint wallet-side: swap internals / third-party
+ *               movement, explained per-account, never wallet consideration.
+ *
+ * A transfer is route-bound ONLY when it executes inside a swap-route
+ * invocation's CPI tree or its counterparty is referenced by one (R3
+ * finding 2: arbitrary program references are insufficient). A non-system
+ * program invocation qualifies as swap-route evidence only when it (or its
+ * CPI subtree) references the traded mint's own token accounts.
+ */
+type TransferRole = 'internal' | 'trade-out' | 'trade-in' | 'other' | 'plumbing';
+
+interface ClassifiedTransfer {
+  source: string;
+  destination: string;
+  amount: bigint;
+  role: TransferRole;
+  /** For role 'other': the SIGNED amount from the wallet's perspective. */
+  walletSigned: bigint;
+}
+
 interface ExactBalanceEvidence {
   walletIdx: number;
   walletDelta: bigint;       // signed
@@ -303,24 +381,34 @@ interface ExactBalanceEvidence {
   otherFlowLamports: bigint; // signed, attributed non-trade WALLET movements
   effectiveKeys: string[];
   transfers: VerifiedTransfer[];
+  /** Transfers with their route-bound classification (R3 finding 2). */
+  classifiedTransfers: ClassifiedTransfer[];
   createEvidence: Map<string, CreateEvidence>;
   closeEvidence: Map<string, CloseEvidence>;
   tradeAccounts: Set<string>;
   /** Accounts funded by the wallet (created in this tx) — wallet-side for B-02-R. */
   walletSideAccounts: Set<string>;
+  /** Pre-wrapped principal committed to the trade from wallet-owned native-mint
+   *  accounts that existed BEFORE the transaction (R3 finding 2). */
+  preWrappedCommitted: bigint;
+  /** Attributed transfer inflows per destination account (trade-in / other):
+   *  excluded from a closed account's refundable rent so a release never
+   *  double-counts value that arrived by transfer (R3 finding 2). */
+  attributedInflows: Map<string, bigint>;
   attribution: AccountAttribution[];
 }
 
 /**
- * Shared exact balance evidence (B-05-R / B-02-R). Every lamport movement
- * on every account must be explained by verified instruction evidence
- * (parsed transfers, create funding, close releases); anything unexplained
- * fails the derivation with a typed unresolved-evidence error — nothing is
- * silently absorbed into the trade flow.
+ * Shared exact balance evidence (B-05-R / B-02-R / R3 findings 1–2). Every
+ * lamport movement on every account must be explained by verified
+ * instruction evidence (parsed transfers, create funding, close releases);
+ * anything unexplained fails the derivation with a typed unresolved-
+ * evidence error — nothing is silently absorbed into the trade flow.
  */
 function buildExactBalanceEvidence(
   tx: DerivableTransaction | null,
   walletAddress: string,
+  tokenMint: string,
 ): ExactBalanceEvidence | { error: string } {
   if (!tx || !tx.meta) return { error: 'VERIFY_TX_UNAVAILABLE' };
   if (tx.meta.err) return { error: 'ONCHAIN_FAILED_VERIFY' };
@@ -392,22 +480,82 @@ function buildExactBalanceEvidence(
 
   // ── instruction evidence: outer + inner (B-05-R) ──────────────────────
   const outer = tx.transaction?.message?.instructions ?? [];
+  const innerBundles = Array.isArray(tx.meta.innerInstructions) ? tx.meta.innerInstructions : [];
   const inner: DerivableInstruction[] = [];
-  if (Array.isArray(tx.meta.innerInstructions)) {
-    for (const bundle of tx.meta.innerInstructions) {
-      if (bundle && Array.isArray(bundle.instructions)) inner.push(...bundle.instructions);
-    }
+  for (const bundle of innerBundles) {
+    if (bundle && Array.isArray(bundle.instructions)) inner.push(...bundle.instructions);
   }
   const instructions = [...outer, ...inner];
 
-  // Trade accounts: referenced by non-system/token/ATA programs (the swap
-  // programs own their vaults and intermediate accounts).
-  const tradeAccounts = new Set<string>();
-  for (const ixn of instructions) {
-    const pid = ixn.programId;
-    if (pid && !TOKEN_PROGRAMS.has(pid) && pid !== SYSTEM_PROGRAM && pid !== ATA_PROGRAM) {
-      for (const a of instructionAddresses(ixn)) tradeAccounts.add(a);
+  // ── R3 finding 2: swap-route eligibility ──────────────────────────────
+  // The traded mint's own token accounts (any owner) as observed by the
+  // chain's token balance lists. A program invocation is swap-route
+  // evidence only when it (or its CPI subtree) references one of them —
+  // a route that never touches the traded token's accounts cannot be the
+  // route that moved the token (arbitrary program references are not
+  // sufficient).
+  const resolveIndex = (idx: unknown): string | null => {
+    if (typeof idx !== 'number' || !Number.isSafeInteger(idx) || idx < 0 || idx >= effectiveKeys.length) {
+      return null;
     }
+    return effectiveKeys[idx];
+  };
+  const tradedMintAccounts = new Set<string>();
+  for (const list of [tx.meta.preTokenBalances, tx.meta.postTokenBalances]) {
+    if (!Array.isArray(list)) continue;
+    for (const t of list) {
+      if (t?.mint !== tokenMint) continue;
+      const addr = resolveIndex(t.accountIndex);
+      if (addr) tradedMintAccounts.add(addr);
+    }
+  }
+
+  // Swap-route invocations: OUTER non-system/token/ATA program calls, with
+  // the full referenced set of their own CPI subtree (inner bundles whose
+  // `index` points at the outer instruction). Bundles WITHOUT an index
+  // cannot be bound to a specific invocation — they still contribute their
+  // instructions to the evidence channels below, but never to a route
+  // subtree: attributing arbitrary inner endpoints to a route invocation
+  // would let unrelated wallet transfers masquerade as trade legs (R3
+  // finding 2).
+  interface RouteInvocation {
+    addresses: Set<string>;
+    subtreeAddresses: Set<string>;
+  }
+  const routeInvocations: RouteInvocation[] = [];
+  const bundleByIndex = new Map<number, DerivableInstruction[]>();
+  for (const bundle of innerBundles) {
+    if (!bundle || !Array.isArray(bundle.instructions)) continue;
+    if (typeof bundle.index === 'number' && Number.isSafeInteger(bundle.index) && bundle.index >= 0) {
+      const arr = bundleByIndex.get(bundle.index) ?? [];
+      arr.push(...bundle.instructions);
+      bundleByIndex.set(bundle.index, arr);
+    }
+  }
+  for (let i = 0; i < outer.length; i++) {
+    const ixn = outer[i];
+    const pid = ixn?.programId;
+    if (!pid || TOKEN_PROGRAMS.has(pid) || pid === SYSTEM_PROGRAM || pid === ATA_PROGRAM) continue;
+    const own = new Set<string>(instructionAddresses(ixn));
+    const subtree = new Set<string>(own);
+    for (const innerIxn of bundleByIndex.get(i) ?? []) {
+      for (const a of instructionAddresses(innerIxn)) subtree.add(a);
+    }
+    routeInvocations.push({ addresses: own, subtreeAddresses: subtree });
+  }
+  const tradeAccounts = new Set<string>();
+  for (const inv of routeInvocations) {
+    // R3 finding 2: route eligibility requires traded-mint token evidence
+    // in the invocation's own accounts or its CPI subtree.
+    let eligible = false;
+    for (const a of inv.subtreeAddresses) {
+      if (tradedMintAccounts.has(a)) {
+        eligible = true;
+        break;
+      }
+    }
+    if (!eligible) continue;
+    for (const a of inv.subtreeAddresses) tradeAccounts.add(a);
   }
 
   // ── verified instruction evidence collection ──────────────────────────
@@ -497,11 +645,22 @@ function buildExactBalanceEvidence(
     netTransferFlow.set(t.destination, (netTransferFlow.get(t.destination) ?? 0n) + t.amount);
   }
 
-  // Wallet-side accounts (B-02-R): the wallet plus accounts created in this
-  // transaction with VERIFIED wallet funding (the temp wrapped-SOL pattern).
+  // Wallet-side accounts (B-02-R + R3 finding 2): the wallet, accounts
+  // created in this transaction with VERIFIED wallet funding (the temp
+  // wrapped-SOL pattern), and wallet-owned PRE-EXISTING native-mint token
+  // accounts — wrapped-SOL principal storage whose movement is real
+  // principal, evidenced by parsed transfers.
   const walletSideAccounts = new Set<string>([walletAddress]);
   for (const ev of createEvidence.values()) {
     if (ev.funder === walletAddress) walletSideAccounts.add(ev.address);
+  }
+  for (const list of [tx.meta.preTokenBalances, tx.meta.postTokenBalances]) {
+    if (!Array.isArray(list)) continue;
+    for (const t of list) {
+      if (t?.mint !== NATIVE_SOL_MINT || t.owner !== walletAddress) continue;
+      const addr = resolveIndex(t.accountIndex);
+      if (addr) walletSideAccounts.add(addr);
+    }
   }
 
   // Rent participants: external funders / recipients of create/close evidence.
@@ -511,6 +670,78 @@ function buildExactBalanceEvidence(
   }
   for (const ev of closeEvidence.values()) {
     if (ev.recipient !== walletAddress) rentParticipants.add(ev.recipient);
+  }
+
+  // ── R3 finding 2: transfer classification (route-bound, before
+  //    per-account attribution so rent excludes already-attributed inflows)
+  const classifiedTransfers: ClassifiedTransfer[] = [];
+  let other = 0n;
+  const attributedInflows = new Map<string, bigint>();
+  /** Gross parsed-transfer inflows per account (for the pre-wrapped draw). */
+  const grossInflow = new Map<string, bigint>();
+  /** Trade-out totals per source account (for the pre-wrapped draw). */
+  const tradeOutBySource = new Map<string, bigint>();
+  const noteInflow = (dest: string, amount: bigint): void => {
+    attributedInflows.set(dest, (attributedInflows.get(dest) ?? 0n) + amount);
+    grossInflow.set(dest, (grossInflow.get(dest) ?? 0n) + amount);
+  };
+
+  for (const t of transfers) {
+    const sourceIsWalletSide = walletSideAccounts.has(t.source);
+    const destIsWalletSide = walletSideAccounts.has(t.destination);
+    const sourceIsTrade = tradeAccounts.has(t.source);
+    const destIsTrade = tradeAccounts.has(t.destination);
+
+    if (sourceIsWalletSide && destIsWalletSide) {
+      // Internal funding of a wallet-owned account (temp/pre-existing wSOL
+      // pattern) — neither trade consideration nor an attributed external
+      // flow. The funded principal reaches the wallet again through the
+      // close release, so this inflow is NOT excluded from the release's
+      // rent component (only trade-in / other inflows are — they were
+      // already attributed through their own transfer).
+      grossInflow.set(t.destination, (grossInflow.get(t.destination) ?? 0n) + t.amount);
+      classifiedTransfers.push({ ...t, role: 'internal', walletSigned: 0n });
+      continue;
+    }
+    if (sourceIsWalletSide && destIsTrade) {
+      // R3 finding 2: the trade SOL leg paid FROM a wallet-side account.
+      tradeOutBySource.set(t.source, (tradeOutBySource.get(t.source) ?? 0n) + t.amount);
+      classifiedTransfers.push({ ...t, role: 'trade-out', walletSigned: -t.amount });
+      continue;
+    }
+    if (destIsWalletSide && sourceIsTrade) {
+      noteInflow(t.destination, t.amount);
+      classifiedTransfers.push({ ...t, role: 'trade-in', walletSigned: t.amount });
+      continue;
+    }
+    if (sourceIsWalletSide || destIsWalletSide) {
+      // Non-trade peer transfer — attributed other flow (wallet perspective).
+      const signed = sourceIsWalletSide ? -t.amount : t.amount;
+      other += signed;
+      if (destIsWalletSide) noteInflow(t.destination, t.amount);
+      classifiedTransfers.push({ ...t, role: 'other', walletSigned: signed });
+      continue;
+    }
+    // Neither endpoint is wallet-side: swap plumbing between program
+    // accounts or third-party movement — explained per-account above, never
+    // wallet consideration.
+    classifiedTransfers.push({ ...t, role: 'plumbing', walletSigned: 0n });
+  }
+
+  // R3 finding 2: pre-wrapped principal committed to the trade. For every
+  // wallet-owned wrapped-SOL account that EXISTED BEFORE the transaction
+  // (never created here, never the wallet itself), the trade draw on its
+  // PRE-EXISTING principal is its trade-out minus what the transaction
+  // itself transferred in — fresh top-ups are NOT pre-wrapped principal.
+  // This amount is an explicit attributed other flow: it left the wallet's
+  // wrapped storage into the trade, and the cost basis must carry it — but
+  // it never crossed the wallet's liquid balance in THIS transaction.
+  let preWrappedCommitted = 0n;
+  for (const [source, tradedOut] of tradeOutBySource) {
+    if (source === walletAddress || createEvidence.has(source)) continue;
+    if (!walletSideAccounts.has(source)) continue;
+    const drawn = tradedOut - (grossInflow.get(source) ?? 0n);
+    if (drawn > 0n) preWrappedCommitted += drawn;
   }
 
   // ── per-account attribution — instruction evidence ONLY ───────────────
@@ -576,10 +807,17 @@ function buildExactBalanceEvidence(
       // needs a verified closeAccount recipient (outer or inner).
       const ev = closeEvidence.get(address);
       if (!ev) return { error: `RENT_ATTRIBUTION_UNRESOLVED:closed:${address}` };
-      // Released rent = pre-balance minus what transfers moved out during
-      // the transaction — the actual refundable rent, never the principal
-      // that flowed through the account.
-      const rentComponent = pre[i] - flow;
+      // R3 finding 2: the amount released to the recipient is the account's
+      // balance at close — pre-balance plus the NET parsed-transfer flow
+      // (pre + Σin − Σout). MINUS the inflows already attributed through
+      // classified transfers (trade-in / other): that value reached the
+      // wallet through the classified transfer, never through the release —
+      // counting it twice would corrupt the signed balance equation.
+      // Rent and principal never merge: principal flows are transfer-
+      // evidenced; only the unattributed residual is refundable rent.
+      const release = pre[i] + flow;
+      const attributed = attributedInflows.get(address) ?? 0n;
+      const rentComponent = release - attributed;
       if (rentComponent < 0n) {
         return { error: `RENT_ATTRIBUTION_UNRESOLVED:closed-rent-indeterminate:${address}` };
       }
@@ -595,9 +833,10 @@ function buildExactBalanceEvidence(
     // modified (lifecycle 'modified' — delta ≠ 0): every lamport of the
     // movement must be EXPLAINED by verified evidence:
     //   delta = netTransferFlow − Σ lamports funded by this account
-    //                                      + Σ pre-balances of accounts
-    //                                        closed with this account as
-    //                                        recipient.
+    //                                      + Σ releases of accounts closed
+    //                                        with this account as recipient
+    //                                        (the FULL balance at close:
+    //                                        pre + net transfer flow).
     // B-05-R: being referenced by a swap instruction is NOT proof that an
     // unexplained movement is trade consideration — unexplained movement is
     // a typed refusal.
@@ -608,7 +847,7 @@ function buildExactBalanceEvidence(
     for (const cl of closeEvidence.values()) {
       if (cl.recipient === address) {
         const idx = effectiveKeys.indexOf(cl.address);
-        if (idx >= 0) explained += pre[idx];
+        if (idx >= 0) explained += pre[idx] + (netTransferFlow.get(cl.address) ?? 0n);
       }
     }
     if (delta !== explained) {
@@ -627,95 +866,50 @@ function buildExactBalanceEvidence(
     walletDelta: post[walletIdx] - pre[walletIdx],
     feeLamports: BigInt(fee),
     rentLamports: rent,
-    otherFlowLamports: 0n, // filled by the consideration pass (B-02-R)
+    otherFlowLamports: other + preWrappedCommitted, // classified (B-02-R / R3 finding 2)
     effectiveKeys,
     transfers,
+    classifiedTransfers,
     createEvidence,
     closeEvidence,
     tradeAccounts,
     walletSideAccounts,
+    preWrappedCommitted,
+    attributedInflows,
     attribution,
   };
 }
 
-// ── B-02-R: consideration from INDEPENDENT transfer evidence ─────────────
+// ── B-06-R + R3 finding 1: index/account-bound token evidence ────────────
 
-/**
- * Establishes the trade consideration from parsed System transfers between
- * wallet-side accounts and swap-program accounts — evidence that does NOT
- * depend on the wallet-delta equation, so the equation can serve as a
- * separate consistency check. Also classifies the wallet's non-trade
- * transfers as the attributed other flow.
- *
- * Returns typed unresolved evidence when no transfer corroborates a trade
- * SOL leg at all — a consideration derived from the equation alone can
- * never be self-validated (B-02-R).
- */
-function establishConsideration(
-  evidence: ExactBalanceEvidence,
-  isBuy: boolean,
-): { consideration: bigint; other: bigint } | { error: string } {
-  let flowOut = 0n; // wallet-side → swap accounts
-  let flowIn = 0n;  // swap accounts → wallet-side
-  let other = 0n;
-
-  for (const t of evidence.transfers) {
-    const sourceIsWalletSide = evidence.walletSideAccounts.has(t.source);
-    const destIsWalletSide = evidence.walletSideAccounts.has(t.destination);
-    const sourceIsTrade = evidence.tradeAccounts.has(t.source);
-    const destIsTrade = evidence.tradeAccounts.has(t.destination);
-
-    if (sourceIsWalletSide && destIsWalletSide) {
-      // Internal funding of a wallet-owned account (temp wSOL pattern) —
-      // neither trade consideration nor an attributed external flow.
-      continue;
-    }
-    if (sourceIsWalletSide && destIsTrade) {
-      flowOut += t.amount;
-      continue;
-    }
-    if (destIsWalletSide && sourceIsTrade) {
-      flowIn += t.amount;
-      continue;
-    }
-    if (sourceIsWalletSide || destIsWalletSide) {
-      // Non-trade peer transfer — attributed other flow (wallet perspective).
-      if (sourceIsWalletSide) other -= t.amount;
-      else other += t.amount;
-      continue;
-    }
-    // Neither endpoint is wallet-side: swap plumbing between program
-    // accounts or third-party movement — explained per-account above, never
-    // wallet consideration.
-    continue;
-  }
-
-  const net = flowOut - flowIn; // BUY: wallet-side pays; SELL: wallet-side receives
-  if (net === 0n) {
-    // No transfer corroborates a trade SOL leg at all — the consideration
-    // cannot be established from independent evidence (typed unresolved,
-    // B-02-R). The wallet equation alone is never sufficient.
-    return { error: 'CONSIDERATION_EVIDENCE_UNRESOLVED' };
-  }
-  if (isBuy ? net < 0n : net > 0n) {
-    // Transfer evidence contradicts the claimed trade direction.
-    return { error: 'CONSIDERATION_DIRECTION_CONFLICT' };
-  }
-  return { consideration: isBuy ? net : -net, other };
+interface ParsedTokenEntry {
+  address: string;
+  accountIndex: number;
+  mint: string;
+  owner: string;
+  amount: bigint;
+  decimals: number | undefined;
 }
 
-// ── B-06-R: index-bound token evidence with lifecycle-gated zero ─────────
-
 /**
- * SIGNED token delta for (mint, wallet). Entries are bound to ACCOUNT
- * INDEXES (resolved against the effective key list), mint, owner and
- * decimals; duplicates and conflicts are rejected. Zero substitution for a
- * missing entry requires affirmative lifecycle evidence:
- *   • pre-side absence → a VERIFIED creation instruction for the entry's
- *     account in this transaction (System createAccount or ATA create);
- *   • post-side absence → a VERIFIED parsed closeAccount for the account.
- * A present array with no matching entry is NOT automatically a verified
- * zero balance (B-06-R).
+ * SIGNED token delta for (mint, wallet) — computed PER TOKEN ACCOUNT across
+ * BOTH transaction boundaries (R3 finding 1).
+ *
+ * Entries are bound to ACCOUNT INDEXES (resolved against the effective key
+ * list), mint, owner and decimals; duplicates and conflicts are rejected.
+ * For every token account observed in BOTH boundaries, ownership, mint,
+ * decimals and the account index must agree — conflicting ownership,
+ * inconsistent mint/decimals or a moved index is malformed evidence. The
+ * delta of each account is post − pre for accounts observed on both sides;
+ * an account observed on only ONE side without affirmative lifecycle
+ * evidence is a typed refusal:
+ *   • post-side-only → a VERIFIED creation instruction for that account in
+ *     this transaction (System createAccount or ATA create);
+ *   • pre-side-only → a VERIFIED parsed closeAccount for that account.
+ * Summing per boundary (Σpost − Σpre) is PROHIBITED — a pre list showing
+ * one wallet account and a post list showing another must never derive a
+ * false acquisition from incomplete metadata (regression: the 10-unit vs
+ * 1,010-unit false acquisition).
  */
 function extractSignedTokenDelta(
   tx: DerivableTransaction | null,
@@ -738,13 +932,14 @@ function extractSignedTokenDelta(
    * every entry is bound to its account index (resolved against the
    * effective key list), mint, owner, decimals and amount. Malformed
    * indexes, missing ownership, malformed raw quantities, out-of-range
-   * decimals and duplicate entries are distinct typed refusals.
+   * decimals and duplicate entries (same index OR the same resolved
+   * address under different indexes) are distinct typed refusals.
    */
   const parseBoundary = (
     list: TokenBalance[],
-  ): { ok: true; matching: Array<{ address: string; amount: bigint; decimals: number | undefined }> } | { ok: false; error: string } => {
+  ): { ok: true; entries: Map<string, ParsedTokenEntry> } | { ok: false; error: string } => {
     const seenIndexes = new Set<number>();
-    const matching: Array<{ address: string; amount: bigint; decimals: number | undefined }> = [];
+    const byAddress = new Map<string, ParsedTokenEntry>();
     for (const t of list) {
       const idx = t.accountIndex;
       if (typeof idx !== 'number' || !Number.isSafeInteger(idx) || idx < 0 || idx >= keyCount) {
@@ -772,15 +967,23 @@ function extractSignedTokenDelta(
       if (decimals !== undefined && (!Number.isInteger(decimals) || decimals < 0 || decimals > 30)) {
         return { ok: false, error: 'VERIFY_TOKEN_BALANCE_MALFORMED' };
       }
-      if (t.mint !== tokenMint || t.owner !== walletAddress) continue;
-      // B-06-R: inconsistent decimal metadata on a matching entry — the
-      // mint's unit scale must agree with the chain-derived decimals.
-      if (decimals !== undefined && decimals !== expectedDecimals) {
-        return { ok: false, error: 'VERIFY_TOKEN_BALANCE_MALFORMED' };
+      const address = evidence.effectiveKeys[idx];
+      // R3 finding 1: the same resolved address under TWO different indexes
+      // in one boundary is ambiguous evidence — never summed.
+      const existing = byAddress.get(address);
+      if (existing) {
+        return { ok: false, error: 'VERIFY_TOKEN_BALANCE_DUPLICATE' };
       }
-      matching.push({ address: evidence.effectiveKeys[idx], amount: BigInt(raw), decimals });
+      byAddress.set(address, {
+        address,
+        accountIndex: idx,
+        mint: t.mint,
+        owner: t.owner,
+        amount: BigInt(raw),
+        decimals,
+      });
     }
-    return { ok: true, matching };
+    return { ok: true, entries: byAddress };
   };
 
   const preParsed = parseBoundary(preList);
@@ -788,39 +991,80 @@ function extractSignedTokenDelta(
   const postParsed = parseBoundary(postList);
   if (!postParsed.ok) return postParsed;
 
-  let preSum = 0n;
-  for (const e of preParsed.matching) preSum += e.amount;
-  let postSum = 0n;
-  for (const e of postParsed.matching) postSum += e.amount;
+  // R3 finding 1: cross-boundary consistency — the same token account must
+  // describe itself identically on both sides: same index in the account
+  // list, same mint, same owner and the same decimals (both-defined rule:
+  // a boundary that cannot derive decimals is less information, not a
+  // conflict, but a DISAGREEING pair is malformed).
+  for (const [address, preEntry] of preParsed.entries) {
+    const postEntry = postParsed.entries.get(address);
+    if (!postEntry) continue;
+    if (
+      preEntry.accountIndex !== postEntry.accountIndex ||
+      preEntry.mint !== postEntry.mint ||
+      preEntry.owner !== postEntry.owner
+    ) {
+      return { ok: false, error: 'VERIFY_TOKEN_BALANCE_MALFORMED' };
+    }
+    if (
+      preEntry.decimals !== undefined &&
+      postEntry.decimals !== undefined &&
+      preEntry.decimals !== postEntry.decimals
+    ) {
+      return { ok: false, error: 'VERIFY_TOKEN_BALANCE_MALFORMED' };
+    }
+  }
 
-  // B-06-R: zero substitution requires affirmative lifecycle evidence.
-  //   pre-side absence  → a VERIFIED creation instruction for EVERY post
-  //                       entry's account in this transaction;
-  //   post-side absence → a VERIFIED parsed closeAccount for EVERY pre
-  //                       entry's account.
-  // A present array with no matching entry is NOT automatically a verified
-  // zero balance, and neither boundary observing the (wallet, mint) pair is
-  // never a zero either (regression: false acquisitions from incomplete
-  // pre-transaction metadata).
-  if (preParsed.matching.length === 0 && postParsed.matching.length > 0) {
-    for (const e of postParsed.matching) {
-      if (!evidence.createEvidence.has(e.address)) {
+  // Per-account signed delta for (mint, wallet) entries — lifecycle-gated.
+  let signedDelta = 0n;
+  let observedPair = false;
+  for (const [address, postEntry] of postParsed.entries) {
+    if (postEntry.mint !== tokenMint || postEntry.owner !== walletAddress) continue;
+    // B-06-R: inconsistent decimal metadata on a matching entry — the
+    // mint's unit scale must agree with the chain-derived decimals.
+    if (postEntry.decimals !== undefined && postEntry.decimals !== expectedDecimals) {
+      return { ok: false, error: 'VERIFY_TOKEN_BALANCE_MALFORMED' };
+    }
+    const preEntry = preParsed.entries.get(address);
+    if (preEntry) {
+      if (preEntry.decimals !== undefined && preEntry.decimals !== expectedDecimals) {
+        return { ok: false, error: 'VERIFY_TOKEN_BALANCE_MALFORMED' };
+      }
+      observedPair = true;
+      signedDelta += postEntry.amount - preEntry.amount;
+    } else {
+      // Post-side-only account: a verified zero pre-balance requires
+      // affirmative lifecycle evidence — a VERIFIED creation instruction
+      // for THIS account. Absence from the pre list is NOT a zero.
+      if (!evidence.createEvidence.has(address)) {
         return { ok: false, error: 'VERIFY_TOKEN_ACCOUNT_UNEVIDENCED' };
       }
+      observedPair = true;
+      signedDelta += postEntry.amount;
     }
   }
-  if (postParsed.matching.length === 0 && preParsed.matching.length > 0) {
-    for (const e of preParsed.matching) {
-      if (!evidence.closeEvidence.has(e.address)) {
-        return { ok: false, error: 'VERIFY_TOKEN_ACCOUNT_UNEVIDENCED' };
-      }
+  for (const [address, preEntry] of preParsed.entries) {
+    if (preEntry.mint !== tokenMint || preEntry.owner !== walletAddress) continue;
+    if (preEntry.decimals !== undefined && preEntry.decimals !== expectedDecimals) {
+      return { ok: false, error: 'VERIFY_TOKEN_BALANCE_MALFORMED' };
     }
+    if (postParsed.entries.has(address)) continue; // handled above
+    // Pre-side-only account: a verified zero post-balance requires a
+    // VERIFIED parsed closeAccount for THIS account.
+    if (!evidence.closeEvidence.has(address)) {
+      return { ok: false, error: 'VERIFY_TOKEN_ACCOUNT_UNEVIDENCED' };
+    }
+    observedPair = true;
+    signedDelta -= preEntry.amount;
   }
-  if (preParsed.matching.length === 0 && postParsed.matching.length === 0) {
+
+  // Neither boundary observes the (wallet, mint) pair at all — no signed
+  // token delta is derivable (B-06-R: never a verified zero).
+  if (!observedPair) {
     return { ok: false, error: 'VERIFY_TOKEN_ACCOUNT_UNEVIDENCED' };
   }
 
-  return { ok: true, signedDelta: postSum - preSum };
+  return { ok: true, signedDelta };
 }
 
 /**
@@ -835,7 +1079,7 @@ export function deriveExactFillFromTransaction(
 ): DeriveExactFillResult {
   const { walletAddress, tokenMint, isBuy, decimals } = opts;
 
-  const evidence = buildExactBalanceEvidence(tx, walletAddress);
+  const evidence = buildExactBalanceEvidence(tx, walletAddress, tokenMint);
   if ('error' in evidence) return { ok: false, error: evidence.error };
 
   const decimalsInt = Math.trunc(decimals);
@@ -855,11 +1099,12 @@ export function deriveExactFillFromTransaction(
   }
   const tokenQuantityRaw = (isBuy ? tokenDelta.signedDelta : -tokenDelta.signedDelta).toString();
 
-  // B-02-R: consideration is established from INDEPENDENT transfer evidence
-  // (parsed System transfers between wallet-side and swap accounts) — never
-  // from the wallet-delta equation itself. The equation below then serves
-  // as a separate consistency check over independently attributed
-  // components.
+  // B-02-R + R3 finding 2: consideration is established from INDEPENDENT,
+  // ROUTE-BOUND transfer evidence (parsed System transfers between
+  // wallet-side accounts and swap-route accounts whose invocation actually
+  // references the traded mint's token accounts) — never from the
+  // wallet-delta equation itself. The equation below then serves as a
+  // separate consistency check over independently attributed components.
   const considerationResult = establishConsideration(evidence, isBuy);
   if ('error' in considerationResult) return { ok: false, error: considerationResult.error };
   const consideration = considerationResult.consideration;
@@ -868,8 +1113,8 @@ export function deriveExactFillFromTransaction(
   // B-02-R: the signed balance equation as a SEPARATE consistency check.
   // Every term is independently evidenced (wallet delta from balances, fee
   // from meta, rent from instruction evidence, other and consideration from
-  // parsed transfers); a mismatch means an unattributed wallet SOL movement
-  // exists — typed refusal, nothing inferred.
+  // classified parsed transfers); a mismatch means an unattributed wallet
+  // SOL movement exists — typed refusal, nothing inferred.
   const expectedWalletDelta = (isBuy ? -1n : 1n) * consideration - evidence.feeLamports - evidence.rentLamports + other;
   if (evidence.walletDelta !== expectedWalletDelta) {
     return { ok: false, error: 'ATTRIBUTION_INCONSISTENT' };
@@ -899,6 +1144,55 @@ export function deriveExactFillFromTransaction(
     amountSol,
     tokenAmount,
   };
+}
+
+// ── B-02-R + R3 finding 2: route-bound consideration ─────────────────────
+
+/**
+ * Establishes the trade consideration from the CLASSIFIED parsed System
+ * transfers: trade legs are exactly the transfers bound to swap-route
+ * evidence (route invocation's CPI subtree or route-referenced
+ * counterparties). The other flow is the classified non-trade wallet
+ * movements plus pre-wrapped principal committed to the trade — evidence
+ * that does NOT depend on the wallet-delta equation, so the equation can
+ * serve as a separate consistency check.
+ *
+ * Returns typed unresolved evidence when no route-bound transfer
+ * corroborates a trade SOL leg at all — a consideration derived from the
+ * equation alone can never be self-validated (B-02-R).
+ */
+function establishConsideration(
+  evidence: ExactBalanceEvidence,
+  isBuy: boolean,
+): { consideration: bigint; other: bigint } | { error: string } {
+  let flowOut = 0n; // wallet-side → route-bound swap accounts
+  let flowIn = 0n;  // route-bound swap accounts → wallet-side
+  let other = 0n;
+
+  for (const t of evidence.classifiedTransfers) {
+    if (t.role === 'trade-out') flowOut += t.amount;
+    else if (t.role === 'trade-in') flowIn += t.amount;
+    else if (t.role === 'other') other += t.walletSigned;
+    // internal / plumbing: never consideration, never other.
+  }
+
+  const net = flowOut - flowIn; // BUY: wallet-side pays; SELL: wallet-side receives
+  if (net === 0n) {
+    // No route-bound transfer corroborates a trade SOL leg at all — the
+    // consideration cannot be established from independent evidence (typed
+    // unresolved, B-02-R). The wallet equation alone is never sufficient,
+    // and an arbitrary program reference is not route evidence.
+    return { error: 'CONSIDERATION_EVIDENCE_UNRESOLVED' };
+  }
+  if (isBuy ? net < 0n : net > 0n) {
+    // Transfer evidence contradicts the claimed trade direction.
+    return { error: 'CONSIDERATION_DIRECTION_CONFLICT' };
+  }
+  // R3 finding 2: pre-wrapped principal committed to the trade is part of
+  // the attributed other flow (it was already inside the wallet's wrapped
+  // storage before the transaction — it never crossed the wallet's liquid
+  // balance, but the trade consumed it and the cost basis must carry it).
+  return { consideration: isBuy ? net : -net, other: other + evidence.preWrappedCommitted };
 }
 
 /**
