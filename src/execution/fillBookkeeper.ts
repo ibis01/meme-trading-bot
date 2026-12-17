@@ -348,6 +348,7 @@ interface FillRowLocked {
   execution_id: string | null;
   accounting_date: string | Date | null;
   executed_at: Date | null;
+  signature: string | null;
   booking_provenance: string | null;
   allocated_cost_basis_lamports: string | number | null;
   net_proceeds_lamports: string | number | null;
@@ -487,24 +488,34 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
 
       // ── Stage 2: duplicate booking detection (ledger evidence) ──
       if (options?.faultAt === 'duplicate') throw new Error('FAULT_INJECTED:duplicate');
-      const existingFill = await client.query<FillRowLocked>(
+      const existingFills = await client.query<FillRowLocked>(
         `SELECT id, token_mint, side, quantity_raw, consideration_lamports, fee_lamports,
                 rent_lamports, wallet_delta_lamports, other_flow_lamports, token_delta_raw,
                 token_decimals, execution_id, to_char(accounting_date, 'YYYY-MM-DD') AS accounting_date,
-                booking_provenance, executed_at,
-                allocated_cost_basis_lamports, net_proceeds_lamports,
+                executed_at, signature,
+                booking_provenance, allocated_cost_basis_lamports, net_proceeds_lamports,
                 realized_pnl_lamports, gross_realized_pnl_lamports
-           FROM position_fills WHERE trade_request_id = $1 LIMIT 1`,
+           FROM position_fills WHERE trade_request_id = $1`,
         [input.tradeRequestId],
       );
-      if (existingFill.rows.length > 0) {
-        const f = existingFill.rows[0];
+      if (existingFills.rows.length > 0) {
+        const f = existingFills.rows[0];
+        // MB-00B-R3 (finding 8): execution-identity consistency — MULTIPLE
+        // ledger rows for one trade request are ambiguous double-booked
+        // evidence, never silently converged on "the first row".
+        const conflicts: BookingEvidenceConflict[] = [];
+        if (existingFills.rows.length > 1) {
+          conflicts.push({
+            field: 'duplicateLedgerRows',
+            existing: `${existingFills.rows.length} position_fills rows claim trade_request_id=${input.tradeRequestId}`,
+            incoming: 'exactly one ledger row per trade request',
+          });
+        }
         // Same booking must carry identical evidence; anything else is a
         // conflicting claim — typed rejection, original evidence preserved.
         // MB-00B-R1 (B-03): field-by-field comparison over EVERY authoritative
         // financial field (both-present rule: a replay that cannot derive a
         // field is less information, not a contradiction).
-        const conflicts: BookingEvidenceConflict[] = [];
         if (f.side !== input.side) {
           conflicts.push({ field: 'fillSide', existing: f.side, incoming: input.side });
         }
@@ -541,6 +552,20 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
         }
         if (f.execution_id !== null && f.execution_id !== input.executionId) {
           conflicts.push({ field: 'executionId', existing: f.execution_id, incoming: input.executionId });
+        }
+        // MB-00B-R3 (finding 8): signature consistency — the ledger fill's
+        // signature is authoritative evidence; a convergence replay claiming
+        // a DIFFERENT signature is a conflicting claim (both-present rule:
+        // a legacy row without a signature is less information, not a
+        // contradiction).
+        if (
+          f.signature !== null &&
+          f.signature !== '' &&
+          input.txSignature !== null &&
+          input.txSignature !== '' &&
+          f.signature !== input.txSignature
+        ) {
+          conflicts.push({ field: 'txSignature', existing: f.signature, incoming: input.txSignature });
         }
         // MB-00B-R2 (B-03-R): the ledger convergence branch previously
         // retrieved token_mint, accounting_date and executed_at WITHOUT
@@ -1207,6 +1232,25 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
         existingFill.tokenDecimals !== input.tokenDecimals
       ) {
         conflicts.push({ field: 'tokenDecimals', existing: String(existingFill.tokenDecimals), incoming: String(input.tokenDecimals) });
+      }
+      // MB-00B-R2 (B-03-R) + MB-00B-R3 (finding 8): execution-identity and
+      // signature consistency — IDENTICAL to the Postgres bookkeeper
+      // (contract parity): the ledger fill's execution reference and its
+      // signature are authoritative evidence; a convergence replay claiming
+      // a DIFFERENT value is a conflicting claim.
+      if (
+        existingFill.executionId !== undefined &&
+        existingFill.executionId !== input.executionId
+      ) {
+        conflicts.push({ field: 'executionId', existing: existingFill.executionId, incoming: input.executionId });
+      }
+      if (
+        existingFill.signature !== '' &&
+        input.txSignature !== null &&
+        input.txSignature !== '' &&
+        existingFill.signature !== input.txSignature
+      ) {
+        conflicts.push({ field: 'txSignature', existing: existingFill.signature, incoming: input.txSignature });
       }
       // MB-00B-R2 (B-03-R): the retrieved-but-never-compared authoritative
       // ledger fields (tokenMint, accountingDate, executedAt) are validated

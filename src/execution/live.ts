@@ -295,10 +295,15 @@ export class LiveExecutionProvider implements ExecutionProvider {
           })) as LiveTransaction | null;
           if (failedTx?.meta && typeof failedTx.meta.fee === 'number' && Number.isSafeInteger(failedTx.meta.fee) && failedTx.meta.fee >= 0) {
             failedFeeLamports = String(failedTx.meta.fee);
-            verifiedFailedAtMs =
-              failedTx.meta.blockTime !== undefined && failedTx.meta.blockTime !== null
-                ? failedTx.meta.blockTime * 1000
-                : this.now();
+            // MB-00B-R3 (finding 3): blockTime is the TOP-LEVEL field of the
+            // getTransaction response — never meta.blockTime (which does not
+            // exist). When the RPC supplies no blockTime the uncertainty is
+            // PRESERVED: verifiedFailedAtMs stays absent and the observation
+            // time is NEVER labeled as chain-verified time.
+            const blockTime = failedTx.blockTime;
+            if (typeof blockTime === 'number' && Number.isFinite(blockTime) && blockTime > 0) {
+              verifiedFailedAtMs = blockTime * 1000;
+            }
           }
         } catch {
           // Fee evidence unavailable — the expense is simply not recorded.
@@ -356,10 +361,17 @@ export class LiveExecutionProvider implements ExecutionProvider {
       // MB-00B-R2 (B-14): verified exact fee expense of the failed
       // transaction (meta.fee), attached to the FAILED outcome so the
       // executor can record it immutably — no position is ever created for
-      // a failed trade.
+      // a failed trade. MB-00B-R3 (finding 3): the chain-verified failure
+      // time comes ONLY from the TOP-LEVEL blockTime field; absent stays
+      // absent (the observation time is never labeled chain-verified).
       const failedFeeLamports =
         typeof tx.meta.fee === 'number' && Number.isSafeInteger(tx.meta.fee) && tx.meta.fee >= 0
           ? String(tx.meta.fee)
+          : undefined;
+      const blockTime = tx.blockTime;
+      const verifiedFailedAtMs =
+        typeof blockTime === 'number' && Number.isFinite(blockTime) && blockTime > 0
+          ? blockTime * 1000
           : undefined;
       return {
         ...fail('FAILED', 'ONCHAIN_FAILED_VERIFY'),
@@ -367,10 +379,7 @@ export class LiveExecutionProvider implements ExecutionProvider {
         ...(failedFeeLamports !== undefined
           ? {
               failedFeeLamports,
-              verifiedFailedAtMs:
-                tx.meta.blockTime !== undefined && tx.meta.blockTime !== null
-                  ? tx.meta.blockTime * 1000
-                  : this.now(),
+              ...(verifiedFailedAtMs !== undefined ? { verifiedFailedAtMs } : {}),
             }
           : {}),
       };
@@ -415,6 +424,12 @@ export class LiveExecutionProvider implements ExecutionProvider {
       { event: 'LIVE_EXECUTION_CONFIRMED', tradeRequestId: req.tradeRequestId, signature, filledAmountSol: exact.amountSol, filledTokenAmount: exact.tokenAmount, considerationLamports: exact.considerationLamports, tokenQuantityRaw: exact.tokenQuantityRaw },
       'Live execution confirmed and verified on-chain (exact amounts)',
     );
+    // MB-00B-R1 (B-08) + MB-00B-R3 (finding 3): chain-verified execution
+    // time comes from the TOP-LEVEL blockTime field of the getTransaction
+    // response (never meta.blockTime — that field does not exist; reading
+    // it silently discarded the chain's verified time). Absent stays
+    // absent (never fabricated, never the observation time).
+    const blockTime = tx.blockTime;
     return {
       txSignature: signature,
       filledAmountSol: exact.amountSol,
@@ -424,17 +439,13 @@ export class LiveExecutionProvider implements ExecutionProvider {
       considerationLamports: exact.considerationLamports,
       feeLamports: exact.feeLamports,
       rentLamports: exact.rentLamports,
-      // MB-00B-R1 (B-02): authoritative signed wallet-delta evidence —
-      // derived from the chain's pre/post balances, never reconstructed.
       walletDeltaLamports: exact.walletDeltaLamports,
       otherAttributedNetFlowLamports: exact.otherAttributedNetFlowLamports,
       tokenQuantityRaw: exact.tokenQuantityRaw,
       tokenDeltaRaw: exact.tokenDeltaRaw,
       tokenDecimals: exact.tokenDecimals,
-      // MB-00B-R1 (B-08): chain-verified execution time when the RPC
-      // provides blockTime; absent stays absent (never fabricated).
-      ...(tx.meta.blockTime !== undefined && tx.meta.blockTime !== null
-        ? { verifiedExecutedAtMs: tx.meta.blockTime * 1000 }
+      ...(typeof blockTime === 'number' && Number.isFinite(blockTime) && blockTime > 0
+        ? { verifiedExecutedAtMs: blockTime * 1000 }
         : {}),
     };
   }
@@ -628,6 +639,8 @@ interface TokenBalance {
 }
 
 interface LiveTransaction {
+  /** MB-00B-R3 (finding 3): blockTime is the TOP-LEVEL response field. */
+  blockTime?: number | null;
   meta?: {
     err?: unknown;
     /** Total tx fee in lamports (base + priority). Required for fill math. */
@@ -636,8 +649,6 @@ interface LiveTransaction {
     postBalances?: number[];
     preTokenBalances?: TokenBalance[];
     postTokenBalances?: TokenBalance[];
-    /** Chain-verified block time (unix seconds) when available (B-08). */
-    blockTime?: number | null;
   } | null;
   transaction?: {
     message?: {
