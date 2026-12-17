@@ -49,6 +49,8 @@ import {
   FailedTxExpenseStore,
   InMemoryFailedTxExpenseStore,
   PostgresFailedTxExpenseStore,
+  DayObligationProbe,
+  DayObligationCounts,
 } from '../state/executions';
 import {
   InMemorySignalStore,
@@ -106,6 +108,21 @@ function selectSecurityProvider(): SecurityProvider {
   return new RugCheckProvider(config.RUGCHECK_API_URL);
 }
 
+/**
+ * MB-00B-R3 (finding 7): non-transactional in-memory accounting is restricted
+ * to EXPLICITLY AUTHORIZED test environments. The flag must be set in the
+ * environment verbatim — it is never a default, and it can never authorize
+ * TRADING_MODE=live (live mode ALWAYS requires a durable database).
+ */
+const IN_MEMORY_ACCOUNTING_AUTHORIZED_ENV = 'MB00B_IN_MEMORY_ACCOUNTING_AUTHORIZED';
+
+function inMemoryAccountingAuthorized(): boolean {
+  if (config.TRADING_MODE === 'live' || process.env.TRADING_MODE === 'live') {
+    return false;
+  }
+  return process.env[IN_MEMORY_ACCOUNTING_AUTHORIZED_ENV] === 'true';
+}
+
 export function buildProductionApp(): ProductionApp {
   const redis = getRedis();
   // Audit fix M4: reads fail closed (and stay legible) during a Redis outage
@@ -138,7 +155,8 @@ export function buildProductionApp(): ProductionApp {
   let verdicts: StrategyVerdictStore;
   let rejectionStore: RejectionStore | undefined;
 
-  if (config.DATABASE_URL) {
+  const durableDatabaseUrl = process.env.DATABASE_URL;
+  if (durableDatabaseUrl) {
     const pool = getPool();
     storeBackend = 'postgres';
     pnl = new PostgresPnlStore(pool);
@@ -148,16 +166,29 @@ export function buildProductionApp(): ProductionApp {
     signals = new PostgresSignalStore(pool);
     verdicts = new PostgresStrategyVerdictStore(pool);
     rejectionStore = new PostgresRejectionStore(pool);
-  } else {
+  } else if (inMemoryAccountingAuthorized()) {
     storeBackend = 'memory';
-    logger.warn('DATABASE_URL not set — using in-memory stores.');
+    logger.warn(
+      {
+        event: 'IN_MEMORY_ACCOUNTING_AUTHORIZED',
+        env: IN_MEMORY_ACCOUNTING_AUTHORIZED_ENV,
+        tradingMode: config.TRADING_MODE,
+      },
+      'DATABASE_URL not set — in-memory stores authorized for this TEST environment.',
+    );
     pnl = new InMemoryPnlStore();
     positions = new InMemoryPositionLedger();
     proposals = new InMemoryProposalStore();
     executions = new InMemoryExecutionStore();
     signals = new InMemorySignalStore();
     verdicts = new InMemoryStrategyVerdictStore();
-    // rejectionStore remains undefined in memory mode
+  } else {
+    throw new Error(
+      `PRODUCTION_STARTUP_REFUSED_NO_DURABLE_DB(tradingMode=${config.TRADING_MODE}): ` +
+        'DATABASE_URL is not set and in-memory accounting is not authorized ' +
+        `(set ${IN_MEMORY_ACCOUNTING_AUTHORIZED_ENV}=true ONLY for test environments in paper mode) — ` +
+        'persistent paper execution and live mode require a durable database',
+    );
   }
 
   // Rule 17 / audit fix H1: gate enablement semantics live in
@@ -289,6 +320,20 @@ export function buildProductionApp(): ProductionApp {
     storeBackend === 'postgres'
       ? new PostgresFailedTxExpenseStore(getPool())
       : new InMemoryFailedTxExpenseStore(pnl as InMemoryPnlStore);
+
+  if (storeBackend === 'memory') {
+    const memPnl = pnl as InMemoryPnlStore;
+    const memExecutions = executions as InMemoryExecutionStore;
+    const probe: DayObligationProbe = {
+      async countsForDay(accountingDate: string): Promise<DayObligationCounts> {
+        const recordedSignatures = new Set(
+          (await failedTxExpenses.listFailedTxExpenses(10_000)).map((e) => e.txSignature),
+        );
+        return memExecutions.countDayObligations(accountingDate, (sig) => recordedSignatures.has(sig));
+      },
+    };
+    memPnl.wireObligations(probe);
+  }
 
   const executor = new TradeExecutor({
     riskEngine,
