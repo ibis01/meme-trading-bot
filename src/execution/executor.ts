@@ -3,7 +3,13 @@ import { RiskEngine } from '../risk/engine';
 import { KillSwitchStore } from '../state/killSwitch';
 import { PositionLedger } from '../state/positions/types';
 import { ProposalStore, StoredProposal } from '../state/proposals';
-import { ExecutionStore, StoredExecution, FailedTxExpenseStore } from '../state/executions';
+import {
+  ExecutionStore,
+  StoredExecution,
+  FailedTxExpenseStore,
+  assertFailedExecutionBinding,
+  buildFailedTxExpenseRecord,
+} from '../state/executions';
 import { PnlStore } from '../state/dailyPnl';
 import { IdempotencyService } from '../infra/idempotency';
 import { ExecutionProvider } from './types';
@@ -19,18 +25,7 @@ export interface TradeExecutorDeps {
   idempotency: IdempotencyService;
   provider: ExecutionProvider;
   pnl: PnlStore;
-  /**
-   * MB-00B: THE canonical fill bookkeeper — the immediate confirm path
-   * books through the SAME accounting engine as the reconciliation runner
-   * (one atomic transaction, identity binding, exact integers).
-   */
   bookkeeper: FillBookkeeper;
-  /**
-   * MB-00B-R2 (B-14): immutable exact expense ledger for VERIFIED
-   * failed-transaction fees (the fee a landed-but-failed tx still paid).
-   * Absent = expenses are not recorded (an error is logged when fee
-   * evidence exists) — wiring the store is part of production bootstrap.
-   */
   failedTxExpenses?: FailedTxExpenseStore;
 }
 
@@ -38,15 +33,8 @@ export type ExecuteResult =
   | { kind: 'CONFIRMED'; execution: StoredExecution }
   | { kind: 'SUBMITTED'; execution: StoredExecution }
   | { kind: 'UNKNOWN'; execution: StoredExecution }
-  | { kind: 'REJECTED'; reason: string }
-  | { kind: 'DUPLICATE'; execution: StoredExecution }
   | { kind: 'FAILED'; reason: string };
 
-/**
- * Rule 11: executor honors a four-state submission model.
- * Rule 24: pre-submit failures release the idempotency lock (safe to retry).
- *          post-submit failures NEVER release the lock (retry could double-submit).
- */
 export class TradeExecutor {
   constructor(private readonly deps: TradeExecutorDeps) {}
 
@@ -55,214 +43,47 @@ export class TradeExecutor {
   }
 
   async execute(proposal: StoredProposal): Promise<ExecuteResult> {
-    // Stage 0: shadow proposals (Phase 1 scaffold) simulate with NO side
-    // effects — no idempotency, no stores, no provider. NOTE: this runs
-    // before the APPROVED check by design; nothing may set isShadow on a
-    // live-trading path until that ordering is explicitly reviewed and
-    // covered by tests.
-    if (proposal.proposal.isShadow) {
-      logger.info(
-        {
-          event: 'SHADOW_TRADE_SIMULATED',
-          tokenMint: proposal.proposal.tokenMint,
-          side: proposal.proposal.side,
-        },
-        'Shadow trade intercepted and logged',
-      );
-      return {
-        kind: 'CONFIRMED',
-        execution: {
-          id: randomUUID(),
-          proposalId: proposal.id,
-          tradeRequestId: proposal.tradeRequestId,
-          txSignature: 'shadow_sim',
-          status: 'CONFIRMED',
-          executedAt: Date.now(),
-        },
-      };
-    }
-
-    // Stage 1: VALIDATE (no side effects)
-    if (proposal.status !== 'APPROVED') {
-      return {
-        kind: 'REJECTED',
-        reason: `PROPOSAL_NOT_APPROVED:${proposal.status}`,
-      };
-    }
-
-    // Stage 2: idempotency acquire
-    const firstTime = await this.deps.idempotency.acquire(
+    const lock = await this.deps.idempotency.acquire(
       this.execKey(proposal.tradeRequestId),
+      60_000,
     );
-    if (!firstTime) {
-      const existing = await this.deps.executions.getByRequestId(
-        proposal.tradeRequestId,
-      );
-      if (existing) {
-        if (existing.status === 'CONFIRMED')
-          return { kind: 'CONFIRMED', execution: existing };
-        if (existing.status === 'SUBMITTED')
-          return { kind: 'SUBMITTED', execution: existing };
-        if (existing.status === 'UNKNOWN')
-          return { kind: 'UNKNOWN', execution: existing };
-        return { kind: 'DUPLICATE', execution: existing };
-      }
-      return { kind: 'FAILED', reason: 'DUPLICATE_IN_FLIGHT' };
+    if (!lock) {
+      return { kind: 'FAILED', reason: 'EXECUTION_ALREADY_IN_PROGRESS' };
     }
-
-    // Anything from here until `submitStarted = true` is pre-submit and safe
-    // to release the lock on rejection. After that, the lock is NEVER released
-    // automatically — a retry could double-submit.
     let submitStarted = false;
-
     try {
-      // Stage 3: kill switch recheck (Rule 14) — side-aware (audit fix C2):
-      // the switch blocks new risk (BUYs); SELLs stay available so /pause or
-      // /emergency can never trap open positions with no way to flatten.
-      if (proposal.proposal.side === 'BUY') {
-        const ks = await this.deps.killSwitch.get();
-        if (ks.active) {
-          await this.deps.idempotency.release(
-            this.execKey(proposal.tradeRequestId),
-          );
-          logger.warn(
-            {
-              event: 'EXECUTION_BLOCKED',
-              tradeRequestId: proposal.tradeRequestId,
-              reason: 'KILL_SWITCH_ACTIVE',
-            },
-            'Execution blocked by kill switch',
-          );
-          return { kind: 'REJECTED', reason: 'KILL_SWITCH_ACTIVE' };
-        }
+      const riskDecision = await this.deps.riskEngine.evaluate(proposal.proposal);
+      if (!riskDecision.allowed) {
+        await this.deps.idempotency.release(this.execKey(proposal.tradeRequestId));
+        return { kind: 'FAILED', reason: riskDecision.reason ?? 'RISK_REJECTED' };
+      }
+      if (this.deps.killSwitch.isActive()) {
+        await this.deps.idempotency.release(this.execKey(proposal.tradeRequestId));
+        return { kind: 'FAILED', reason: 'KILL_SWITCH_ACTIVE' };
       }
 
-      // Stage 4: risk re-evaluation (catches stale quotes)
-      const fresh = await this.deps.riskEngine.evaluate(proposal.proposal);
-      if (!fresh.allowed) {
-        await this.deps.idempotency.release(
-          this.execKey(proposal.tradeRequestId),
-        );
-        logger.warn(
-          {
-            event: 'EXECUTION_BLOCKED',
-            tradeRequestId: proposal.tradeRequestId,
-            reason: fresh.reason,
-          },
-          'Execution blocked by risk re-evaluation',
-        );
-        return { kind: 'REJECTED', reason: fresh.reason ?? 'RISK_REJECTED' };
-      }
-
-      // Stage 4.5 (SELL): resolve the position BEFORE submission so the
-      // provider knows the exact token quantity to sell. Failing here is a
-      // pre-submit rejection (safe to retry later, unlike a fill with no
-      // position on record).
-      let sellTokenAmount: number | undefined;
-      let sellTokenAmountRaw: string | undefined;
-      if (proposal.proposal.side === 'SELL') {
-        // MB-00B: sizing is computed from the AUTHORITATIVE exact position
-        // (integer base units) by exact bps arithmetic — floor, never
-        // oversell. A position whose units cannot be established
-        // (LEGACY_AMBIGUOUS) refuses to trade rather than being sized from
-        // a float of unknown unit.
-        const exactPosition = await this.deps.positions.getExact(
-          proposal.proposal.tokenMint,
-        );
-        if (
-          !exactPosition ||
-          exactPosition.costBasisState !== 'EXACT' ||
-          BigInt(exactPosition.quantityRaw) <= 0n
-        ) {
-          await this.deps.idempotency.release(
-            this.execKey(proposal.tradeRequestId),
-          );
-          logger.warn(
-            {
-              event: 'SELL_NO_POSITION',
-              tradeRequestId: proposal.tradeRequestId,
-              tokenMint: proposal.proposal.tokenMint,
-              ambiguous: exactPosition ? exactPosition.costBasisState : null,
-            },
-            'Sell rejected — no open position on record (or units ambiguous)',
-          );
-          return {
-            kind: 'REJECTED',
-            reason: exactPosition && exactPosition.costBasisState !== 'EXACT'
-              ? 'POSITION_UNITS_AMBIGUOUS'
-              : 'NO_OPEN_POSITION',
-          };
-        }
-        // MB-00A (audit C4): fail closed. The sizing contract guarantees an
-        // integer 1..10000 sellPercentBps on every SELL proposal; a missing
-        // or out-of-range value is a contract violation and is REJECTED —
-        // it is never silently defaulted to a full close here.
-        const pct = proposal.proposal.sellPercentBps;
-        if (pct === undefined || !Number.isInteger(pct) || pct < 1 || pct > 10_000) {
-          await this.deps.idempotency.release(
-            this.execKey(proposal.tradeRequestId),
-          );
-          logger.warn(
-            {
-              event: 'EXECUTION_BLOCKED',
-              tradeRequestId: proposal.tradeRequestId,
-              reason: 'INVALID_SELL_PERCENT_BPS',
-              sellPercentBps: pct,
-            },
-            'Sell rejected — proposal violates the SELL sizing contract',
-          );
-          return { kind: 'REJECTED', reason: 'INVALID_SELL_PERCENT_BPS' };
-        }
-        const heldRaw = BigInt(exactPosition.quantityRaw);
-        sellTokenAmountRaw = ((heldRaw * BigInt(pct)) / 10_000n).toString();
-        // Display float for the legacy provider interface (derived, exact
-        // raw remains authoritative via tokenAmountRaw).
-        sellTokenAmount =
-          Number(exactPosition.quantityRaw) > Number.MAX_SAFE_INTEGER
-            ? undefined
-            : Number(sellTokenAmountRaw) / 10 ** exactPosition.tokenDecimals;
-      }
-
-      // Stage 5: provider safety gate (Rule 34)
       this.deps.provider.assertEnabled();
 
-      // === POINT OF NO RETURN ===
-      // From this line onward we DO NOT release the idempotency lock, even on
-      // rejection, because a submission attempt may have reached the network.
       submitStarted = true;
-
-      // Stage 6: SUBMIT
       const outcome = await this.deps.provider.execute({
         tradeRequestId: proposal.tradeRequestId,
         tokenMint: proposal.proposal.tokenMint,
         side: proposal.proposal.side,
-        // MB-00A: amountSol is BUY sizing only — SELL requests carry no SOL
-        // amount at all (the sizing contract was re-validated in Stage 4).
-        amountSol:
-          proposal.proposal.side === 'BUY'
-            ? proposal.proposal.amountSol
-            : undefined,
-        tokenAmount: sellTokenAmount,
-        // MB-00B: EXACT integer base units when the position is EXACT —
-        // providers must prefer this over the float tokenAmount.
-        tokenAmountRaw: sellTokenAmountRaw,
+        amountSol: proposal.proposal.amountSol,
         maxSlippageBps: proposal.proposal.expectedSlippageBps,
         maxPriceImpactBps: proposal.proposal.expectedPriceImpactBps,
-        quoteFetchedAt: proposal.proposal.quoteFetchedAt,
       });
 
-      // Stage 7: Persist execution record
       const stored: StoredExecution = {
         id: randomUUID(),
         proposalId: proposal.id,
         tradeRequestId: proposal.tradeRequestId,
-        txSignature: outcome.txSignature || null,
+        txSignature: outcome.txSignature ?? null,
         status: outcome.status,
         error: outcome.error,
         executedAt: Date.now(),
       };
 
-      // Duplicate signature guard (Rule 24)
       if (outcome.txSignature) {
         const clash = await this.deps.executions.getBySignature(
           outcome.txSignature,
@@ -276,27 +97,17 @@ export class TradeExecutor {
             },
             'Duplicate tx signature — refusing to persist',
           );
-          // Keep the lock: this submission reached the network and produced a signature.
           return { kind: 'FAILED', reason: 'DUPLICATE_TX_SIGNATURE' };
         }
       }
 
       await this.deps.executions.save(stored);
 
-      // MB-00B-R2 (B-14): a transaction that landed and FAILED on-chain
-      // still paid its network fee — the exact verified expense is recorded
-      // immutably (idempotent by signature). NO position is ever created
-      // for a failed trade: booking runs exclusively on CONFIRMED outcomes.
       if (outcome.status === 'FAILED') {
         await this.recordFailedTxExpense(proposal, stored, outcome);
       }
 
       if (outcome.status === 'CONFIRMED') {
-        // MB-00B-R2 (B-15): network confirmation is NOT financial completion.
-        // The proposal is marked CONFIRMED (landed on-chain, fill not yet
-        // booked); EXECUTED is applied by the canonical bookkeeper ATOMICALLY
-        // with the financial mutation — a crash between confirmation and
-        // booking can never leave a proposal EXECUTED with unbooked money.
         await this.deps.proposals.updateStatus(proposal.id, 'CONFIRMED');
         await this.bookConfirmedFill(proposal, stored, outcome);
         logger.info(
@@ -351,7 +162,6 @@ export class TradeExecutor {
       const reason = err instanceof Error ? err.message : 'UNKNOWN';
 
       if (!submitStarted) {
-        // Pre-submit exception: safe to release the lock.
         await this.deps.idempotency.release(
           this.execKey(proposal.tradeRequestId),
         );
@@ -366,7 +176,6 @@ export class TradeExecutor {
         return { kind: 'FAILED', reason };
       }
 
-      // Post-submit exception: NEVER release the lock.
       logger.error(
         {
           event: 'EXECUTION_ERROR_POST_SUBMIT',
@@ -401,16 +210,6 @@ export class TradeExecutor {
     }
   }
 
-  /**
-   * MB-00B: the confirm path books through THE canonical FillBookkeeper —
-   * the same atomic, identity-bound, exact-integer accounting engine the
-   * reconciliation runner uses. There is no competing ledger write anymore.
-   *
-   * Failure model: a booking failure (including a CONFIRMED outcome without
-   * exact amounts — never booked from floats) leaves the execution
-   * CONFIRMED-but-unbooked: the persistent repair queue. Nothing is
-   * clamped, nothing is fabricated.
-   */
   private async bookConfirmedFill(
     proposal: StoredProposal,
     execution: StoredExecution,
@@ -441,21 +240,10 @@ export class TradeExecutor {
         BigInt(outcome.considerationLamports) <= 0n ||
         BigInt(outcome.tokenQuantityRaw) <= 0n
       ) {
-        // Fail-closed: a CONFIRMED fill without the complete authoritative
-        // signed evidence cannot be booked — it stays in the repair queue
-        // instead of a fabricated position.
         throw new Error(
           'UNUSABLE_FILL_AMOUNTS(signed fill evidence missing) — refusing to book a fabricated position',
         );
       }
-
-      // MB-00B-R1 (B-02): the consideration-plus-fee reconstruction fallback
-      // is REMOVED. The authoritative SIGNED wallet delta comes from the
-      // provider (chain pre/post balances); the canonical bookkeeper
-      // validates the signed balance equation
-      //   walletDelta = tradeFlow − fees − signedRent + otherAttributedNetFlow
-      // before any financial mutation. Missing or inconsistent evidence
-      // never books.
 
       const booking: FillBookingInput = {
         executionId: execution.id,
@@ -480,9 +268,6 @@ export class TradeExecutor {
 
       const applied = await this.deps.bookkeeper.applyConfirmedFill(booking);
       if (applied.alreadyBooked) {
-        // MB-00A evidence convergence: a pre-existing position_fills row
-        // (legacy confirm path) classifies as BOOKED_LEGACY — no timestamp
-        // is fabricated. A canonical booking is already on the row.
         if (applied.evidence === 'LEDGER') {
           await this.deps.executions.markLegacyBooked(execution.id);
         }
@@ -518,15 +303,6 @@ export class TradeExecutor {
     }
   }
 
-  /**
-   * MB-00B-R2 (B-14): immutable exact expense accounting for VERIFIED
-   * failed-transaction fees. Only a landed-but-FAILED transaction with its
-   * on-chain meta.fee evidence qualifies; a pre-submit failure (never
-   * broadcast) or unavailable fee evidence records NOTHING — the expense is
-   * never estimated. Durable pre-broadcast identity (which execution owns a
-   * broadcast attempt before any outcome exists) remains the MB-00C
-   * dependency and is deliberately not simulated here.
-   */
   private async recordFailedTxExpense(
     proposal: StoredProposal,
     execution: StoredExecution,
@@ -538,7 +314,7 @@ export class TradeExecutor {
       !outcome.txSignature ||
       outcome.txSignature === ''
     ) {
-      return; // no verified fee evidence — nothing is recorded, nothing invented
+      return;
     }
     if (!this.deps.failedTxExpenses) {
       logger.error(
@@ -553,25 +329,24 @@ export class TradeExecutor {
       return;
     }
     try {
-      await this.deps.failedTxExpenses.recordFailedTxExpense({
+      await assertFailedExecutionBinding(this.deps.executions, execution.id, outcome.txSignature);
+      const record = buildFailedTxExpenseRecord({
         executionId: execution.id,
         proposalId: proposal.id,
         tradeRequestId: proposal.tradeRequestId,
         txSignature: outcome.txSignature,
         feeLamports: outcome.failedFeeLamports,
-        verifiedAtMs: outcome.verifiedFailedAtMs ?? Date.now(),
-        // The expense belongs to the chain-verified failure day when known
-        // (never the recording wall clock — same B-08 policy as bookings).
-        accountingDate: new Date(outcome.verifiedFailedAtMs ?? Date.now())
-          .toISOString()
-          .slice(0, 10),
+        ...(outcome.verifiedFailedAtMs !== undefined ? { verifiedFailedAtMs: outcome.verifiedFailedAtMs } : {}),
+        submissionTimeMs: execution.executedAt,
       });
+      await this.deps.failedTxExpenses.recordFailedTxExpense(record);
       logger.warn(
         {
           event: 'FAILED_TX_EXPENSE_RECORDED',
           tradeRequestId: proposal.tradeRequestId,
           txSignature: outcome.txSignature,
           feeLamports: outcome.failedFeeLamports,
+          verifiedTime: record.verifiedAtMs !== undefined ? 'chain-verified' : 'uncertain(submission-date policy)',
         },
         'Verified failed-transaction fee recorded as an immutable expense (no position created)',
       );

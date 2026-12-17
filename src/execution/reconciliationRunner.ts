@@ -1,4 +1,4 @@
-import { ExecutionStore, StoredExecution } from '../state/executions';
+import { ExecutionStore, StoredExecution, FailedTxExpenseStore, assertFailedExecutionBinding, buildFailedTxExpenseRecord } from '../state/executions';
 import { ProposalStore } from '../state/proposals';
 import { Reconciler } from './reconciliation';
 import { FillBookkeeper, FillBookingInput, buildExecutionEvidence } from './fillBookkeeper';
@@ -23,31 +23,19 @@ export interface RunnerResult {
 }
 
 export interface ReconciliationRunnerOptions {
-  /**
-   * MB-00A (acceptance item A-03): EXPLICIT booking authorization for the
-   * reconciliation runner. Default false. Leaving the runner unscheduled is
-   * NOT a control — this flag is the control: without it the runner may
-   * reconcile statuses but can never write canonical accounting evidence
-   * (no applyConfirmedFill, no markBooked/markLegacyBooked, no proposal
-   * EXECUTED promotion) through the unfinished reconciliation path.
-   *
-   * Even an explicit `true` is refused in production (NODE_ENV=production):
-   * production automatic booking stays prohibited until MB-00B and MB-00C
-   * are independently accepted. Tests may pass `true` to enable isolated
-   * fixture execution (jest runs with NODE_ENV=test).
-   */
   bookingAuthorized?: boolean;
+  /**
+   * MB-00B-R3 (finding 5): the immutable failed-transaction expense ledger.
+   * When wired, a reconciled landed-but-FAILED transaction with verified
+   * meta.fee evidence records an immutable expense BOUND to the genuine
+   * FAILED execution identity — missing expense records must never linger
+   * invisibly (finding 6: they would otherwise defeat completeness).
+   * Expense recording is NOT canonical booking: it is not gated by
+   * bookingAuthorized — it writes only the append-only expense ledger.
+   */
+  failedTxExpenses?: FailedTxExpenseStore;
 }
 
-/**
- * MB-00A (acceptance item A-03): the fail-closed booking authorization
- * boundary. Authorized only when BOTH hold:
- *   1. `bookingAuthorized: true` was passed EXPLICITLY (never by default),
- *   2. the process is not production.
- * No environment variable, config default or scheduling decision can turn
- * booking on: the flag must appear in code, and production code paths do
- * not pass it until MB-00B/MB-00C acceptance.
- */
 export function isReconciliationBookingAuthorized(
   options: ReconciliationRunnerOptions,
 ): boolean {
@@ -55,30 +43,9 @@ export function isReconciliationBookingAuthorized(
   return process.env.NODE_ENV !== 'production';
 }
 
-/**
- * P1-7 / Gate 1a: scans for unresolved executions and reconciles each one,
- * then books confirmed fills through THE canonical FillBookkeeper (the same
- * function the immediate confirm path uses).
- *
- * Invariants:
- *  - An execution is NEVER marked CONFIRMED without its fill being booked
- *    (or without knowing booking is impossible — then it stays unresolved).
- *  - MB-00A (acceptance item A-03): booking is FAIL-CLOSED by default. The
- *    runner authorizes canonical accounting only through the explicit
- *    ReconciliationRunnerOptions.bookingAuthorized flag, and never in
- *    production. Unauthorized runs reconcile but leave booking evidence
- *    untouched; every refused attempt is counted (bookingUnauthorized).
- *  - Re-running the runner for the same signature is idempotent: the
- *    bookkeeper's claim makes the second pass a no-op — no duplicate
- *    position fill, no double-counted PnL.
- *  - Booking failures leave the execution CONFIRMED-but-unbooked: the
- *    persistent repair queue. countUnresolved() includes those rows, so
- *    new BUYs stay blocked until the queue drains.
- *  - Rule 23: errors are logged, never swallowed; a single bad execution
- *    does not abort the batch. Rule 11: never resubmits.
- */
 export class ReconciliationRunner {
   private readonly bookingAuthorized: boolean;
+  private readonly failedTxExpenses?: FailedTxExpenseStore;
 
   constructor(
     private readonly executions: ExecutionStore,
@@ -88,6 +55,7 @@ export class ReconciliationRunner {
     options: ReconciliationRunnerOptions = {},
   ) {
     this.bookingAuthorized = isReconciliationBookingAuthorized(options);
+    this.failedTxExpenses = options.failedTxExpenses;
   }
 
   async runOnce(limit: number = 50): Promise<RunnerResult> {
@@ -101,16 +69,12 @@ export class ReconciliationRunner {
       bookingUnauthorized: 0,
     };
 
-    // Pass 1: repair-queue sweep — CONFIRMED-but-unbooked rows. These are
-    // already final on-chain; they just need their fill booked (or, when
-    // fills were never derivable, a fresh derivation attempt).
     const pendingBookings = await this.executions.listPendingBookings(limit);
     for (const exec of pendingBookings) {
       result.scanned += 1;
       await this.resolveOne(exec, result, { alreadyConfirmed: true });
     }
 
-    // Pass 2: unresolved outcomes — SUBMITTED/UNKNOWN.
     const pending = await this.executions.listUnresolved(limit);
     for (const exec of pending) {
       result.scanned += 1;
@@ -147,6 +111,7 @@ export class ReconciliationRunner {
       if (r.status === 'FAILED') {
         await this.executions.updateStatus(exec.id, 'FAILED', r.error);
         await this.proposals.updateStatus(exec.proposalId, 'FAILED');
+        await this.recordReconciledFailedFee(exec, r);
         result.resolved += 1;
         logger.info(
           { event: 'RECONCILED', tradeRequestId: exec.tradeRequestId, status: 'FAILED' },
@@ -155,14 +120,6 @@ export class ReconciliationRunner {
         return;
       }
 
-      // CONFIRMED — but without derivable EXACT fills we do NOT accept it.
-      // Marking CONFIRMED without booking positions/PnL is exactly the bug
-      // this gate eliminates. MB-00B: booking requires the exact integer
-      // amounts (lamports / base units) — a reconciler that cannot derive
-      // them keeps the execution unresolved (no float booking, ever).
-      // MB-00B-R1 (B-02): the AUTHORITATIVE SIGNED wallet delta (and the
-      // attributed other flow and the SIGNED token delta) are required —
-      // magnitude reconstructions are not accepted.
       const exactUsable =
         typeof r.filledAmountSol === 'number' &&
         r.filledAmountSol > 0 &&
@@ -201,12 +158,6 @@ export class ReconciliationRunner {
         return;
       }
 
-      // ── MB-00A (acceptance item A-03): fail-closed booking authorization
-      // boundary. Canonical accounting through the unfinished reconciliation
-      // runner is PROHIBITED unless explicitly authorized (and impossible
-      // in production regardless). The refusal happens BEFORE any store
-      // write: the execution keeps its current status, stays visible in the
-      // repair/unresolved queue, and carries no booking evidence.
       if (!this.bookingAuthorized) {
         result.bookingUnauthorized += 1;
         logger.error(
@@ -240,32 +191,13 @@ export class ReconciliationRunner {
           ? { verifiedExecutedAtMs: r.verifiedExecutedAtMs }
           : {}),
       };
-      // The exact execution evidence is derived ONCE from the booking input
-      // (buildExecutionEvidence) so the bookkeeper's in-transaction write
-      // and any markBooked replay are byte-identical (A-02 conflict rules
-      // compare exact text).
       const evidence = buildExecutionEvidence(booking);
 
       const applied = await this.bookkeeper.applyConfirmedFill(booking);
-      // Store-level status finalization (the Postgres bookkeeper already did
-      // this inside its transaction; the in-memory bookkeeper does not own
-      // the stores). Both values are idempotent.
       await this.executions.updateStatus(exec.id, 'CONFIRMED', r.error);
       await this.proposals.updateStatus(exec.proposalId, 'EXECUTED');
       result.resolved += 1;
       if (applied.alreadyBooked) {
-        // MB-00A: converge the classification with the evidence the
-        // bookkeeper just verified.
-        //   LEDGER    — a position_fills row from the legacy confirm path:
-        //               record BOOKED_LEGACY WITHOUT any fabricated booking
-        //               timestamp or financial data.
-        //   CANONICAL — the bookkeeper had already booked this fill. The
-        //               Postgres bookkeeper wrote booked_at + fill evidence
-        //               inside its own transaction; markBooked mirrors that
-        //               onto the execution row with COALESCE semantics, so
-        //               the original evidence is preserved verbatim and the
-        //               in-memory bookkeeper (which does not own the stores)
-        //               still lands on the execution record.
         if (applied.evidence === 'LEDGER') {
           await this.executions.markLegacyBooked(exec.id);
         } else {
@@ -277,10 +209,6 @@ export class ReconciliationRunner {
         );
         return;
       }
-      // MB-00B: record the canonical booking evidence on the execution row
-      // (the in-memory bookkeeper does not own the stores; the Postgres
-      // bookkeeper wrote the same values inside its transaction — markBooked
-      // uses COALESCE semantics and never overwrites real evidence).
       await this.executions.markBooked(exec.id, evidence, Date.now());
       result.booked += 1;
       logger.info(
@@ -308,6 +236,57 @@ export class ReconciliationRunner {
       logger.error(
         { event: 'RECONCILE_ERROR', tradeRequestId: exec.tradeRequestId, err },
         'Reconciliation threw',
+      );
+    }
+  }
+
+  private async recordReconciledFailedFee(
+    exec: StoredExecution,
+    r: { failedFeeLamports?: string; verifiedFailedAtMs?: number },
+  ): Promise<void> {
+    if (!r.failedFeeLamports || !exec.txSignature) return;
+    if (!this.failedTxExpenses) {
+      logger.error(
+        {
+          event: 'FAILED_TX_EXPENSE_UNRECORDED',
+          tradeRequestId: exec.tradeRequestId,
+          txSignature: exec.txSignature,
+          feeLamports: r.failedFeeLamports,
+        },
+        'Reconciled failed-transaction fee evidence present but no expense ledger is wired — manual accounting required',
+      );
+      return;
+    }
+    try {
+      await assertFailedExecutionBinding(this.executions, exec.id, exec.txSignature);
+      const record = buildFailedTxExpenseRecord({
+        executionId: exec.id,
+        proposalId: exec.proposalId,
+        tradeRequestId: exec.tradeRequestId,
+        txSignature: exec.txSignature,
+        feeLamports: r.failedFeeLamports,
+        ...(r.verifiedFailedAtMs !== undefined ? { verifiedFailedAtMs: r.verifiedFailedAtMs } : {}),
+        submissionTimeMs: exec.executedAt,
+      });
+      await this.failedTxExpenses.recordFailedTxExpense(record);
+      logger.warn(
+        {
+          event: 'RECONCILE_FAILED_TX_EXPENSE_RECORDED',
+          tradeRequestId: exec.tradeRequestId,
+          txSignature: exec.txSignature,
+          feeLamports: r.failedFeeLamports,
+        },
+        'Reconciled failed-transaction fee recorded as an immutable expense (no position created)',
+      );
+    } catch (err) {
+      logger.error(
+        {
+          event: 'RECONCILE_FAILED_TX_EXPENSE_RECORD_FAILED',
+          tradeRequestId: exec.tradeRequestId,
+          txSignature: exec.txSignature,
+          err,
+        },
+        'Failed to persist the reconciled failed-transaction expense — the obligation stays visible to the completeness probe',
       );
     }
   }
