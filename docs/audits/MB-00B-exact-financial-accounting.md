@@ -636,6 +636,155 @@ reconciliation booking remains prohibited (the A-03 fail-closed boundary is unto
 the runner remains unscheduled); live trading remains unauthorized (provider guards
 untouched); no production automatic reconciliation or live trading enabled.
 
+## 12-R3. MB-00B-R3 — financial-integrity corrections (evidence matrix)
+
+Revision R3 restores the complete accepted-R2 behavior verbatim and implements the R3
+financial-integrity corrections on top of it. Nothing from R2 was weakened; the
+truncate-only integration fixture change at the end of this section is reset plumbing,
+not an assertion change. Source anchors refer to the final revision.
+
+**Finding 1 — token-account evidence validated PER ACCOUNT across BOTH boundaries**
+(`src/execution/fillDerivation.ts`, `extractSignedTokenDelta`)
+- Token deltas are computed per token account keyed by the RESOLVED account address
+  (index → effective key list), never as Σpost − Σpre over the two boundary lists.
+- Cross-boundary consistency: the same account must carry the same index, mint, owner
+  and (both-defined) decimals on both sides; a moved index, mint/owner flip or decimal
+  disagreement is `VERIFY_TOKEN_BALANCE_MALFORMED`. Duplicate entries for one index —
+  or the same resolved address under two indexes — are `VERIFY_TOKEN_BALANCE_DUPLICATE`.
+- One-sided observations are lifecycle-gated: post-side-only needs a VERIFIED creation
+  instruction (System createAccount/ATA create) for THAT account; pre-side-only needs a
+  VERIFIED parsed closeAccount. Absence is never a verified zero
+  (`VERIFY_TOKEN_ACCOUNT_UNEVIDENCED`).
+- PINNED REGRESSION: the pre list showing one wallet account and the post list another
+  (incomplete metadata) derives a false acquisition under the old Σ-per-boundary policy
+  (10 units vs 1,010 units). The pinned fixture refuses with
+  `VERIFY_TOKEN_ACCOUNT_UNEVIDENCED`; the correct 10-unit result is asserted for the
+  account-paired variant.
+- Tests: `tests/financial/derivationR3.test.ts` (pinned regression, multiple accounts
+  per (mint, wallet) pair, cross-boundary conflicts, index moves, disappearing accounts
+  without closure evidence). Grade: CI_VERIFIED.
+
+**Finding 2 — route-bound economic consideration + wrapped-SOL lifecycle**
+(`src/execution/fillDerivation.ts`, `establishConsideration`)
+- Trade consideration is established ONLY from parsed System transfers bound to
+  swap-route evidence; a zero route-bound flow is `CONSIDERATION_EVIDENCE_UNRESOLVED`
+  (the wallet-delta equation is never self-validating), a contradicting flow is
+  `CONSIDERATION_DIRECTION_CONFLICT`.
+- Pre-wrapped SOL principal committed to the trade (drawn from a pre-existing wrapped
+  account) is attributed through `preWrappedCommitted` into the other flow so the cost
+  basis carries it; wSOL principal is distinguished from refundable rent across the
+  full lifecycle (create → top-up → SyncNative → SPL trade → closeAccount).
+- Unexplained SOL movement on ANY modified account remains a typed refusal
+  (`RENT_ATTRIBUTION_UNRESOLVED:*`); principal never enters `rentLamports`.
+- Tests: `derivationR3.test.ts` finding-2 blocks (route-bound consideration, Jupiter-
+  style sanitized wSOL lifecycle fixture) plus the R2 refusal matrix carried over.
+  Grade: CI_VERIFIED.
+
+**Finding 3 — chain-verified time from the TOP-LEVEL blockTime only**
+(`src/execution/live.ts` ×3 sites, `src/execution/rpcReconciler.ts` ×2 branches)
+- `blockTime` is read from the TOP LEVEL of the getTransaction response — never
+  `meta.blockTime` (a field that does not exist; the R2 shape silently discarded the
+  chain's verified time). Seconds are converted to epoch ms once, at the boundary.
+- Absent stays absent: `verifiedExecutedAtMs` / `verifiedFailedAtMs` are omitted, the
+  expense row persists `verified_at IS NULL` with `accounting_date_uncertain = TRUE`,
+  and the accounting date follows the B-08 policy (verified time, else the persisted
+  submission time). `Date.now()` is NEVER labeled chain-verified.
+- Tests: `tests/financial/bookingLedgerFields.test.ts` finding-8 uncertainty block,
+  `tests/integration/mb00bR2Acceptance.test.ts` (PG persisted uncertainty invariant:
+  `verified_at IS NULL ⇔ accounting_date_uncertain`), live-provider fixtures.
+  Grade: CI_VERIFIED.
+
+**Finding 5 — failed fees bind to the GENUINE FAILED execution identity**
+(`src/state/executions.ts`, `src/execution/executor.ts`, `src/execution/reconciliationRunner.ts`)
+- `assertFailedExecutionBinding` refuses any expense whose execution row does not exist,
+  is not FAILED, or carries a different signature — binding happens AFTER the FAILED
+  status is durably written.
+- `buildFailedTxExpenseRecord` is the single authoritative construction: fail-closed on
+  a malformed fee, B-08 accounting-date policy, uncertainty explicit through the absent
+  `verifiedAtMs`.
+- `FailedTxExpenseConflictError`: a replay of the same signature with DIFFERENT evidence
+  (fee, execution/proposal/request identity, accounting date, verified-time presence)
+  is a typed refusal on BOTH backends; an identical replay is an idempotent no-op.
+- The Postgres store writes the immutable expense row AND the day's
+  `daily_pnl.failed_tx_fees_lamports` aggregate in ONE transaction (row inserted ⇒
+  aggregate moved; contradictory replay ⇒ nothing moved). The day-loss gate input is
+  `netRealizedLamports − failedTxFeesLamports` (`src/risk/engine.ts`).
+- Tests: `tests/financial/failedTxExpenses.test.ts`, `referenceModel.test.ts`,
+  `tests/integration/mb00bR2Acceptance.test.ts` (23503 FK refusals, append-only ledger,
+  atomic day aggregate, contradictory-replay refusal). Grade: CI_VERIFIED.
+
+**Finding 6 — accounting obligations make "empty tables" ≠ VERIFIED_ZERO**
+(`src/state/dailyPnl.ts`, `src/state/executions.ts`, `src/risk/engine.ts`)
+- `DayObligationCounts { open, quarantined, missingExpenses }`, submission-date-scoped
+  (`submission date ≤ probed day`), identical semantics on both backends: SUBMITTED/
+  UNKNOWN outcomes, CONFIRMED-unbooked repair rows, quarantined events, and landed-
+  FAILED non-simulation signatures without an expense record all count.
+- `getDayAccountingStatus` returns VERIFIED_ZERO only when no fills, no expenses, no
+  record AND no open obligation/missing expense/quarantined event is in scope; anything
+  else is RECORDED_COMPLETE, INCOMPLETE or UNKNOWN. Probe failure throws → entry gates
+  fail closed; exits stay available (side-aware gates unchanged).
+- Tests: `tests/financial/obligationProbe.test.ts` (in-memory counts, wired
+  completeness, fail-closed BUY gate with exits available), `mb00bR2Acceptance.test.ts`
+  finding-6 block (Postgres parity). Grade: CI_VERIFIED.
+
+**Finding 7 — durable accounting enforced at STARTUP**
+(`src/app/productionBootstrap.ts`)
+- `DATABASE_URL` is required for live AND persistent paper operation: without it,
+  startup throws `PRODUCTION_STARTUP_REFUSED_NO_DURABLE_DB`. In-memory stores are only
+  authorized by an explicit test-only env flag (`MB00B_IN_MEMORY_ACCOUNTING_AUTHORIZED`
+  verbatim), never for `TRADING_MODE=live`, never a default.
+- Tests: `tests/app/productionBootstrap.test.ts` (refusal without DATABASE_URL, flag-
+  gated memory mode, live mode never authorized in memory). Grade: CI_VERIFIED.
+
+**Finding 8 — one canonical ledger row per trade request; signature-bound convergence**
+(`src/execution/fillBookkeeper.ts`, migration 020 §(3))
+- The canonical bookkeeper compares `txSignature` on ledger convergence (both backends)
+  and reports `duplicateLedgerRows` as corrupt evidence; a partial UNIQUE index
+  (`idx_position_fills_canonical_trade_request` WHERE booking_provenance = 'CANONICAL')
+  makes double-booked canonical evidence UNWRITABLE at the database boundary. LEGACY
+  rows are out of scope and preserved verbatim.
+- Tests: `tests/financial/bookingLedgerFields.test.ts` finding-8 blocks (signature
+  conflict, production-faithful LEDGER shape), PG suite (direct-SQL refusal). Grade:
+  CI_VERIFIED.
+
+**Finding 9 — grandfathered vs canonical executions, forward binding + migration 020**
+(`db/migrations/020_mb00b_r3_financial_integrity.sql`)
+- `executions.canonical_evidence_grandfathered` distinguishes historical rows (one-time
+  ledger-guarded backfill, never re-scanned) from every new canonical row. A forward-
+  binding trigger refuses a non-grandfathered BOOKED stamp without COMPLETE canonical
+  fill evidence.
+- Expense identity FKs (`failed_transaction_expenses → executions / trade_proposals`)
+  are NOT VALID: they bind every new write (23503 on non-existent identities) without
+  scanning history — upgrade-safe and replay-safe.
+- Migration verified in THREE states: fresh full-migration, upgrade 001→019 → 020
+  (grandfathered stamped exactly once), and ≥2 full replays staying inert (ledger
+  marker row count stays 1). Tests: `mb00bR2Acceptance.test.ts` migration-020 blocks;
+  direct `migrate.ts` fresh + double-replay runs against PostgreSQL 16.
+  Grade: CI_VERIFIED.
+
+**WP4 — independent reference model extends to failed expenses (finding 9 evidence)**
+`tests/financial/referenceModel.test.ts` imports NO production accounting formulas and
+now also tracks each day's failed-expense column independently: out-of-order booking,
+contradictory expense replays, and the operational day-loss identity
+(net realized − failed fees) are compared against the production stores.
+
+**Integration fixture plumbing (no assertion change)** — migration 020's identity FKs
+mean any TRUNCATE of `executions`/`trade_proposals` must include
+`failed_transaction_expenses` in the same statement. The MB-00A and MB-00B golden-fixture
+integration suites' reset helpers were extended accordingly (the same FK-safe pattern
+the R3 suites and e2e already used). Every assertion in those suites is byte-identical.
+
+**Regression verification (final revision)** — TypeScript compilation clean; ESLint
+clean; unit suite 97 suites / 813 tests green locally; real PostgreSQL 16 + Redis
+integration suites 4/4 green, 123 tests. The truncated `.mb00b-r3-delivery.b64`
+checkpoint artifact was removed from the tree (it is dead weight and forbidden as a
+recovery mechanism).
+
+**Boundary compliance** — PR #2 not merged; MB-00C not started; production automatic
+reconciliation booking remains prohibited (A-03 boundary untouched, runner unscheduled);
+live trading remains unauthorized (provider guards untouched); no production automatic
+reconciliation or live trading enabled.
+
 ## 13. Four-line conclusion
 
 ```text

@@ -174,7 +174,10 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
 
   const reset = async (): Promise<void> => {
     await pool.query(
-      'TRUNCATE executions, position_fills, positions, trade_proposals, signals, daily_pnl, tokens',
+      // FK-safe reset: migration 020 binds failed_transaction_expenses to
+      // executions and trade_proposals, so it must be truncated in the same
+      // statement (matches the mb00bR2Acceptance/e2e reset contract).
+      'TRUNCATE failed_transaction_expenses, executions, position_fills, positions, trade_proposals, signals, daily_pnl, tokens',
     );
     await pool.query(
       `INSERT INTO tokens (mint) VALUES ('${MINT}'), ('UPG-MINT') ON CONFLICT DO NOTHING`,

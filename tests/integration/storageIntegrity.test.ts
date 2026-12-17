@@ -142,7 +142,10 @@ describeIf('MB-00A storage integrity (real PostgreSQL)', () => {
 
   const reset = async (): Promise<void> => {
     await pool.query(
-      'TRUNCATE executions, position_fills, positions, trade_proposals, signals, daily_pnl, tokens',
+      // FK-safe reset: migration 020 binds failed_transaction_expenses to
+      // executions and trade_proposals, so it must be truncated in the same
+      // statement (matches the mb00bR2Acceptance/e2e reset contract).
+      'TRUNCATE failed_transaction_expenses, executions, position_fills, positions, trade_proposals, signals, daily_pnl, tokens',
     );
     await pool.query(
       "INSERT INTO tokens (mint) VALUES ('mint-buy'), ('mint-sell'), ('mint-ref') ON CONFLICT DO NOTHING",
@@ -713,7 +716,10 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
 
   beforeEach(async () => {
     await pool.query(
-      'TRUNCATE executions, position_fills, positions, trade_proposals, signals, daily_pnl, tokens',
+      // FK-safe reset: migration 020 binds failed_transaction_expenses to
+      // executions and trade_proposals, so it must be truncated in the same
+      // statement (matches the mb00bR2Acceptance/e2e reset contract).
+      'TRUNCATE failed_transaction_expenses, executions, position_fills, positions, trade_proposals, signals, daily_pnl, tokens',
     );
     await pool.query(
       "INSERT INTO tokens (mint) VALUES ('R-mint-buy'), ('R-mint-sell'), ('R-mint-legacy'), ('R-mint-fail') ON CONFLICT DO NOTHING",
