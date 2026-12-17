@@ -74,6 +74,17 @@ export interface ExecutionStoreFixture {
    * plumbing so the SAME assertions run on every backend.
    */
   ensureProposalRef?: (proposalId: string, tradeRequestId: string) => Promise<void>;
+  /**
+   * MB-00B-R3 (migration 022): BOOKED_LEGACY is reserved for the accepted
+   * classification paths — a LEGACY-provenance ledger fill for the
+   * execution's trade request is the database-observable authorization
+   * token. Tests that exercise the markLegacyBooked contract seed this
+   * precondition through the backend-specific hook (the durable PostgreSQL
+   * boundary refuses the classification without it; the in-memory backend
+   * consults its injected legacy-ledger witness). The contract assertions
+   * themselves are unchanged.
+   */
+  seedLegacyLedgerEvidence?: (tradeRequestId: string, signature: string | null) => Promise<void>;
   dispose?: () => Promise<void>;
 }
 
@@ -350,6 +361,9 @@ export function defineExecutionStoreContract(
       await saveExec(legacy);
       await saveExec(unknown);
 
+      // MB-00B-R3 (migration 022): the classification is authorized by its
+      // LEGACY ledger evidence — the fixture models the real precondition.
+      await fixture.seedLegacyLedgerEvidence?.(legacy.tradeRequestId, legacy.txSignature ?? null);
       await fixture.store.markLegacyBooked(legacy.id);
       const quarantined = await fixture.store.listBookingQuarantine(10);
       expect(quarantined.map((x) => x.id)).toContain(unknown.id);
@@ -473,11 +487,31 @@ export function defineExecutionStoreContract(
     it('markLegacyBooked classifies WITHOUT fabricating a booking timestamp', async () => {
       const e = exec({ status: 'CONFIRMED' });
       await saveExec(e);
+      // MB-00B-R3 (migration 022): the classification is authorized by its
+      // LEGACY ledger evidence — the fixture models the real precondition
+      // (a legacy fill for this trade request, as the canonical bookkeeper
+      // verifies before its LEDGER verdict). The contract assertions are
+      // unchanged: classification only, no fabricated timestamp/evidence.
+      await fixture.seedLegacyLedgerEvidence?.(e.tradeRequestId, e.txSignature ?? null);
       await fixture.store.markLegacyBooked(e.id);
       const loaded = (await fixture.store.getById(e.id))!;
       expect(loaded.bookingState).toBe('BOOKED_LEGACY');
       expect(loaded.bookedAt ?? null).toBeNull(); // no fabricated timestamp
       expect(loaded.fillEvidence ?? null).toBeNull(); // no fabricated evidence
+    });
+
+    it('markLegacyBooked without ledger evidence is refused — no unauthorized legacy classification (migration 022)', async () => {
+      const e = exec({ status: 'CONFIRMED' });
+      await saveExec(e);
+      // NO seedLegacyLedgerEvidence call: the row carries no legacy fill.
+      await fixture.store.markLegacyBooked(e.id);
+      const loaded = (await fixture.store.getById(e.id))!;
+      // The classification is refused at the persistence boundary — the row
+      // stays unclassified (the durable PostgreSQL trigger refuses with
+      // 23514; the Postgres store's EXISTS guard and the in-memory witness
+      // write nothing).
+      expect(loaded.bookingState ?? null).toBeNull();
+      expect(loaded.bookedAt ?? null).toBeNull();
     });
 
     it('markBooked / markLegacyBooked never mutate a quarantined UNKNOWN row', async () => {

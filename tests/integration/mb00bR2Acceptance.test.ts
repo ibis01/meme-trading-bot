@@ -186,18 +186,25 @@ describeIf('MB-00B-R2 acceptance closure (real PostgreSQL)', () => {
   /**
    * MB-00B-R2 (B-15 crash window): the fill is committed in the ledger but
    * the execution row's booking stamp was lost — the exact pre-state the
-   * LEDGER convergence branch exists for. Clears ONLY the execution row's
-   * booking stamp (the fill itself is untouched).
+   * LEDGER convergence branch exists for.
+   *
+   * MB-00B-R3 (migration 022): canonical evidence is IMMUTABLE once written
+   * on a non-grandfathered row — the crash-window pre-state can no longer be
+   * FORGED by nulling a stamped row's evidence through direct SQL (that is
+   * precisely the bypass the migration closes). The fixture therefore seeds
+   * the pre-state directly: the stamped row is replaced by the SAME
+   * execution identity WITHOUT its booking stamp (the row as it would exist
+   * had the stamp never been committed), while the ledger fill is untouched.
+   * The LEDGER-convergence assertions are unchanged.
    */
   const clearBookingStamp = async (executionId: string): Promise<void> => {
+    const row = (await pool.query(`SELECT * FROM executions WHERE id = $1`, [executionId])).rows[0];
+    if (!row) throw new Error('clearBookingStamp: execution row not found');
+    await pool.query(`DELETE FROM executions WHERE id = $1`, [executionId]);
     await pool.query(
-      `UPDATE executions SET booked_at = NULL, booking_state = NULL,
-         filled_amount_sol = NULL, filled_token_amount = NULL, filled_token_amount_raw = NULL,
-         fill_side = NULL, filled_lamports = NULL, fee_lamports = NULL, token_decimals = NULL,
-         consideration_lamports = NULL, rent_lamports = NULL, wallet_delta_lamports = NULL,
-         other_flow_lamports = NULL, token_delta_raw = NULL, verified_executed_at = NULL
-       WHERE id = $1`,
-      [executionId],
+      `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, executed_at)
+       VALUES ($1, $2, $3, $4, 'CONFIRMED', $5)`,
+      [row.id, row.proposal_id, row.trade_request_id, row.tx_signature, row.executed_at],
     );
   };
 
@@ -211,10 +218,14 @@ describeIf('MB-00B-R2 acceptance closure (real PostgreSQL)', () => {
       const proposalId = randomUUID();
       const tr = `tr:${randomUUID()}`;
       await proposals.save(mkProposal(proposalId, tr, 'BUY'));
+      // MB-00B-R3 (migration 022): a CONFIRMED execution carries its
+      // transaction signature — the fixture models the real production shape
+      // (the migration-022 signature-identity binding refuses signature-less
+      // CONFIRMED rows).
       await pool.query(
-        `INSERT INTO executions (id, proposal_id, trade_request_id, status, executed_at)
-         VALUES ($1, $2, $3, 'CONFIRMED', NOW())`,
-        [executionId, proposalId, tr],
+        `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, executed_at)
+         VALUES ($1, $2, $3, $4, 'CONFIRMED', NOW())`,
+        [executionId, proposalId, tr, `sig_${executionId}`],
       );
       const pos = await pool.query(
         `INSERT INTO positions (token_mint, quantity_raw, total_cost_basis_lamports, token_decimals, cost_basis_state, quantity, avg_cost_sol)

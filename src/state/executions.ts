@@ -200,6 +200,24 @@ export interface BookingEvidenceConflict {
 }
 
 /**
+ * MB-00B-R3 (migration 022 parity): typed refusal for a booking-state
+ * machine violation on the in-memory backend — the twin of migration 022's
+ * NOT VALID CHECK constraints (a financially-booked class requires the
+ * verified CONFIRMED outcome; BOOKED requires its booking timestamp).
+ * The message intentionally starts with `BOOKING_` so the reconciliation
+ * runner's failure classifier routes it into the booking-failure lane.
+ */
+export class BookingStateMachineViolationError extends Error {
+  constructor(
+    readonly executionId: string,
+    readonly violation: string,
+  ) {
+    super(`BOOKING_STATE_MACHINE_VIOLATION(${executionId}): ${violation}`);
+    this.name = 'BookingStateMachineViolationError';
+  }
+}
+
+/**
  * MB-00A (acceptance item A-02): typed conflict error for a booking replay
  * whose immutable evidence contradicts what was already recorded.
  *
@@ -369,7 +387,48 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
   private readonly bySignature = new Map<string, string>();
   private readonly byIdOrder: string[] = [];
 
+  /**
+   * MB-00B-R3 (migration 022 parity): the durable PostgreSQL boundary binds
+   * the booking state machine and the BOOKED_LEGACY ledger-evidence
+   * precondition. The in-memory twin carries the SAME contract where the
+   * backend can observe the facts:
+   *   • save() refuses a financially-booked classification on a row whose
+   *     execution status is not CONFIRMED, and a BOOKED stamp without its
+   *     booking timestamp (migration 022 NOT VALID CHECK parity);
+   *   • updateStatus refuses to move a financially-booked row out of the
+   *     verified CONFIRMED state (FAILED/SUBMITTED/UNKNOWN are never
+   *     financially booked — migration 022 state machine parity);
+   *   • markLegacyBooked consults the injected legacy-ledger witness when
+   *     one is provided (migration 022 LEGACY-fill precondition parity).
+   *     Without an injected witness the in-memory backend keeps the
+   *     trusted-caller contract — it has no ledger visibility of its own,
+   *     and every production call site invokes markLegacyBooked only after
+   *     the canonical bookkeeper's LEDGER verdict (documented exception,
+   *     audit §13).
+   */
+  constructor(
+    private readonly legacyLedgerWitness?: { hasLegacyFill(tradeRequestId: string): boolean },
+  ) {}
+
   async save(e: StoredExecution): Promise<void> {
+    // MB-00B-R3 (migration 022 parity): the booking state machine binds
+    // in-memory persistence exactly like the PostgreSQL CHECK constraints
+    // bind durable rows. A financially-booked class requires the verified
+    // CONFIRMED outcome; BOOKED additionally requires its booking timestamp.
+    if (e.bookingState === 'BOOKED' || e.bookingState === 'BOOKED_LEGACY') {
+      if (e.status !== 'CONFIRMED') {
+        throw new BookingStateMachineViolationError(
+          e.id,
+          `booking_state=${e.bookingState} requires status=CONFIRMED (got ${e.status}) — a FAILED/SUBMITTED/UNKNOWN outcome is never financially booked (migration 022 state machine)`,
+        );
+      }
+      if (e.bookingState === 'BOOKED' && !e.bookedAt) {
+        throw new BookingStateMachineViolationError(
+          e.id,
+          'booking_state=BOOKED requires booked_at — a booking stamp without its booking timestamp is unwritable (migration 022 state machine)',
+        );
+      }
+    }
     // Rule 24: tx_signature uniqueness — refuse duplicates silently
     if (e.txSignature && this.bySignature.has(e.txSignature)) return;
     if (!this.byId.has(e.id)) this.byIdOrder.push(e.id);
@@ -394,7 +453,20 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
 
   async updateStatus(id: string, status: ExecutionStatus, error?: string): Promise<void> {
     const e = this.byId.get(id);
-    if (e) this.byId.set(id, { ...e, status, error });
+    if (!e) return;
+    // MB-00B-R3 (migration 022 parity): a financially-booked row can never
+    // leave the verified CONFIRMED state — FAILED/SUBMITTED/UNKNOWN are
+    // never financially booked (PostgreSQL NOT VALID CHECK parity).
+    if (
+      (e.bookingState === 'BOOKED' || e.bookingState === 'BOOKED_LEGACY') &&
+      status !== 'CONFIRMED'
+    ) {
+      throw new BookingStateMachineViolationError(
+        id,
+        `booking_state=${e.bookingState} cannot transition to status=${status} — financially booked rows stay CONFIRMED (migration 022 state machine)`,
+      );
+    }
+    this.byId.set(id, { ...e, status, error });
   }
 
   async listUnresolved(limit: number): Promise<StoredExecution[]> {
@@ -505,6 +577,15 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
     if (!e) return;
     // Quarantined rows stay untouched (same immutability rule as markBooked).
     if (e.bookingState === 'UNKNOWN') return;
+    // MB-00B-R3 (migration 022 parity): BOOKED_LEGACY is reserved for the
+    // accepted classification paths. When the legacy-ledger witness is
+    // injected, the classification requires the ledger-evidence
+    // precondition — the in-memory twin of migration 022's trigger and of
+    // the Postgres store's EXISTS guard. Without a witness the trusted-
+    // caller contract applies (no ledger visibility; documented exception).
+    if (this.legacyLedgerWitness && !this.legacyLedgerWitness.hasLegacyFill(e.tradeRequestId)) {
+      return;
+    }
     // No timestamp: we only KNOW the ledger evidence, not when it happened.
     this.byId.set(id, {
       ...e,
@@ -822,9 +903,25 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
   async markLegacyBooked(id: string): Promise<void> {
     // Classification only — no booking timestamp is fabricated here.
     // Quarantined rows stay untouched (same immutability rule as markBooked).
+    //
+    // MB-00B-R3 (migration 022): BOOKED_LEGACY is reserved for the accepted
+    // classification paths — the store itself refuses to classify a row
+    // unless a LEGACY-provenance ledger fill exists for the row's trade
+    // request (the same precondition the canonical bookkeeper verifies
+    // before its LEDGER verdict, and the ONLY condition under which the
+    // executor / reconciliation runner call this method). The migration-022
+    // trigger is the authoritative database boundary; this EXISTS guard
+    // keeps the store contract fail-closed on its own — an unauthorized
+    // legacy classification writes zero rows.
     await this.pool.query(
       `UPDATE executions SET booking_state = COALESCE(booking_state, 'BOOKED_LEGACY')
-       WHERE id = $1 AND (booking_state IS NULL OR booking_state <> 'UNKNOWN')`,
+       WHERE id = $1
+         AND (booking_state IS NULL OR booking_state <> 'UNKNOWN')
+         AND EXISTS (
+           SELECT 1 FROM position_fills f
+            WHERE f.trade_request_id = executions.trade_request_id
+              AND f.booking_provenance = 'LEGACY'
+         )`,
       [id],
     );
   }

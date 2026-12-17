@@ -170,6 +170,27 @@ describeIf('MB-00A storage integrity (real PostgreSQL)', () => {
     );
   };
 
+  /**
+   * MB-00B-R3 (migration 022): materialize the LEGACY-provenance ledger fill
+   * that authorizes a BOOKED_LEGACY classification — the durable boundary
+   * (migration 022 trigger + the store's EXISTS guard) refuses the
+   * classification without it. The fixture models the real precondition:
+   * a position + fill from the legacy confirm path, stamped LEGACY exactly
+   * the way migration 017 stamped every pre-classification fill.
+   */
+  const seedLegacyLedgerEvidence = async (tradeRequestId: string, signature: string | null): Promise<void> => {
+    await pool.query(
+      `INSERT INTO positions (token_mint, quantity, avg_cost_sol)
+       VALUES ('mint-ref', 100, 0.0005)`,
+    );
+    const posId = (await pool.query(`SELECT id FROM positions WHERE token_mint = 'mint-ref' LIMIT 1`)).rows[0].id;
+    await pool.query(
+      `INSERT INTO position_fills (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature, booking_provenance)
+       VALUES ($1, $2, 'BUY', 100, 0.0005, 0.05, $3, 'LEGACY')`,
+      [posId, tradeRequestId, signature],
+    );
+  };
+
   // ── the SAME contract suite as the in-memory backend ──────────────────
   defineProposalStoreContract('postgres', async () => {
     await reset();
@@ -178,7 +199,7 @@ describeIf('MB-00A storage integrity (real PostgreSQL)', () => {
 
   defineExecutionStoreContract('postgres', async () => {
     await reset();
-    return { store: executions, ensureProposalRef };
+    return { store: executions, ensureProposalRef, seedLegacyLedgerEvidence };
   });
 
   // ── database-level CHECK enforcement (defense in depth, MB-00A §5) ────
@@ -963,8 +984,8 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
 
     const { exec } = await seedUnbooked('R-mint-legacy', 'BUY');
     await pool.query(
-      `INSERT INTO position_fills (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature)
-       VALUES ($1, $2, 'BUY', 100, 0.0005, 0.05, $3)`,
+      `INSERT INTO position_fills (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature, booking_provenance)
+       VALUES ($1, $2, 'BUY', 100, 0.0005, 0.05, $3, 'LEGACY')`,
       [posId, exec.tradeRequestId, exec.txSignature],
     );
 

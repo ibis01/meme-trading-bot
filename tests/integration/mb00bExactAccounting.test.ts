@@ -226,10 +226,14 @@ describeIf('MB-00B exact accounting (real PostgreSQL)', () => {
       const proposalId = randomUUID();
       const tr = `tr:${randomUUID()}`;
       await proposals.save(mkProposal(proposalId, tr, 'BUY'));
+      // MB-00B-R3 (migration 022): a CONFIRMED execution carries its
+      // transaction signature — the fixture models the real production shape
+      // (the migration-022 signature-identity binding refuses signature-less
+      // CONFIRMED rows).
       await pool.query(
-        `INSERT INTO executions (id, proposal_id, trade_request_id, status, executed_at)
-         VALUES ($1, $2, $3, 'CONFIRMED', NOW())`,
-        [executionId, proposalId, tr],
+        `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, executed_at)
+         VALUES ($1, $2, $3, $4, 'CONFIRMED', NOW())`,
+        [executionId, proposalId, tr, `sig_${executionId}`],
       );
       const pos = await pool.query(
         `INSERT INTO positions (token_mint, quantity_raw, total_cost_basis_lamports, token_decimals, cost_basis_state, quantity, avg_cost_sol)

@@ -15,6 +15,23 @@ defineProposalStoreContract('in-memory', async () => ({
   store: new InMemoryProposalStore(),
 }));
 
-defineExecutionStoreContract('in-memory', async () => ({
-  store: new InMemoryExecutionStore(),
-}));
+/**
+ * MB-00B-R3 (migration 022): the in-memory execution store carries the
+ * migration-022 BOOKED_LEGACY ledger-evidence parity guard through an
+ * injected legacy-ledger witness — the in-memory twin of the durable
+ * PostgreSQL boundary (migration 022's trigger + the Postgres store's
+ * EXISTS guard). The seeding hook records the precondition exactly the way
+ * the Postgres factory materializes the LEGACY fill row.
+ */
+defineExecutionStoreContract('in-memory', async () => {
+  const legacyLedger = new Set<string>();
+  const store = new InMemoryExecutionStore({
+    hasLegacyFill: (tradeRequestId: string) => legacyLedger.has(tradeRequestId),
+  });
+  return {
+    store,
+    seedLegacyLedgerEvidence: async (tradeRequestId: string) => {
+      legacyLedger.add(tradeRequestId);
+    },
+  };
+});
