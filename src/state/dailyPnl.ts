@@ -1,5 +1,6 @@
 import { Pool } from 'pg';
 import { lamports, Lamports } from '../financial/exact';
+import { DayObligationCounts, DayObligationProbe } from './executions';
 
 export interface PnlStore {
   getToday(): Promise<number>;
@@ -69,15 +70,23 @@ export interface ExactPnlBooking {
  * (an empty automatic repair queue is not complete financial state):
  *
  *   VERIFIED_ZERO     — no canonical SELL fills and no failed-tx expenses
- *                       exist for the date AND no record exists: the day's
- *                       zero PnL is verified, not assumed.
+ *                       exist for the date AND no record exists AND no open
+ *                       financial obligation could still belong to the day
+ *                       (MB-00B-R3 finding 6): the day's zero PnL is
+ *                       verified, not assumed.
  *   RECORDED_COMPLETE — a record exists and every exact column equals the
- *                       Σ of its booked fills (+ failed-tx expenses).
+ *                       Σ of its booked fills (+ failed-tx expenses), with
+ *                       no open obligation outstanding.
  *   INCOMPLETE        — a record exists but does NOT reconcile with the
- *                       booked fills/expenses (missing or double booking).
+ *                       booked fills/expenses (missing or double booking),
+ *                       OR an open obligation (SUBMITTED/UNKNOWN outcome,
+ *                       CONFIRMED-unbooked repair row) or a missing
+ *                       failed-fee expense record could still belong to
+ *                       the day.
  *   UNKNOWN           — the day's accounting cannot be verified (e.g.
  *                       LEGACY fills whose exact amounts were never
- *                       derivable), or the probe itself failed.
+ *                       derivable, a quarantined financial event, or a
+ *                       probe failure).
  */
 export type DayAccountingState = 'VERIFIED_ZERO' | 'RECORDED_COMPLETE' | 'INCOMPLETE' | 'UNKNOWN';
 
@@ -142,6 +151,16 @@ export class InMemoryPnlStore implements PnlStore, ExactPnlStore {
    */
   private journal = new Map<string, ExactPnlBooking[]>();
   private failedFeeJournal = new Map<string, bigint>();
+
+  private obligations?: DayObligationProbe;
+
+  constructor(obligations?: DayObligationProbe) {
+    this.obligations = obligations;
+  }
+
+  wireObligations(probe: DayObligationProbe): void {
+    this.obligations = probe;
+  }
 
   async getToday(): Promise<number> {
     return this.store.get(todayUtc()) ?? 0;
@@ -228,11 +247,19 @@ export class InMemoryPnlStore implements PnlStore, ExactPnlStore {
       netRealizedLamports: fills.reduce((a, b) => a + b.netRealizedLamports, 0n),
       failedTxFeesLamports: failedFees,
     };
+    const obligations: DayObligationCounts = this.obligations
+      ? await this.obligations.countsForDay(accountingDate)
+      : { open: 0, quarantined: 0, missingExpenses: 0 };
+    if (obligations.quarantined > 0) {
+      return { state: 'UNKNOWN', provenance: day ? 'RECORDED' : 'NO_RECORD', fillSums };
+    }
     if (!day && fills.length === 0 && failedFees === 0n) {
-      return { state: 'VERIFIED_ZERO', provenance: 'NO_RECORD', fillSums };
+      if (obligations.open === 0 && obligations.missingExpenses === 0) {
+        return { state: 'VERIFIED_ZERO', provenance: 'NO_RECORD', fillSums };
+      }
+      return { state: 'INCOMPLETE', provenance: 'NO_RECORD', fillSums };
     }
     if (!day) {
-      // Fills/expenses exist but no day record — booking anomaly.
       return { state: 'INCOMPLETE', provenance: 'NO_RECORD', fillSums };
     }
     const matches =
@@ -241,8 +268,11 @@ export class InMemoryPnlStore implements PnlStore, ExactPnlStore {
       day.feesLamports === fillSums.feesLamports &&
       day.netRealizedLamports === fillSums.netRealizedLamports &&
       day.failedTxFeesLamports === fillSums.failedTxFeesLamports;
+    if (matches && obligations.open === 0 && obligations.missingExpenses === 0) {
+      return { state: 'RECORDED_COMPLETE', provenance: 'RECORDED', fillSums };
+    }
     return {
-      state: matches ? 'RECORDED_COMPLETE' : 'INCOMPLETE',
+      state: 'INCOMPLETE',
       provenance: 'RECORDED',
       fillSums,
     };
@@ -362,6 +392,19 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
    * exact amounts were never derivable); a row that disagrees with its
    * fills is INCOMPLETE; a clean day with neither fills nor expenses nor a
    * record is VERIFIED_ZERO.
+   *
+   * MB-00B-R3 (finding 6): the probe also counts the day's open FINANCIAL
+   * OBLIGATIONS (identical submission-date-scoped semantics to the
+   * in-memory probe — contract parity):
+   *   • quarantined financial events (booking_state = UNKNOWN) make the day
+   *     UNKNOWN — their amounts are unknowable, their days unverifiable;
+   *   • open obligations (SUBMITTED/UNKNOWN outcomes, CONFIRMED-unbooked
+   *     repair rows) and landed-FAILED executions with a real (non-
+   *     simulation) signature but NO expense record make the day INCOMPLETE
+   *     — a day must never be VERIFIED_ZERO merely because the fill table
+   *     and the daily PnL table are both empty.
+   * A booking can only land on or after its submission date, so only
+   * obligations submitted on or before the probed day can belong to it.
    */
   async getDayAccountingStatus(accountingDate: string): Promise<DayAccountingStatus> {
     const sums = await this.pool.query<{
@@ -371,6 +414,9 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
       net: string;
       legacy_count: string;
       failed_fees: string;
+      quarantined: string;
+      open: string;
+      missing_expenses: string;
     }>(
       `WITH fill_sums AS (
          SELECT
@@ -383,10 +429,27 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
        ), expense_sums AS (
          SELECT COALESCE(SUM(fee_lamports), 0)::text AS failed_fees
          FROM failed_transaction_expenses WHERE accounting_date = $1::date
+       ), obligations AS (
+         SELECT
+           COUNT(*) FILTER (WHERE booking_state = 'UNKNOWN')::text AS quarantined,
+           COUNT(*) FILTER (WHERE (
+             status IN ('SUBMITTED', 'UNKNOWN')
+             OR (status = 'CONFIRMED' AND booked_at IS NULL AND booking_state IS NULL)
+           ))::text AS open,
+           COUNT(*) FILTER (WHERE status = 'FAILED'
+             AND tx_signature IS NOT NULL AND tx_signature <> ''
+             AND tx_signature NOT LIKE 'paper\\_%' ESCAPE '\\'
+             AND NOT EXISTS (
+               SELECT 1 FROM failed_transaction_expenses e
+                WHERE e.tx_signature = executions.tx_signature
+             ))::text AS missing_expenses
+         FROM executions
+        WHERE (executed_at AT TIME ZONE 'UTC')::date <= $1::date
        )
        SELECT fill_sums.proceeds, fill_sums.gross_pnl, fill_sums.fees, fill_sums.net,
-              fill_sums.legacy_count, expense_sums.failed_fees
-         FROM fill_sums CROSS JOIN expense_sums`,
+              fill_sums.legacy_count, expense_sums.failed_fees,
+              obligations.quarantined, obligations.open, obligations.missing_expenses
+         FROM fill_sums CROSS JOIN expense_sums CROSS JOIN obligations`,
       [accountingDate],
     );
     const s = sums.rows[0];
@@ -397,9 +460,25 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
       netRealizedLamports: BigInt(s.net),
       failedTxFeesLamports: BigInt(s.failed_fees),
     };
+    const obligations = {
+      quarantined: Number(s.quarantined),
+      open: Number(s.open),
+      missingExpenses: Number(s.missing_expenses),
+    };
     if (BigInt(s.legacy_count) > 0n) {
       // Historical LEGACY fills: exact amounts unknowable — the day cannot
       // be verified complete or zero (explicit historical classification).
+      const day = await this.getExact(accountingDate);
+      return {
+        state: 'UNKNOWN',
+        provenance: day.provenance,
+        fillSums,
+      };
+    }
+    if (obligations.quarantined > 0) {
+      // Quarantined financial events could belong to any day up to the
+      // probed one — the day's accounting is unverifiable while one sits in
+      // scope (identical to the in-memory probe's UNKNOWN).
       const day = await this.getExact(accountingDate);
       return {
         state: 'UNKNOWN',
@@ -429,7 +508,12 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
         fillSums.netRealizedLamports === 0n &&
         fillSums.failedTxFeesLamports === 0n
       ) {
-        return { state: 'VERIFIED_ZERO', provenance: 'NO_RECORD', fillSums };
+        if (obligations.open === 0 && obligations.missingExpenses === 0) {
+          return { state: 'VERIFIED_ZERO', provenance: 'NO_RECORD', fillSums };
+        }
+        // No record, no fills, no expenses — but an obligation submitted on
+        // or before this day could still belong to it. Never VERIFIED_ZERO.
+        return { state: 'INCOMPLETE', provenance: 'NO_RECORD', fillSums };
       }
       // Fills/expenses exist but the day record never received them.
       return { state: 'INCOMPLETE', provenance: 'NO_RECORD', fillSums };
@@ -441,8 +525,13 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
       BigInt(String(r.fees_lamports)) === fillSums.feesLamports &&
       BigInt(String(r.net_realized_lamports)) === fillSums.netRealizedLamports &&
       BigInt(String(r.failed_tx_fees_lamports ?? '0')) === fillSums.failedTxFeesLamports;
+    if (matches && obligations.open === 0 && obligations.missingExpenses === 0) {
+      return { state: 'RECORDED_COMPLETE', provenance: 'RECORDED', fillSums };
+    }
+    // Either the row disagrees with its inputs, or an open obligation /
+    // missing expense record could still belong to the day.
     return {
-      state: matches ? 'RECORDED_COMPLETE' : 'INCOMPLETE',
+      state: 'INCOMPLETE',
       provenance: 'RECORDED',
       fillSums,
     };
