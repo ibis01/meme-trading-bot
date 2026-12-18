@@ -1,6 +1,12 @@
 import { Pool } from 'pg';
 import { lamports, Lamports, shiftUtcDate } from '../financial/exact';
 import { DayObligationCounts, DayObligationProbe } from './executions';
+import {
+  AccountingGate,
+  applyAccountingGate,
+  GateParticipatingStore,
+  sharedInMemoryAccountingGate,
+} from './inMemoryAccountingGate';
 
 export interface PnlStore {
   getToday(): Promise<number>;
@@ -154,7 +160,7 @@ function zeroDay(): DailyPnlExact {
   };
 }
 
-export class InMemoryPnlStore implements PnlStore, ExactPnlStore {
+export class InMemoryPnlStore implements PnlStore, ExactPnlStore, GateParticipatingStore {
   private store = new Map<string, number>();
   private exactStore = new Map<string, DailyPnlExact>();
   /**
@@ -167,8 +173,20 @@ export class InMemoryPnlStore implements PnlStore, ExactPnlStore {
 
   private obligations?: DayObligationProbe;
 
-  constructor(obligations?: DayObligationProbe) {
+  /**
+   * MB-00B-R6: the store participates in the SHARED accounting transaction
+   * gate (every async method) — the same boundary as the position ledger,
+   * the execution store and the proposal store.
+   */
+  /** MB-00B-R6: the gate this store participates in (set by the constructor). */
+  declare readonly accountingGate: AccountingGate;
+
+  constructor(
+    obligations?: DayObligationProbe,
+    private readonly gate: AccountingGate = sharedInMemoryAccountingGate,
+  ) {
     this.obligations = obligations;
+    applyAccountingGate(this, this.gate);
   }
 
   wireObligations(probe: DayObligationProbe): void {

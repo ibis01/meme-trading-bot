@@ -1606,6 +1606,328 @@ now atomic; the probe window ADDS a boundary — uncertain fees can no longer
 conceal on the adjacent day); no credentials or secrets introduced; the CI
 workflow contains no skipped or continue-on-error paths.
 
+## 13-R6. MB-00B-R6 — Transaction Isolation and Final Financial Acceptance
+
+Status: **IMPLEMENTATION COMPLETE — AWAITING INDEPENDENT ACCEPTANCE** (not
+self-certified; the acceptance verdict belongs to the independent re-audit).
+
+The independent review of the R5 in-memory rollback implementation identified
+one suspected transaction-isolation defect (R6-01): a failed booking's
+whole-store snapshot restore could erase an unrelated concurrent operation's
+committed changes, because the R4-06 `bookingChain` serializes only ONE
+bookkeeper instance's OWN bookings. The finding was treated as a suspected
+defect, REPRODUCED deterministically (nine red tests, controlled promises,
+explicit execution ordering — no sleeps, no probabilistic stress), and closed
+with the smallest architectural correction that enforces the required
+guarantees: ONE shared accounting transaction gate across the participating
+in-memory stores. NO migration was needed; migrations 001–024 are UNCHANGED;
+the PostgreSQL backend is UNCHANGED (its transaction contract was
+independently re-verified, §13-R6 Phase D below).
+
+### Baseline
+
+- Authoritative audited HEAD: `4776e5b151bda793ad6aeb480e6045c867f5057c`
+  (verified live against PR #2 on GitHub — HEAD matched exactly; PR open,
+  unmerged, mergeable_state clean).
+- Verified GitHub CI run for that HEAD:
+  https://github.com/ibis01/meme-trading-bot/actions/runs/50368691327
+- Baseline suites reproduced locally on PostgreSQL 16.4 + Redis 8.12.2:
+  typecheck + ESLint clean; unit **101 suites / 864 tests** green;
+  integration **9 suites / 327 tests** green. (Suite-count reconciliation:
+  see "Unit-suite count reconciliation" below.)
+
+### Phase A — concurrency ownership matrix (in-memory backend)
+
+| Operation (source) | Stores mutated | Synchronization | Suspension points inside the mutation sequence |
+| --- | --- | --- | --- |
+| Booking envelope — `InMemoryFillBookkeeper.applyConfirmedFillLocked` (src/execution/fillBookkeeper.ts) | positions (`openExact`/`closeExact`), pnl (`bookExact`, SELL), executions (`markBooked`), proposals (`updateStatus`) | R4-06 `bookingChain` — PER-INSTANCE only | YES — awaits between position → PnL → evidence → status stages; whole-store snapshots captured before the first mutation and restored on ANY failure (R5-04) |
+| Immediate confirm — `TradeExecutor` (src/execution/executor.ts:291-347) | executions (`save`), proposals (`updateStatus` CONFIRMED/SUBMITTED/UNKNOWN/FAILED), failed-fee expenses → pnl mirror, then the booking envelope | idempotency lock per tradeRequestId only | YES |
+| Reconciliation runner — `ReconciliationRunner.resolveOne` (src/execution/reconciliationRunner.ts:159-171) | executions (`updateStatus` FAILED), proposals (`updateStatus` FAILED), failed-fee expenses → pnl mirror, then booking + `convergeReconciliation` | none beyond the shared bookkeeper's chain | YES |
+| Convergence — `InMemoryExecutionStore.convergeReconciliation` (src/state/executions.ts) | executions (classification), proposals (promotion) | one synchronous event-loop-atomic write section (no awaits INSIDE the write block); snapshot+restore | YES — the legacy-witness await runs BEFORE the write section |
+| Failed-fee recording — `InMemoryFailedTxExpenseStore.recordFailedTxExpense` (src/state/executions.ts) | expense ledger + pnl (`bookFailedTxFee` mirror) | none | YES — the mirror await |
+| Risk engine / day-completeness probe / exit monitor (src/risk/, src/app/exitMonitor.ts:89) | READ positions, pnl, executions | none | n/a |
+
+Production overlap that makes the suspected defect REAL (not synthetic): the
+exit monitor runs `executor.execute` on its own `setInterval`
+(src/app/exitMonitor.ts:254, guarded only against ITS OWN overlap) while the
+signal loop runs `executor.execute` on the same shared stores
+(src/app/signalLoop.ts:65) — one bookkeeper instance, four shared stores
+(src/app/bootstrap.ts; src/app/productionBootstrap.ts wires the same for the
+memory backend). The R4-06 bookingChain cannot serialize the executor's
+independent status/expense writes against another execution's booking
+envelope; the runner (the MB-00C component, exercised by 27 test suites)
+overlaps the same way.
+
+Phase A answers (required by the work package):
+
+1. Shared store instances: the executor, the runner, the bookkeeper(s), the
+   witness and the probes all share the SAME four store instances per
+   backend cluster (composition roots above).
+2. Independent synchronization mechanisms: the executor's idempotency lock
+   (per trade request), the bookkeeper's per-instance `bookingChain` — neither
+   covers another component's store writes.
+3. Async suspension points: EVERY mutation sequence listed above contains at
+   least one `await` between its first and last mutation (matrix column 4).
+4. Readers observing partial state: YES (reproduced — B6 baseline showed a
+   position mutated with no booking evidence).
+5. A failed transaction overwriting a successful concurrent operation: YES
+   (reproduced — B4 baseline erased a SUCCESSFULLY booked concurrent
+   booking's fill, stamp and promotion).
+6. Multiple bookkeepers against shared state: possible (two instances share
+   the same stores in the test matrix; nothing in the architecture prevents
+   it) — the per-instance chain does not protect it (reproduced).
+7. Reconciliation overlapping ordinary execution: YES (both run on timers /
+   passes over the same stores; no mutual exclusion existed).
+
+### Phase B — deterministic reproduction (written BEFORE the fix)
+
+New suite `tests/financial/mb00bR6Isolation.test.ts` — 11 tests, controlled
+promises and a first-call-only barrier inside the booking envelope pin the
+exact interleaving: booking A is paused AFTER its rollback snapshots are
+captured, an unrelated legitimate operation B commits through the REAL
+production pathway, A resumes and fails, A's rollback runs.
+
+Baseline results on the audited HEAD `4776e5b1` (RED = defect reproduced):
+
+| Test | Invariant | Baseline result | Reproduced? |
+| --- | --- | --- | --- |
+| B1 unrelated execution-store mutation survives | the executor-style CONFIRMED write keeps its `error` evidence | ERASED by the restore (`Expected "executor-write", Received undefined`) | REPRODUCED |
+| B2 independent proposal transition survives | the restore never resurrects an obsolete status | RESTORED to the obsolete `CONFIRMED` (`Expected "SUBMITTED"`) | REPRODUCED |
+| B3 failed-fee accounting survives | the immutable expense record AND its day mirror stay | record kept, day mirror ERASED (`Expected 5000n, Received 0n`) — ledger/aggregate divergence | REPRODUCED |
+| B4 identical replays, two bookkeepers | exactly one fill; the replay is a no-op | the SUCCESSFUL concurrent booking ERASED wholesale (`position: null`) — a phantom success returned to its caller | REPRODUCED |
+| B4 contradictory evidence, two bookkeepers | exactly one claim wins, the loser refused | same whole-store erasure (`position: null`) | REPRODUCED |
+| B4 one success + one failure | the failure erases nothing of the success | B's committed position/fill/stamp erased | REPRODUCED |
+| B5 convergence under a failing booking | the committed convergence (classification + promotion) survives | convergence effects erased; convergence result was already returned CONVERGED to its caller | REPRODUCED |
+| B5 CONTROL (no injected failure) | both operations persist | (control — passes on baseline) | not applicable |
+| B6 reader isolation | readers observe only a committed boundary state (fully pre or fully post) | PARTIAL state observed (position mutated, execution unstamped) | REPRODUCED |
+| B6 CONTROL (entry gate fail-closed) | the unresolved gate refuses on the observed state | (control — passes on baseline) | not applicable |
+| B7 rollback failure behavior | best-effort complete restore, ORIGINAL error surfaces, further bookings refused | the restore failure REPLACED the original error (`RESTORE_MECHANISM_FAILURE` instead of `FAULT_INJECTED:evidence`) and no refusal latch existed | REPRODUCED |
+
+RED run summary: **9 of 11 failed on the audited baseline** (the 2 passing
+tests are the controls, which prove the fail-closed directions that already
+held). R6-01 is CONFIRMED as a structural defect of the R5 implementation —
+not disproved.
+
+### Phase C — the architectural correction
+
+**One shared accounting transaction gate** (new module
+`src/state/inMemoryAccountingGate.ts`, ~210 lines, no dependencies — Node's
+built-in `async_hooks.AsyncLocalStorage` only):
+
+- `createAccountingGate(name)` — an AsyncLocalStorage-based REENTRANT async
+  mutex. `runExclusive` is the TRANSACTION BOUNDARY (the outermost envelope:
+  the booking, the convergence); `runInTransaction` is what every store
+  method runs through (inline when already inside the transaction's async
+  context, enqueued otherwise). The gate's promise-chain keeps advancing
+  after a failed transaction (R4-06 parity: a failure never poisons the
+  gate), and the returned promise is deliberately detached from the
+  transaction's async context so a caller's continuation cannot bypass the
+  queue after the boundary has closed.
+- `sharedInMemoryAccountingGate` — the module-level DEFAULT cluster gate.
+  Every in-memory store constructed WITHOUT an explicit gate participates in
+  it, so the production composition roots (which construct the stores
+  independently) get ONE coherent boundary with ZERO wiring changes. A store
+  CAN be constructed with an explicit gate to form an isolated cluster.
+- `applyAccountingGate(instance, gate)` — wraps every ASYNC method of the
+  store's prototype (instance own-properties; the AsyncFunction check keeps
+  synchronous methods' synchronous contract; a documented skip list covers
+  the sync methods production always calls from an already-gated context —
+  capture/restore, the synchronous promotion pair, the internal helpers).
+  Reads AND writes are gated: a reader (risk engine, probes, exit monitor)
+  queues behind an active transaction and observes only a committed boundary
+  state — the in-memory analogue of the PostgreSQL transaction snapshot.
+- The booking envelope (`applyConfirmedFill`) runs
+  `snapshot → mutations → commit/restore` inside ONE `gate.runExclusive`
+  section. Because NO unrelated writer can commit inside that section
+  anymore, the R5 whole-store restore can never erase an independently
+  committed operation, no duplicate booking can interleave (the R4-06
+  read-mutate-verify guarantee now holds ACROSS instances sharing stores),
+  and no reader can observe a partially applied transaction.
+- Gate coherence is ENFORCED, not assumed: the bookkeeper refuses (typed,
+  fail closed, BEFORE any mutation) with `BOOKING_GATE_MISCONFIGURED` unless
+  all four stores participate in the SAME gate; the in-memory convergence
+  refuses with `GATE_MISCONFIGURED` when the promotion target's gate differs
+  from the execution store's.
+- B7 hardening: each rollback restore is best-effort and INDEPENDENT (a
+  failing restore never aborts the remaining restores), the ORIGINAL booking
+  error always surfaces (the restore failure is logged with the
+  `BOOKING_ROLLBACK_COMPROMISED` event), and a compromised rollback LATCHES
+  the bookkeeper fail-closed: every further booking is refused with a typed
+  `BOOKING_ROLLBACK_COMPROMISED` refusal — the system refuses unsafe
+  operations whose rollback integrity cannot be guaranteed.
+
+Why NOT another per-instance mutex: the work package explicitly forbids it
+and the reproduction proves why — the defect is a property of the STORE
+CLUSTER (who else can write between capture and restore), not of the
+bookkeeper instance. Alternatives considered: transaction-local staged
+mutations with atomic publication (would require restructuring every store
+mutation into synchronous intent lists — a far larger change to the same
+effect, given the gate already prevents ALL interleaving), and write-set
+conflict detection (cannot produce a SAFE rollback once a foreign write has
+overwritten a key in the failed transaction's write set — it would have to
+fail closed AFTER mutating, which is exactly the window the gate removes).
+The shared gate is the smallest correction that enforces every required
+guarantee: atomic financial completion, isolation from unrelated concurrent
+mutations, no lost updates, no rollback of independently committed
+operations, no duplicate booking, no partial proposal promotion, no
+partially committed PnL, exact integer accounting (untouched — the same
+lamports/base-units arithmetic), reliable failure reporting (original error
++ typed latch), and no unsafe risk authorization from intermediate state.
+
+Phase C results: **all 11 R6 tests GREEN** on the corrected implementation;
+full unit suite **102 suites / 875 tests** green; full integration suite
+**9 suites / 327 tests** green (three consecutive full runs, run 1 on a
+FRESH database — see Phase F); typecheck + ESLint clean; 10 consecutive
+stress runs of the three concurrency suites (35 tests each) — zero flakes,
+zero ordering retries.
+
+### Before-and-after financial state comparisons (failure boundaries)
+
+Every B test compares the FULL financial snapshot at the failure boundary
+(execution record + booking classification, proposal states, position
+quantities, remaining inventory cost basis via `quantityRaw`/`totalCostBasisLamports`,
+fills, day PnL incl. the exact `failedTxFeesLamports` aggregate, wallet
+delta fields, accounting-date attribution via the provenance fields, and the
+repair-queue visibility via `countUnresolvedAccounting`):
+
+| Observable | Baseline (R5 code) | After R6 |
+| --- | --- | --- |
+| Concurrent executor status write (B1) | `error` evidence ERASED | preserved verbatim |
+| Concurrent proposal transition (B2) | obsolete status RESURRECTED | committed status stands |
+| Failed-fee expense (B3) | record kept, day aggregate erased (divergence) | record AND aggregate intact |
+| Successful concurrent booking (B4) | fill + stamp + promotion ERASED (phantom success) | intact; the replay observes `alreadyBooked` |
+| Committed convergence (B5) | classification + promotion erased AFTER the caller was told CONVERGED | intact; convergence is queued behind the booking envelope |
+| Mid-window reader (B6) | partial transaction visible as committed state | only fully-pre or fully-post boundary state observable |
+| Rollback failure (B7) | original error swallowed, partial restore, next booking allowed | complete best-effort restore, original error surfaced, typed fail-closed refusal for all further bookings |
+
+The R5 guarantees are preserved verbatim: a failed booking STILL rolls its
+OWN mutations back to the byte-identical pre-booking state (the B tests
+assert exactly that on both sides), the fault seam still proves rollback at
+every stage, and the typed refusal semantics are unchanged.
+
+### Phase D — PostgreSQL transactional reassessment (independent verification)
+
+The R5 PostgreSQL convergence contract was re-verified by direct source
+review and by the unchanged integration battery on real PostgreSQL 16.4 —
+NO code change was needed or made to the PostgreSQL backend:
+
+- Lock ordering: the canonical booking transaction locks
+  executions → trade_proposals → positions (`SELECT … FOR UPDATE`,
+  src/execution/fillBookkeeper.ts:397/485/689); the convergence locks
+  executions → trade_proposals (src/state/executions.ts:1823/1843). BOTH
+  operations use the SAME execution-first ordering — no lock-order
+  inversion exists between canonical booking and reconciliation, so the
+  documented concurrency matrix (five identical convergences serialize;
+  contradictory convergences always lose exactly one; two reconciliation
+  passes never double-book) has no deadlock window by construction.
+- Rollback: every non-committed path ends in the `finally` block's ROLLBACK
+  (typed refusals are decided BEFORE any write and end their no-op
+  transaction with COMMIT); affected-row verification re-reads execution
+  AND proposal before COMMIT.
+- Typed refusals: unchanged (`PROPOSAL_NOT_FOUND`, `PROPOSAL_NOT_BOOKABLE`,
+  `NO_PROMOTION_TARGET`, witness/registry refusals, quarantine); zero-row
+  promotion re-reads under the held lock; EXECUTED is the idempotent no-op.
+- Deadlock handling: PostgreSQL's deadlock error propagates as an error
+  (counted, logged), the transaction's finally-ROLLBACK releases every lock,
+  and the row stays in the repair queue — the next pass retries and
+  converges idempotently (the A-02 conflict detection + COALESCE stamp make
+  the retry a verified no-op, never a second application).
+- Commit failures and ambiguous outcomes: a COMMIT-time connection loss
+  surfaces as an error and the durable state is authoritative — any retry
+  reconciles against the PERSISTED financial identity
+  (`position_fills.trade_request_id` UNIQUE backstop + A-02 field-by-field
+  evidence comparison + the COALESCE convergence), so an ambiguous
+  completion can NEVER result in the fill being applied twice: the replay
+  path re-derives, finds the ledger evidence, and converges the already-
+  persisted stamp idempotently (exactly the `alreadyBooked` LEDGER/CANONICAL
+  paths the runner and executor implement).
+- Migration-level integrity guarantees: UNTOUCHED (migrations 001–024 have
+  zero diff in this revision); no material database-level defect was
+  established, so no migration correction was justified or made.
+
+### Phase E — financial invariant verification
+
+At every failure/concurrency boundary the full financial snapshot is
+compared independently (see the table above). The standing acceptance
+contracts all remain green: the R5 fault-injected atomic convergence on
+both backends, the R5 uncertainty-window probes with their controls, the
+shared storage acceptance contracts on the fresh 001→024 schema, the THREE
+snapshot-compared full migration replays over a COMPLETE financial snapshot
+(all NINE `mb00a_migration_ledger` markers exactly one row after each
+replay), the concurrency matrix on real PostgreSQL, and the historical
+upgrade paths (grandfathered/legacy rows preserved verbatim). Unknown
+accounting evidence still cannot authorize new entries (the B6 CONTROL and
+the R5-03 window probes block through `evaluateRisk`), historical records
+remain immutable, and reconciliation still never invents missing financial
+evidence.
+
+### Phase F — regression and acceptance results (FINAL counts — supersede all earlier counts)
+
+- TypeScript typecheck + ESLint: clean.
+- Unit: **102 suites / 875 tests** green (new: `mb00bR6Isolation` 11 — the
+  failing-first reproductions B1–B7 plus the two controls).
+- Integration: **9 suites / 327 tests** green on real PostgreSQL 16.4 +
+  Redis, THREE consecutive full runs (run 1 on a FRESH database — dropped,
+  recreated and migrated 001→024 before the run; runs 2–3 on the reused
+  database).
+- Fresh-database migration sequence: `meme_bot_test` dropped/recreated and
+  migrated 001→024 (all nine markers exactly one row) before integration
+  run 1.
+- Deterministic concurrency tests: the 11 R6 isolation tests + the 16 R5
+  store-level convergence-atomicity tests + the 8 R5 failing-first
+  regressions — 35 tests, run TEN consecutive times (stress): 35/35 green
+  on every run, zero flakes.
+- Both backends: the unit battery runs the in-memory backend; the
+  integration battery runs the real PostgreSQL backend (production store
+  implementations, no mocks) — unchanged from R5 and re-verified.
+- No assertion weakened, no silent skip, no continue-on-error path was
+  introduced (the CI workflow is untouched by this revision).
+
+**Unit-suite count reconciliation.** The R5 audit recorded "102 suites"
+locally; remote CI reported 101. At the authoritative published HEAD
+`4776e5b1` the repository contains EXACTLY 101 unit suites
+(`jest --listTests` = 101; `git ls-tree` shows 101 unit test files + 9
+integration files = 110 total), and both the local baseline reproduction
+and remote CI ran 101. The 102nd suite in the R5 record was therefore a
+non-published working-tree artifact of the R5 session (a scratch file that
+was never committed), not a hidden or skipped suite — the published HEAD
+and CI agree exactly, and after this revision BOTH count 102 (101 + the new
+R6 suite) with 875 tests, verified locally and expected identically in CI
+on the final SHA.
+
+### Phase G — security and protected boundaries
+
+PR #2 remains OPEN and UNMERGED; MB-00C has not started; production
+automatic reconciliation remains prohibited (the A-03 boundary untouched);
+live trading remains unauthorized; migrations 001–024 are UNCHANGED; no
+risk control, transaction-identity requirement or financial methodology was
+relaxed (the gate ADDS a boundary; the B7 latch ADDS a boundary); no
+credentials or secrets were introduced or committed. The credential that
+was exposed in a previous session's conversation transcript remains flagged
+for rotation through the owner's secure channel (GitHub PAT settings); all
+publication used the configured sandbox-local token file (never committed,
+never printed).
+
+### Remaining limitations
+
+- The in-memory backend's transaction isolation is SERIALIZATION (one
+  transaction at a time through the shared gate), not multi-version
+  concurrency — the same model the backend already used for bookings under
+  R4-06; the PostgreSQL backend keeps its native transaction semantics.
+- Synchronous store methods (the event-loop-atomic pure reads and the
+  capture/restore + synchronous-promotion pair) are deliberately NOT gated:
+  they are event-loop atomic by construction, and every production caller
+  already runs inside a gated context (documented in the gate module's skip
+  list). A hypothetical future production caller of these sync methods from
+  outside a gated context would not get read isolation for them — the
+  convergence and booking envelopes cover every financial write path.
+- The `booked` Set marker inside the bookkeeper remains per-instance (the
+  DURABLE duplicate-detection authority is the execution stamp + ledger
+  fill, which the shared gate now serializes across instances).
+- The exit-monitor/signal-loop overlap exists by design (two timers); the
+  gate makes their shared-store operations safe, it does not serialize the
+  BUSINESS flows themselves.
+
 ## 13. Four-line conclusion
 
 ```text

@@ -31,6 +31,10 @@ import {
   Lamports,
 } from '../financial/exact';
 import { PositionFill } from '../state/positions/types';
+import {
+  AccountingGate,
+  accountingGateOf,
+} from '../state/inMemoryAccountingGate';
 import { logger } from '../utils/logger';
 
 /**
@@ -1141,6 +1145,12 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
    * committed state. A failed booking never poisons the chain.
    */
   private bookingChain: Promise<unknown> = Promise.resolve();
+  /**
+   * MB-00B-R6 (B7): fail-closed latch — set when a booking's rollback itself
+   * failed (a store could not be restored). The observable state can no
+   * longer be guaranteed, so the bookkeeper refuses EVERY further booking.
+   */
+  private rollbackCompromised = false;
 
   constructor(
     private readonly positions: PositionLedger & {
@@ -1158,15 +1168,55 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
     options?: FillBookingOptions,
   ): Promise<FillBookingResult> {
     validateBookingInput(input);
+    if (this.rollbackCompromised) {
+      // MB-00B-R6 (B7): a previous rollback could not restore every store —
+      // the cluster state can no longer be trusted. Fail closed, typed,
+      // BEFORE any mutation.
+      throw new Error(
+        'BOOKING_ROLLBACK_COMPROMISED — a previous booking rollback could not restore every store; the observable accounting state can no longer be guaranteed and the bookkeeper refuses further bookings (fail-closed, MB-00B-R6)',
+      );
+    }
+    const gate = this.requireSharedGate();
     // MB-00B-R4 (R4-06): stages 2–8 run SERIALIZED (see bookingChain) so
     // concurrent identical/contradictory bookings observe each other's
     // committed state exactly like the locked Postgres transaction — no
     // interleaved double-mutation, no lost duplicate detection.
+    //
+    // MB-00B-R6: the WHOLE envelope (snapshot capture → mutations → commit
+    // or restore) runs inside the SHARED accounting transaction gate — the
+    // same boundary every participating store method uses. No unrelated
+    // writer (executor status write, failed-fee mirror, proposal transition,
+    // reconciliation convergence, a second bookkeeper instance) can commit
+    // between the snapshot capture and the rollback, so the R5 whole-store
+    // restore can never erase an independently committed operation, and no
+    // reader can observe a partially applied transaction (R6-01).
     const run = this.bookingChain.then(() =>
-      this.applyConfirmedFillLocked(input, options),
+      gate.runExclusive(() => this.applyConfirmedFillLocked(input, options)),
     );
     this.bookingChain = run.catch(() => undefined);
     return run;
+  }
+
+  /**
+   * MB-00B-R6: the four participating stores must share ONE accounting
+   * gate (transaction isolation is a property of the CLUSTER, not of the
+   * bookkeeper instance). Refused fail closed before any mutation.
+   */
+  private requireSharedGate(): AccountingGate {
+    const stores = [this.positions, this.pnl, this.executions, this.proposals];
+    const gates = stores.map((s) => accountingGateOf(s));
+    if (gates.some((g) => g === null)) {
+      throw new Error(
+        'BOOKING_GATE_MISCONFIGURED — the in-memory accounting cluster requires gate-participating stores (shared accounting transaction gate, MB-00B-R6): refusing to book without transaction isolation',
+      );
+    }
+    const first = gates[0]!;
+    if (gates.some((g) => g !== first)) {
+      throw new Error(
+        `BOOKING_GATE_MISCONFIGURED — the participating stores must share ONE accounting gate (got ${gates.map((g) => (g as AccountingGate).name).join(', ')}): refusing to book with mixed isolation domains (MB-00B-R6)`,
+      );
+    }
+    return first;
   }
 
   private async applyConfirmedFillLocked(
@@ -1522,10 +1572,30 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
     } catch (err) {
       // R5-04: the whole accounting operation is one atomic unit — restore
       // every store (reverse order for symmetry) and the booked-set marker.
+      // MB-00B-R6 (B7): each restore is best-effort and INDEPENDENT — a
+      // failing restore never aborts the remaining restores, never replaces
+      // the ORIGINAL booking error, and latches the bookkeeper fail-closed.
+      let restoreFailure: unknown = null;
       for (let i = rollbackStores.length - 1; i >= 0; i -= 1) {
-        rollbackStores[i]!.restoreRollbackState(snapshots[i]);
+        try {
+          rollbackStores[i]!.restoreRollbackState(snapshots[i]);
+        } catch (restoreErr) {
+          restoreFailure ??= restoreErr;
+          this.rollbackCompromised = true;
+        }
       }
       if (!hadBooked) this.booked.delete(input.executionId);
+      if (restoreFailure !== null) {
+        logger.error(
+          {
+            event: 'BOOKING_ROLLBACK_COMPROMISED',
+            executionId: input.executionId,
+            bookingError: String(err),
+            restoreError: String(restoreFailure),
+          },
+          'A rollback restore failed — the bookkeeper refuses further bookings (fail-closed, MB-00B-R6)',
+        );
+      }
       throw err;
     }
   }

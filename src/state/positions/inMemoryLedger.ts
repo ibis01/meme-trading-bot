@@ -24,6 +24,12 @@ import {
   tokenUnitsToDisplayString,
   TokenDecimals,
 } from '../../financial/exact';
+import {
+  AccountingGate,
+  applyAccountingGate,
+  GateParticipatingStore,
+  sharedInMemoryAccountingGate,
+} from '../inMemoryAccountingGate';
 
 /**
  * In-memory position ledger (paper mode / unit tests).
@@ -34,10 +40,23 @@ import {
  * The float `quantity` / `avgCostSol` fields are derived display values.
  * The legacy float open()/close() remain for legacy interfaces; they mark
  * their fills with bookingProvenance 'LEGACY'.
+ *
+ * MB-00B-R6: every ASYNC method of this ledger runs inside the shared
+ * accounting transaction gate — the ledger participates in the SAME
+ * transaction boundary as the PnL store, the execution store and the
+ * proposal store (isolation of the R5 snapshot/rollback envelope from
+ * unrelated concurrent writers).
  */
-export class InMemoryPositionLedger implements PositionLedger {
+export class InMemoryPositionLedger implements PositionLedger, GateParticipatingStore {
   private readonly byMint = new Map<string, Position>();
   private readonly fills: PositionFill[] = [];
+
+  /** MB-00B-R6: the gate this store participates in (set by the constructor). */
+  declare readonly accountingGate: AccountingGate;
+
+  constructor(gate: AccountingGate = sharedInMemoryAccountingGate) {
+    applyAccountingGate(this, gate);
+  }
 
   /**
    * MB-00B-R5 (R5-04): deep state capture for the bookkeeper's failure-safe

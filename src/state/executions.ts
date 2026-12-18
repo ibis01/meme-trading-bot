@@ -1,6 +1,13 @@
 import { Pool } from 'pg';
 import { utcAccountingDate } from '../financial/exact';
 import { PROMOTABLE_PROPOSAL_STATES, SynchronousProposalPromotion } from './proposals';
+import {
+  AccountingGate,
+  accountingGateOf,
+  applyAccountingGate,
+  GateParticipatingStore,
+  sharedInMemoryAccountingGate,
+} from './inMemoryAccountingGate';
 
 export type ExecutionStatus = 'SUBMITTED' | 'UNKNOWN' | 'CONFIRMED' | 'FAILED';
 
@@ -593,7 +600,7 @@ export function missingCanonicalBookingEvidenceFields(e: ExecutionFillEvidence):
     .map(([name]) => name);
 }
 
-export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresolvedGate {
+export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresolvedGate, GateParticipatingStore {
   private readonly byId = new Map<string, StoredExecution>();
   private readonly byRequest = new Map<string, string>();
   private readonly bySignature = new Map<string, string>();
@@ -656,9 +663,19 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
    *     (the witness also exposes expense signatures — the in-memory twin
    *     of the durable expense-ledger cross-check).
    */
+  /** MB-00B-R6: the gate this store participates in (set by the constructor). */
+  declare readonly accountingGate: AccountingGate;
+
   constructor(
     private readonly legacyLedgerWitness?: LegacyLedgerWitness,
-  ) {}
+    /**
+     * MB-00B-R6: the accounting transaction gate this store participates in.
+     * Defaults to the shared in-memory cluster gate.
+     */
+    private readonly gate: AccountingGate = sharedInMemoryAccountingGate,
+  ) {
+    applyAccountingGate(this, this.gate);
+  }
 
   async save(e: StoredExecution): Promise<void> {
     // MB-00B-R3 (migration 022 parity): the booking state machine binds
@@ -1073,6 +1090,17 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
       if (input.faultAt === stage) throw new Error(`FAULT_INJECTED:${stage}`);
     };
     fault('lock');
+    // MB-00B-R6: the promotion target must participate in the SAME accounting
+    // transaction gate — the convergence's execution write and the proposal
+    // promotion are one transaction, isolated from unrelated writers. A
+    // mixed-gate cluster is refused before any write (fail closed).
+    const promo = promotion ?? null;
+    if (promo) {
+      const promoGate = accountingGateOf(promo);
+      if (promoGate !== null && promoGate !== this.accountingGate) {
+        return { kind: 'REJECTED', reason: 'GATE_MISCONFIGURED' };
+      }
+    }
     const e = this.byId.get(input.executionId);
     if (!e) return { kind: 'UNRESOLVED', reason: 'EXECUTION_NOT_FOUND' };
     // Quarantined rows are immutable until a human resolves them.
@@ -1083,7 +1111,6 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
     // R5-02: the proposal is validated BEFORE any write. A missing proposal
     // or a non-bookable state is an explicit typed refusal — never a
     // half-applied convergence and never a counted resolution.
-    const promo = promotion ?? null;
     if (!promo) {
       return { kind: 'REJECTED', reason: 'NO_PROMOTION_TARGET' };
     }
@@ -2221,7 +2248,7 @@ function failedExpenseConflicts(
   return conflicts;
 }
 
-export class InMemoryFailedTxExpenseStore implements FailedTxExpenseStore {
+export class InMemoryFailedTxExpenseStore implements FailedTxExpenseStore, GateParticipatingStore {
   private readonly bySignature = new Map<string, FailedTxExpenseRecord>();
   private readonly order: string[] = [];
 
@@ -2230,6 +2257,9 @@ export class InMemoryFailedTxExpenseStore implements FailedTxExpenseStore {
    * mirrors the immutable record (same ordered mutation — event-loop
    * atomic in memory).
    */
+  /** MB-00B-R6: the gate this store participates in (set by the constructor). */
+  declare readonly accountingGate: AccountingGate;
+
   constructor(
     private readonly pnl?: {
       bookFailedTxFee(
@@ -2238,7 +2268,16 @@ export class InMemoryFailedTxExpenseStore implements FailedTxExpenseStore {
         options?: { accountingDateUncertain?: boolean },
       ): Promise<void>;
     },
-  ) {}
+    /**
+     * MB-00B-R6: the expense ledger participates in the SAME accounting
+     * transaction gate as the stores it mirrors into — the record write and
+     * its day-aggregate mirror are one transaction, never separated by a
+     * foreign writer or a foreign rollback.
+     */
+    private readonly gate: AccountingGate = sharedInMemoryAccountingGate,
+  ) {
+    applyAccountingGate(this, this.gate);
+  }
 
   async recordFailedTxExpense(rec: FailedTxExpenseRecord): Promise<void> {
     const existing = this.bySignature.get(rec.txSignature);

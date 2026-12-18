@@ -1,6 +1,12 @@
 import { Pool } from 'pg';
 import { TradeProposal, RiskDecision } from '../risk/types';
 import { validateTradeSizing, SizingRejectionReason } from '../risk/sizing';
+import {
+  AccountingGate,
+  applyAccountingGate,
+  GateParticipatingStore,
+  sharedInMemoryAccountingGate,
+} from './inMemoryAccountingGate';
 
 export type ProposalStatus =
   | 'PENDING'
@@ -120,10 +126,22 @@ function proposalFromJson(json: { proposal: TradeProposal; decision: RiskDecisio
   return { ...json.proposal, ...sizingFromRow(side, amountSol, sellPercentBps) };
 }
 
-export class InMemoryProposalStore implements ProposalStore, SynchronousProposalPromotion {
+/**
+ * MB-00B-R6: every ASYNC method of this store runs inside the SHARED
+ * accounting transaction gate — the same boundary as the position ledger,
+ * the PnL store, the execution store and the failed-fee expense store.
+ */
+export class InMemoryProposalStore implements ProposalStore, SynchronousProposalPromotion, GateParticipatingStore {
   private byId = new Map<string, StoredProposal>();
   private byRequest = new Map<string, string>();
   private order: string[] = [];
+
+  /** MB-00B-R6: the gate this store participates in (set by the constructor). */
+  declare readonly accountingGate: AccountingGate;
+
+  constructor(gate: AccountingGate = sharedInMemoryAccountingGate) {
+    applyAccountingGate(this, gate);
+  }
 
   async save(p: StoredProposal): Promise<void> {
     // Persistence boundary enforces the same contract the DB does.
