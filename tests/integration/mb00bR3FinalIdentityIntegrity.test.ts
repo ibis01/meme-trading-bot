@@ -75,12 +75,28 @@ const describeIf = RUN ? describe : describe.skip;
 const toIpv4Loopback = (url: string): string =>
   url.replace(/(\/\/|@)localhost(?=:|\/|$)/g, '$1127.0.0.1');
 
+import { createPreR4ScratchDatabase, dropPreR4ScratchDatabase } from './preR4ScratchDb';
+
 const TEST_DB_URL = toIpv4Loopback(
   process.env.TEST_DATABASE_URL ?? 'postgresql://user:pass@127.0.0.1:5432/meme_bot_test',
 );
 
 const MIGRATIONS_DIR = path.join(process.cwd(), 'db', 'migrations');
-const ALL_FILES = fs.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.sql')).sort();
+// MB-00B-R4: this suite verifies the PRE-R4 database boundary (its subject
+// matter — migrations 016-023). Migration 024 ADDS the R4 closure on top
+// (append-only position_fills, canonical-fill/execution agreement, the
+// LEGACY-fill registry, the accounting-time truth table, expense identity
+// binding, FAILED terminality) — this suite's HISTORICAL FIXTURES (LEGACY
+// ledger fills, direct canonical BOOKED rows without their ledger fill,
+// expense shapes that predate the binding) are exactly the shapes 024
+// forbids BY DESIGN for new writes, so seeding them through the real
+// migration sequence requires the pre-024 context. The COMPOSITE 001-024
+// boundary — including every 022/023 invariant re-proven under 024 — is
+// verified by tests/integration/mb00bR4FinancialIntegrity.test.ts.
+const ALL_FILES = fs
+  .readdirSync(MIGRATIONS_DIR)
+  .filter((f) => f.endsWith('.sql') && f < '024')
+  .sort();
 
 async function applyMigrations(pool: Pool, files: string[]): Promise<void> {
   for (const f of files) {
@@ -197,15 +213,24 @@ describeIf('MB-00B-R3 migration 023 — identity and time integrity at the DB bo
   let executions: PostgresExecutionStore;
 
   beforeAll(async () => {
-    pool = new Pool({ connectionString: TEST_DB_URL });
+    // MB-00B-R4: the suite runs on its OWN scratch database (created at
+    // the pinned pre-R4 migration set) — deterministic isolation from the
+    // other suites and from any 024 boundary objects on the shared DB.
+    const scratch = await createPreR4ScratchDatabase('r3fi', TEST_DB_URL);
+    scratchDbName = scratch.dbName;
+    pool = scratch.pool;
     proposals = new PostgresProposalStore(pool);
     executions = new PostgresExecutionStore(pool);
     await applyMigrations(pool, ALL_FILES);
     await pool.query('SELECT 1');
   });
 
+  let scratchDbName: string;
+
   afterAll(async () => {
     await pool.end();
+    // MB-00B-R4: the suite owns its scratch database — dropped after the run.
+    await dropPreR4ScratchDatabase(scratchDbName, TEST_DB_URL);
   });
 
   const reset = async (): Promise<void> => {
@@ -924,7 +949,8 @@ describeIf('MB-00B-R3 migration 023 — identity and time integrity at the DB bo
           expect(converged.fill_side).toBe('BUY'); // converging evidence persisted
         } finally {
           await p.end();
-          await admin.query(`DROP DATABASE IF EXISTS ${scratchName} WITH (FORCE)`);
+          // MB-00B-R4 (§15): plain drop first, FORCE fallback — no teardown 57P01 race.
+          await dropPreR4ScratchDatabase(scratchName, TEST_DB_URL);
         }
       } finally {
         await admin.end();
@@ -984,6 +1010,25 @@ describeIf('MB-00B-R3 migration 023 — in-memory contract parity', () => {
       executedAt: Date.now(),
       bookingState: 'BOOKED' as const,
       bookedAt,
+      fillEvidence: {
+        // MB-00B-R4 (migration 020/024 parity): the canonical BOOKED fixture
+        // carries the COMPLETE canonical evidence and the truth-table
+        // uncertainty flag — the only shape the persistence contract accepts.
+        filledAmountSol: '0.05',
+        filledTokenAmount: '100',
+        filledTokenAmountRaw: '100000000',
+        fillSide: 'BUY' as const,
+        filledLamports: '50000000',
+        feeLamports: '0',
+        tokenDecimals: 6,
+        considerationLamports: '50000000',
+        rentLamports: '0',
+        walletDeltaLamports: '-50000000',
+        otherFlowLamports: '0',
+        tokenDeltaRaw: '100000000',
+        verifiedExecutedAtMs: Date.now(),
+      },
+      accountingDateUncertain: false,
     };
     await store.save(e);
     await expect(store.save({ ...e, executedAt: e.executedAt + 9999 })).rejects.toThrow(/immutable/);
@@ -1013,7 +1058,7 @@ describeIf('MB-00B-R3 migration 023 — in-memory contract parity', () => {
   it('markLegacyBooked with an identity-aware witness authorizes only an exact signature match', async () => {
     const legacyLedger = new Map<string, string>();
     const store = new InMemoryExecutionStore({
-      hasLegacyFill: (tradeRequestId: string, txSignature?: string | null) =>
+      hasLegacyFillForExecution: async ({ tradeRequestId, txSignature }: { tradeRequestId: string; txSignature: string | null }) =>
         legacyLedger.get(tradeRequestId) !== undefined &&
         txSignature != null &&
         txSignature !== '' &&
@@ -1063,9 +1108,8 @@ describeIf('migration 023 — fresh initialization, upgrade from the accepted R3
   };
 
   const dropScratch = async (name: string): Promise<void> => {
-    const admin = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, '/postgres') });
-    await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
-    await admin.end();
+    // MB-00B-R4 (§15): plain drop first, FORCE fallback — no teardown 57P01 race.
+    await dropPreR4ScratchDatabase(name, TEST_DB_URL);
   };
 
   afterAll(async () => {

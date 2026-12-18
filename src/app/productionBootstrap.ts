@@ -41,6 +41,7 @@ import {
   PostgresProposalStore,
   ProposalStore,
 } from '../state/proposals';
+import { inMemoryLegacyLedgerWitness } from '../state/legacyWitness';
 import {
   InMemoryExecutionStore,
   PostgresExecutionStore,
@@ -177,9 +178,18 @@ export function buildProductionApp(): ProductionApp {
       'DATABASE_URL not set — in-memory stores authorized for this TEST environment.',
     );
     pnl = new InMemoryPnlStore();
-    positions = new InMemoryPositionLedger();
-    proposals = new InMemoryProposalStore();
-    executions = new InMemoryExecutionStore();
+    const memoryPositions = new InMemoryPositionLedger();
+    const memoryProposals = new InMemoryProposalStore();
+    positions = memoryPositions;
+    proposals = memoryProposals;
+    // MB-00B-R4 (R4-06): the identity-aware legacy-ledger witness is WIRED —
+    // the same full migration-023/024 predicate the durable boundary
+    // verifies (positive bind + zero contradictions over the ledger's
+    // LEGACY fills). Without it the store refuses every legacy
+    // classification explicitly — the trusted-caller exception is gone.
+    executions = new InMemoryExecutionStore(
+      inMemoryLegacyLedgerWitness(memoryPositions, memoryProposals),
+    );
     signals = new InMemorySignalStore();
     verdicts = new InMemoryStrategyVerdictStore();
   } else {

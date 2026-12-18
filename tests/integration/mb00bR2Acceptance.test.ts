@@ -49,12 +49,28 @@ const describeIf = RUN ? describe : describe.skip;
 const toIpv4Loopback = (url: string): string =>
   url.replace(/(\/\/|@)localhost(?=:|\/|$)/g, '$1127.0.0.1');
 
+import { createPreR4ScratchDatabase, dropPreR4ScratchDatabase } from './preR4ScratchDb';
+
 const TEST_DB_URL = toIpv4Loopback(
   process.env.TEST_DATABASE_URL ?? 'postgresql://user:pass@127.0.0.1:5432/meme_bot_test',
 );
 
 const MIGRATIONS_DIR = path.join(process.cwd(), 'db', 'migrations');
-const ALL_FILES = fs.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.sql')).sort();
+// MB-00B-R4: this suite verifies the PRE-R4 database boundary (its subject
+// matter — migrations 016-023). Migration 024 ADDS the R4 closure on top
+// (append-only position_fills, canonical-fill/execution agreement, the
+// LEGACY-fill registry, the accounting-time truth table, expense identity
+// binding, FAILED terminality) — this suite's HISTORICAL FIXTURES (LEGACY
+// ledger fills, direct canonical BOOKED rows without their ledger fill,
+// expense shapes that predate the binding) are exactly the shapes 024
+// forbids BY DESIGN for new writes, so seeding them through the real
+// migration sequence requires the pre-024 context. The COMPOSITE 001-024
+// boundary — including every 022/023 invariant re-proven under 024 — is
+// verified by tests/integration/mb00bR4FinancialIntegrity.test.ts.
+const ALL_FILES = fs
+  .readdirSync(MIGRATIONS_DIR)
+  .filter((f) => f.endsWith('.sql') && f < '024')
+  .sort();
 
 async function applyMigrations(pool: Pool, files: string[]): Promise<void> {
   for (const f of files) {
@@ -139,7 +155,12 @@ describeIf('MB-00B-R2 acceptance closure (real PostgreSQL)', () => {
   let expenses: PostgresFailedTxExpenseStore;
 
   beforeAll(async () => {
-    pool = new Pool({ connectionString: TEST_DB_URL });
+    // MB-00B-R4: the suite runs on its OWN scratch database (created at
+    // the pinned pre-R4 migration set) — deterministic isolation from the
+    // other suites and from any 024 boundary objects on the shared DB.
+    const scratch = await createPreR4ScratchDatabase('r2ab', TEST_DB_URL);
+    scratchDbName = scratch.dbName;
+    pool = scratch.pool;
     proposals = new PostgresProposalStore(pool);
     executions = new PostgresExecutionStore(pool);
     pnl = new PostgresPnlStore(pool);
@@ -148,8 +169,12 @@ describeIf('MB-00B-R2 acceptance closure (real PostgreSQL)', () => {
     await pool.query('SELECT 1');
   });
 
+  let scratchDbName: string;
+
   afterAll(async () => {
     await pool.end();
+    // MB-00B-R4: the suite owns its scratch database — dropped after the run.
+    await dropPreR4ScratchDatabase(scratchDbName, TEST_DB_URL);
   });
 
   const reset = async (): Promise<void> => {
@@ -546,7 +571,8 @@ describeIf('MB-00B-R2 acceptance closure (real PostgreSQL)', () => {
           expect(after).toEqual(before); // byte-for-byte — the stamp is idempotent
         } finally {
           await p.end();
-          await admin.query(`DROP DATABASE IF EXISTS ${scratchName} WITH (FORCE)`);
+          // MB-00B-R4 (§15): plain drop first, FORCE fallback — no teardown 57P01 race.
+          await dropPreR4ScratchDatabase(scratchName, TEST_DB_URL);
         }
       } finally {
         await admin.end();
@@ -806,9 +832,8 @@ describeIf('MB-00B-R2 acceptance closure (real PostgreSQL)', () => {
     };
 
     const dropScratch = async (name: string): Promise<void> => {
-      const admin = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, '/postgres') });
-      await admin.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
-      await admin.end();
+      // MB-00B-R4 (§15): plain drop first, FORCE fallback — no teardown 57P01 race.
+      await dropPreR4ScratchDatabase(name, TEST_DB_URL);
     };
 
     afterEach(async () => {

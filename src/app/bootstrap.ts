@@ -10,6 +10,7 @@ import { InMemoryPnlStore } from '../state/dailyPnl';
 import { InMemoryPositionLedger } from '../state/positions/inMemoryLedger';
 import { InMemoryProposalStore } from '../state/proposals';
 import { InMemoryExecutionStore } from '../state/executions';
+import { inMemoryLegacyLedgerWitness } from '../state/legacyWitness';
 import { InMemorySignalStore } from '../state/signals';
 
 /** In-memory Redis for local paper runs. Real runs use ioredis. */
@@ -35,7 +36,9 @@ export function buildPaperApp(prices: Record<string, number> = {}) {
   const pnl = new InMemoryPnlStore();
   const positions = new InMemoryPositionLedger();
   const proposals = new InMemoryProposalStore();
-  const executions = new InMemoryExecutionStore();
+  const executions = new InMemoryExecutionStore(
+    inMemoryLegacyLedgerWitness(positions, proposals),
+  );
   const signals = new InMemorySignalStore();
   const idempotency = new IdempotencyService(new LocalRedis());
   const security = new MockSecurityProvider();

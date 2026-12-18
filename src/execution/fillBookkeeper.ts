@@ -138,10 +138,22 @@ export interface FillBookingResult {
    * MB-00A: what proves the earlier booking.
    *   CANONICAL — booked_at was set by a previous applyConfirmedFill run.
    *   LEDGER    — a position_fills row already exists for this
-   *               trade_request_id (legacy confirm path). The caller uses
-   *               this to classify the execution as BOOKED_LEGACY.
+   *               trade_request_id. The caller uses this to converge the
+   *               classification: LEDGER + LEGACY provenance →
+   *               markLegacyBooked; LEDGER + CANONICAL provenance → the
+   *               CANONICAL LEDGER RECOVERY (R4-03): the fill is the
+   *               canonical bookkeeper's own evidence with an incomplete
+   *               execution stamp — the canonical stamp is converged, the
+   *               fill is NEVER mis-classified BOOKED_LEGACY.
    */
   evidence?: 'CANONICAL' | 'LEDGER';
+  /**
+   * MB-00B-R4 (R4-03): the booking_provenance of the pre-existing ledger
+   * fill behind an LEDGER verdict ('CANONICAL' | 'LEGACY' | null for the
+   * historical NULL-provenance shape). Callers MUST distinguish: a
+   * CANONICAL ledger fill must never be presented to markLegacyBooked.
+   */
+  ledgerProvenance?: 'CANONICAL' | 'LEGACY' | null;
 }
 
 export interface FillBookkeeper {
@@ -399,6 +411,17 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
       if (exec.status !== 'CONFIRMED' && exec.status !== 'SUBMITTED' && exec.status !== 'UNKNOWN') {
         throw new Error(`BOOKING_INVALID_EXECUTION_STATE(status=${exec.status})`);
       }
+      // MB-00B-R4 (R4-03/R4-06 hardening): a legacy-classified row converges
+      // ONLY through markLegacyBooked — a fresh canonical booking (a new
+      // ledger fill + booking stamp on a classified row) is refused BEFORE
+      // any mutation, in both backends (the durable 023 trigger refuses the
+      // stamp anyway; the early typed refusal removes the downstream-failure-
+      // after-mutation window entirely).
+      if (exec.booking_state === 'BOOKED_LEGACY') {
+        throw new Error(
+          'BOOKING_INVALID_EXECUTION_STATE(booking_state=BOOKED_LEGACY — the legacy classification is immutable and converges only through markLegacyBooked)',
+        );
+      }
       // MB-00B-R1 (B-08): the caller's execution timestamp must equal the
       // PERSISTED execution row's submission time — callers can never shift
       // realized PnL to another accounting day.
@@ -642,7 +665,7 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
         }
         await client.query('COMMIT');
         committed = true;
-        return { alreadyBooked: true, evidence: 'LEDGER' };
+        return { alreadyBooked: true, evidence: 'LEDGER', ledgerProvenance: f.booking_provenance as 'CANONICAL' | 'LEGACY' | null };
       }
 
       // ── Stage 2.5: proposal bookability (B-15) — checked AFTER the
@@ -813,6 +836,21 @@ export class PostgresFillBookkeeper implements FillBookkeeper {
             remainingQty === 0n ? new Date() : null,
             position.id,
           ],
+        );
+      }
+
+      // ── Stage 4.5 (MB-00B-R4, R4-01): persist the row's chain-verified
+      // execution time BEFORE the canonical fill insert — the fill's
+      // accounting-date basis (UTC_DATE(verified OR executed)) and
+      // migration 024's fill-identity agreement trigger observe the same
+      // authoritative time basis the fill row carries. Same transaction;
+      // a fault or failure here rolls back together with everything else.
+      if (verifiedMs !== undefined) {
+        await client.query(
+          `UPDATE executions
+              SET verified_executed_at = COALESCE(verified_executed_at, to_timestamp($1/1000.0))
+            WHERE id = $2`,
+          [verifiedMs, input.executionId],
         );
       }
 
@@ -1069,6 +1107,17 @@ function signedSolDisplayText(v: bigint): string {
 export class InMemoryFillBookkeeper implements FillBookkeeper {
   readonly name = 'memory';
   private readonly booked = new Set<string>();
+  /**
+   * MB-00B-R4 (R4-06): the booking serialization chain. Memory has no
+   * cross-store transaction and no row locks; interleaved concurrent
+   * bookings could otherwise both pass stage 2 (duplicate detection) and
+   * both mutate the position (a double-counted fill). Serializing
+   * applyConfirmedFill per instance gives each booking the same
+   * read-mutate-verify view of the stores the Postgres transaction gets
+   * from SELECT … FOR UPDATE — every booking sees its predecessor's
+   * committed state. A failed booking never poisons the chain.
+   */
+  private bookingChain: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly positions: PositionLedger & {
@@ -1086,6 +1135,21 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
     options?: FillBookingOptions,
   ): Promise<FillBookingResult> {
     validateBookingInput(input);
+    // MB-00B-R4 (R4-06): stages 2–8 run SERIALIZED (see bookingChain) so
+    // concurrent identical/contradictory bookings observe each other's
+    // committed state exactly like the locked Postgres transaction — no
+    // interleaved double-mutation, no lost duplicate detection.
+    const run = this.bookingChain.then(() =>
+      this.applyConfirmedFillLocked(input, options),
+    );
+    this.bookingChain = run.catch(() => undefined);
+    return run;
+  }
+
+  private async applyConfirmedFillLocked(
+    input: FillBookingInput,
+    options?: FillBookingOptions,
+  ): Promise<FillBookingResult> {
     const throwIfFault = (stage: BookingStage): void => {
       if (options?.faultAt === stage) throw new Error(`FAULT_INJECTED:${stage}`);
     };
@@ -1105,6 +1169,16 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
     // is refused above; quarantined rows are refused before ANY mutation.
     if (exec.status !== 'CONFIRMED' && exec.status !== 'SUBMITTED' && exec.status !== 'UNKNOWN') {
       throw new Error(`BOOKING_INVALID_EXECUTION_STATE(status=${exec.status})`);
+    }
+    // MB-00B-R4 (R4-03/R4-06 hardening): a legacy-classified row converges
+    // ONLY through markLegacyBooked — identical to the Postgres bookkeeper
+    // (contract parity). Refused BEFORE any mutation, removing the
+    // downstream-failure-after-mutation window (a stage-7 markBooked throw
+    // after positions/PnL were already mutated).
+    if (exec.bookingState === 'BOOKED_LEGACY') {
+      throw new Error(
+        'BOOKING_INVALID_EXECUTION_STATE(booking_state=BOOKED_LEGACY — the legacy classification is immutable and converges only through markLegacyBooked)',
+      );
     }
     // MB-00B-R1 (B-08): the persisted execution time is authoritative.
     if (input.executedAt !== exec.executedAt) {
@@ -1312,7 +1386,11 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
       if (conflicts.length > 0) {
         throw new BookingEvidenceConflictError(input.executionId, conflicts);
       }
-      return { alreadyBooked: true, evidence: 'LEDGER' };
+      return {
+        alreadyBooked: true,
+        evidence: 'LEDGER',
+        ledgerProvenance: existingFill.bookingProvenance ?? null,
+      };
     }
 
     // ── Stage 2.5: proposal bookability (B-15) — AFTER the idempotency
@@ -1340,6 +1418,13 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
       tokenDecimals: input.tokenDecimals,
       signature: input.txSignature ?? '',
       executedAt: input.executedAt,
+      // MB-00B-R4 (R4-01): the AUTHORITATIVE accounting date — the same
+      // verified-time-or-submission-time policy the Postgres bookkeeper and
+      // the daily-PnL booking use — passed through so the ledger fill's
+      // accounting_date matches every other consumer of the same event
+      // (backend parity; previously the in-memory fill derived the date
+      // from the submission time alone).
+      accountingDate,
     };
     let allocated: string | null = null;
     let netProceeds: string | null = null;

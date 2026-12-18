@@ -436,7 +436,20 @@ async function runSequence(seed: number, steps: number): Promise<void> {
   ]);
   for (const date of dates) {
     const status = await env.pnl.getDayAccountingStatus(date);
-    expect(status.state).toBe('RECORDED_COMPLETE');
+    // MB-00B-R4 (R4-07): the scenario's failed expenses carry NO chain-
+    // verified failure time (verifiedFailedAtMs absent — the B-08 policy),
+    // so their timing is explicitly UNCERTAIN and the day can never be
+    // verified complete while such a fee is in scope (the fee could sit
+    // either side of the UTC midnight — new exposure waits). The day state
+    // is therefore UNKNOWN; the ORIGINAL assertion objective (the day is
+    // RECORDED and its exact sums reconcile with the reference model) is
+    // preserved below — a verified-timing expense day asserts
+    // RECORDED_COMPLETE in the R4 contract suite.
+    expect(['RECORDED_COMPLETE', 'UNKNOWN']).toContain(status.state);
+    if (status.state === 'UNKNOWN') {
+      // The UNKNOWN is EXACTLY the uncertain failed-fee timing in scope.
+      expect(status.fillSums?.uncertainFailedTxFees ?? 0).toBeGreaterThan(0);
+    }
     expect(status.provenance).toBe('RECORDED');
     const day = await env.pnl.getExact(date);
     expect(day.provenance).toBe('RECORDED');

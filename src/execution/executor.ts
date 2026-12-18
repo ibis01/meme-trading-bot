@@ -13,7 +13,7 @@ import {
 import { PnlStore } from '../state/dailyPnl';
 import { IdempotencyService } from '../infra/idempotency';
 import { ExecutionProvider } from './types';
-import { FillBookkeeper, FillBookingInput } from './fillBookkeeper';
+import { FillBookkeeper, FillBookingInput, buildExecutionEvidence } from './fillBookkeeper';
 import { logger } from '../utils/logger';
 
 export interface TradeExecutorDeps {
@@ -486,17 +486,66 @@ export class TradeExecutor {
 
       const applied = await this.deps.bookkeeper.applyConfirmedFill(booking);
       if (applied.alreadyBooked) {
-        // MB-00A evidence convergence: a pre-existing position_fills row
-        // (legacy confirm path) classifies as BOOKED_LEGACY — no timestamp
-        // is fabricated. A canonical booking is already on the row.
+        // ── MB-00B-R4 (R4-03): the same convergence contract as the
+        // reconciliation runner — an LEDGER verdict carries its ledger fill's
+        // provenance:
+        //   LEGACY    → markLegacyBooked (typed convergence verified).
+        //   CANONICAL → the CANONICAL LEDGER RECOVERY: converge the canonical
+        //               booking stamp through markBooked; a pre-existing
+        //               canonical fill is NEVER mis-classified BOOKED_LEGACY.
+        //   NULL      → unresolved: the provenance cannot be established —
+        //               the execution stays unclassified (repair queue).
+        // A REJECTED/UNRESOLVED convergence leaves the execution
+        // CONFIRMED-but-unbooked (the persistent repair queue; new BUYs
+        // blocked until drained) — never a false financial completion.
         if (applied.evidence === 'LEDGER') {
-          await this.deps.executions.markLegacyBooked(execution.id);
+          if (applied.ledgerProvenance === 'LEGACY') {
+            const convergence = await this.deps.executions.markLegacyBooked(execution.id);
+            if (convergence.kind !== 'LEGACY_VERIFIED') {
+              logger.error(
+                {
+                  event: 'BOOKING_LEGACY_CONVERGENCE_REFUSED',
+                  tradeRequestId: proposal.tradeRequestId,
+                  convergence,
+                },
+                'Legacy convergence did not verify — execution stays unclassified in the repair queue',
+              );
+              return;
+            }
+          } else if (applied.ledgerProvenance === 'CANONICAL') {
+            const convergence = await this.deps.executions.markBooked(
+              execution.id,
+              buildExecutionEvidence(booking),
+              Date.now(),
+            );
+            if (convergence.kind !== 'BOOKED' && convergence.kind !== 'ALREADY_BOOKED') {
+              logger.error(
+                {
+                  event: 'BOOKING_CANONICAL_RECOVERY_REFUSED',
+                  tradeRequestId: proposal.tradeRequestId,
+                  convergence,
+                },
+                'Canonical ledger recovery did not verify — execution stays unclassified in the repair queue',
+              );
+              return;
+            }
+          } else {
+            logger.error(
+              {
+                event: 'BOOKING_LEDGER_PROVENANCE_UNKNOWN',
+                tradeRequestId: proposal.tradeRequestId,
+              },
+              'Ledger evidence provenance cannot be established — execution stays unclassified in the repair queue',
+            );
+            return;
+          }
         }
         logger.info(
           {
             event: 'BOOKING_IDEMPOTENT_SKIP',
             tradeRequestId: proposal.tradeRequestId,
             evidence: applied.evidence,
+            ledgerProvenance: applied.ledgerProvenance ?? undefined,
           },
           'Fill already booked — idempotent re-run, nothing double-counted',
         );

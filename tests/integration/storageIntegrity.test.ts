@@ -35,7 +35,7 @@ import {
   PostgresProposalStore,
   StoredProposal,
 } from '../../src/state/proposals';
-import { PostgresExecutionStore, StoredExecution, BookingEvidenceConflictError } from '../../src/state/executions';
+import { PostgresExecutionStore, StoredExecution, BookingEvidenceConflictError, ExecutionFillEvidence } from '../../src/state/executions';
 import { PostgresFillBookkeeper, FillBookingInput } from '../../src/execution/fillBookkeeper';
 import { ReconciliationRunner, RunnerResult } from '../../src/execution/reconciliationRunner';
 import { Reconciler, ReconciliationResult } from '../../src/execution/reconciliation';
@@ -59,6 +59,8 @@ const describeIf = RUN ? describe : describe.skip;
  */
 const toIpv4Loopback = (url: string): string =>
   url.replace(/(\/\/|@)localhost(?=:|\/|$)/g, '$1127.0.0.1');
+
+import { createPreR4ScratchDatabase, dropPreR4ScratchDatabase } from './preR4ScratchDb';
 
 const TEST_DB_URL = toIpv4Loopback(
   process.env.TEST_DATABASE_URL ?? 'postgresql://user:pass@127.0.0.1:5432/meme_bot_test',
@@ -95,7 +97,26 @@ function annotateSetup(stage: string, err: unknown): never {
 }
 
 const MIGRATIONS_DIR = path.join(process.cwd(), 'db', 'migrations');
-const ALL_FILES = fs.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.sql')).sort();
+// MB-00B-R4: this suite verifies the PRE-R4 database boundary (its subject
+// matter — migrations 016-023). Migration 024 ADDS the R4 closure on top
+// (append-only position_fills, canonical-fill/execution agreement, the
+// LEGACY-fill registry, the accounting-time truth table, expense identity
+// binding, FAILED terminality) — this suite's HISTORICAL FIXTURES (LEGACY
+// ledger fills, direct canonical BOOKED rows without their ledger fill,
+// expense shapes that predate the binding) are exactly the shapes 024
+// forbids BY DESIGN for new writes, so seeding them through the real
+// migration sequence requires the pre-024 context. The COMPOSITE 001-024
+// boundary — including every 022/023 invariant re-proven under 024 — is
+// verified by tests/integration/mb00bR4FinancialIntegrity.test.ts.
+// MB-00B-R4: this suite runs against the FULL composite schema (001→024) —
+// the store contract under test is the CURRENT code against the CURRENT
+// schema (the only combination that exists in production). Its own scratch
+// database (created below) gives deterministic isolation from the pinned
+// pre-R4 suites.
+const ALL_FILES = fs
+  .readdirSync(MIGRATIONS_DIR)
+  .filter((f) => f.endsWith('.sql'))
+  .sort();
 const PRE_014 = ALL_FILES.filter((f) => parseInt(f.slice(0, 3), 10) <= 13);
 
 async function applyMigrations(pool: Pool, files: string[]): Promise<void> {
@@ -122,7 +143,12 @@ describeIf('MB-00A storage integrity (real PostgreSQL)', () => {
 
   beforeAll(async () => {
     try {
-      pool = new Pool({ connectionString: TEST_DB_URL });
+      // MB-00B-R4: the suite runs on its OWN scratch database (created at
+    // the pinned pre-R4 migration set) — deterministic isolation from the
+    // other suites and from any 024 boundary objects on the shared DB.
+    const scratch = await createPreR4ScratchDatabase('sto', TEST_DB_URL);
+    scratchDbName = scratch.dbName;
+    pool = scratch.pool;
       proposals = new PostgresProposalStore(pool);
       executions = new PostgresExecutionStore(pool);
       // The TEST_DATABASE_URL database may be EMPTY on a fresh CI runner:
@@ -136,8 +162,12 @@ describeIf('MB-00A storage integrity (real PostgreSQL)', () => {
     }
   });
 
+  let scratchDbName: string;
+
   afterAll(async () => {
     await pool.end();
+    // MB-00B-R4: the suite owns its scratch database — dropped after the run.
+    await dropPreR4ScratchDatabase(scratchDbName, TEST_DB_URL);
   });
 
   const reset = async (): Promise<void> => {
@@ -171,23 +201,42 @@ describeIf('MB-00A storage integrity (real PostgreSQL)', () => {
   };
 
   /**
-   * MB-00B-R3 (migration 022): materialize the LEGACY-provenance ledger fill
-   * that authorizes a BOOKED_LEGACY classification — the durable boundary
-   * (migration 022 trigger + the store's EXISTS guard) refuses the
-   * classification without it. The fixture models the real precondition:
-   * a position + fill from the legacy confirm path, stamped LEGACY exactly
-   * the way migration 017 stamped every pre-classification fill.
+   * MB-00B-R4 (migration 024): materialize the CANONICAL ledger fill that
+   * AGREES with the booking evidence — the fill/execution identity agreement
+   * (trade request, submission time, signature, mint vs the proposal, side,
+   * decimals, quantities, amounts, accounting date) the durable boundary
+   * requires for the initial canonical booking stamp. This is the REAL
+   * booking shape: the canonical bookkeeper always writes fill + evidence
+   * from one input, and the store-level markBooked contract is exercised
+   * against exactly that shape.
    */
-  const seedLegacyLedgerEvidence = async (tradeRequestId: string, signature: string | null): Promise<void> => {
+  const seedCanonicalLedgerFill = async (e: StoredExecution, evidence: ExecutionFillEvidence): Promise<void> => {
     await pool.query(
       `INSERT INTO positions (token_mint, quantity, avg_cost_sol)
-       VALUES ('mint-ref', 100, 0.0005)`,
+       VALUES ('mint-ref', 100, 0.0005) ON CONFLICT DO NOTHING`,
     );
     const posId = (await pool.query(`SELECT id FROM positions WHERE token_mint = 'mint-ref' LIMIT 1`)).rows[0].id;
     await pool.query(
-      `INSERT INTO position_fills (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature, booking_provenance)
-       VALUES ($1, $2, 'BUY', 100, 0.0005, 0.05, $3, 'LEGACY')`,
-      [posId, tradeRequestId, signature],
+      `INSERT INTO position_fills
+         (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature,
+          execution_id, token_mint, token_decimals, quantity_raw,
+          consideration_lamports, fee_lamports, rent_lamports,
+          wallet_delta_lamports, other_flow_lamports, token_delta_raw,
+          booking_provenance, accounting_date, executed_at)
+       VALUES ($1, $2, $3, 100, 0.0005, 0.05, $4,
+               $5, 'mint-ref', $6, $7,
+               $8, $9, $10,
+               $11, $12, $13,
+               'CANONICAL', (COALESCE($14::timestamptz, $15::timestamptz) AT TIME ZONE 'UTC')::date,
+               $15::timestamptz)`,
+      [
+        posId, e.tradeRequestId, evidence.fillSide, e.txSignature,
+        e.id, evidence.tokenDecimals ?? null, evidence.filledTokenAmountRaw ?? null,
+        evidence.considerationLamports ?? null, evidence.feeLamports ?? null, evidence.rentLamports ?? null,
+        evidence.walletDeltaLamports ?? null, evidence.otherFlowLamports ?? null, evidence.tokenDeltaRaw ?? null,
+        evidence.verifiedExecutedAtMs !== undefined ? new Date(evidence.verifiedExecutedAtMs) : null,
+        new Date(e.executedAt),
+      ],
     );
   };
 
@@ -199,7 +248,18 @@ describeIf('MB-00A storage integrity (real PostgreSQL)', () => {
 
   defineExecutionStoreContract('postgres', async () => {
     await reset();
-    return { store: executions, ensureProposalRef, seedLegacyLedgerEvidence };
+    // MB-00B-R4 (migration 024): the durable LEGACY class is CLOSED (new
+    // position_fills rows are CANONICAL-only; the one-time registry
+    // attestation cannot grow) — legacy POSITIVE classification is
+    // exercised against a real migration sequence in the R4 upgrade suite;
+    // the markBooked contract exercises the REAL booking shape (fill +
+    // evidence agreement).
+    return {
+      store: executions,
+      ensureProposalRef,
+      seedCanonicalLedgerFill,
+      legacyEvidenceSupported: false,
+    };
   });
 
   // ── database-level CHECK enforcement (defense in depth, MB-00A §5) ────
@@ -807,6 +867,45 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
     return { exec: e };
   };
 
+  /**
+   * MB-00B-R4 (migration 024): materialize the CANONICAL ledger fill that
+   * agrees with the booking evidence for an unbooked execution — the
+   * fill/execution identity agreement (trade request, submission time,
+   * signature, mint vs the proposal, side, decimals, quantities, amounts,
+   * accounting date) the durable boundary requires for the initial
+   * canonical booking stamp. The direct markBooked store-contract tests
+   * exercise the REAL booking shape: fill + evidence from one input.
+   */
+  const seedCanonicalFillFor = async (e: StoredExecution, evidence: ExecutionFillEvidence): Promise<void> => {
+    await pool.query(
+      `INSERT INTO positions (token_mint, quantity, avg_cost_sol)
+       VALUES ('R-mint-buy', 100, 0.0005) ON CONFLICT DO NOTHING`,
+    );
+    const posId = (await pool.query(`SELECT id FROM positions WHERE token_mint = 'R-mint-buy' LIMIT 1`)).rows[0].id;
+    await pool.query(
+      `INSERT INTO position_fills
+         (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature,
+          execution_id, token_mint, token_decimals, quantity_raw,
+          consideration_lamports, fee_lamports, rent_lamports,
+          wallet_delta_lamports, other_flow_lamports, token_delta_raw,
+          booking_provenance, accounting_date, executed_at)
+       VALUES ($1, $2, $3, 100, 0.0005, 0.05, $4,
+               $5, 'R-mint-buy', $6, $7,
+               $8, $9, $10,
+               $11, $12, $13,
+               'CANONICAL', (COALESCE($14::timestamptz, $15::timestamptz) AT TIME ZONE 'UTC')::date,
+               $15::timestamptz)`,
+      [
+        posId, e.tradeRequestId, evidence.fillSide, e.txSignature,
+        e.id, evidence.tokenDecimals ?? null, evidence.filledTokenAmountRaw ?? null,
+        evidence.considerationLamports ?? null, evidence.feeLamports ?? null, evidence.rentLamports ?? null,
+        evidence.walletDeltaLamports ?? null, evidence.otherFlowLamports ?? null, evidence.tokenDeltaRaw ?? null,
+        evidence.verifiedExecutedAtMs !== undefined ? new Date(evidence.verifiedExecutedAtMs) : null,
+        new Date(e.executedAt),
+      ],
+    );
+  };
+
   it('books a confirmed BUY via the canonical bookkeeper and records evidence', async () => {
     const { exec } = await seedUnbooked('R-mint-buy', 'BUY');
     // MB-00A acceptance A-03: tests explicitly enable isolated fixture
@@ -971,9 +1070,15 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
     expect(buyRow.fill_side).toBe('BUY');
   });
 
-  it('classifies ledger-evidenced fills as BOOKED_LEGACY without fabricating evidence', async () => {
-    // A position + fill written by the legacy confirm path; the execution
-    // row was never touched by the canonical bookkeeper.
+  it('recovers a pre-existing CANONICAL ledger fill into the canonical booking stamp — nothing double-applied', async () => {
+    // MB-00B-R4 (R4-03): the pre-existing fill is the CANONICAL bookkeeper's
+    // own evidence with an incomplete execution stamp (the crash/restore
+    // shape). The runner's LEDGER verdict carries the fill's provenance —
+    // CANONICAL provenance recovers the CANONICAL booking stamp through
+    // markBooked (verified convergence) and is NEVER mis-classified
+    // BOOKED_LEGACY. (The LEGACY-provenance classification variant requires
+    // a REGISTERED migration-era fill — constructible only through the real
+    // migration sequence; it is verified in the R4 suite's upgrade block.)
     await pool.query(
       `INSERT INTO positions (token_mint, quantity, avg_cost_sol)
        VALUES ('R-mint-legacy', 100, 0.0005)`,
@@ -983,10 +1088,24 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
     )).rows[0].id;
 
     const { exec } = await seedUnbooked('R-mint-legacy', 'BUY');
+    // The fill agrees with the booking input the reconciler will produce
+    // (the amounts below mirror confirmed(0.05, 100, '100000000')) and with
+    // the execution row's submission-time basis — the identity agreement the
+    // 024 trigger verifies for CANONICAL fills.
     await pool.query(
-      `INSERT INTO position_fills (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature, booking_provenance)
-       VALUES ($1, $2, 'BUY', 100, 0.0005, 0.05, $3, 'LEGACY')`,
-      [posId, exec.tradeRequestId, exec.txSignature],
+      `INSERT INTO position_fills
+         (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature,
+          execution_id, token_mint, token_decimals, quantity_raw,
+          consideration_lamports, fee_lamports, rent_lamports,
+          wallet_delta_lamports, other_flow_lamports, token_delta_raw,
+          booking_provenance, accounting_date, executed_at)
+       SELECT $1, $2, 'BUY', 100, 0.0005, 0.05, $3,
+               $4, 'R-mint-legacy', 6, '100000000',
+               '50000000', '0', '0',
+               '-50000000', '0', '100000000',
+               'CANONICAL', (e.executed_at AT TIME ZONE 'UTC')::date, e.executed_at
+         FROM executions e WHERE e.id = $4`,
+      [posId, exec.tradeRequestId, exec.txSignature, exec.id],
     );
 
     const runner = new ReconciliationRunner(
@@ -1001,10 +1120,13 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
       `SELECT booking_state, booked_at, filled_amount_sol, filled_token_amount FROM executions WHERE id = $1`,
       [exec.id],
     )).rows[0];
-    expect(row.booking_state).toBe('BOOKED_LEGACY');
-    expect(row.booked_at).toBeNull(); // no fabricated timestamp
-    expect(row.filled_amount_sol).toBeNull(); // no fabricated financial evidence
-    expect(row.filled_token_amount).toBeNull();
+    // The CANONICAL recovery converges the canonical stamp — with its
+    // booking timestamp and the verified evidence, never a legacy
+    // classification and never a second fill.
+    expect(row.booking_state).toBe('BOOKED');
+    expect(row.booked_at).not.toBeNull();
+    expect(row.filled_amount_sol).toBe('0.05');
+    expect(row.filled_token_amount).toBe('100');
 
     expect((await pool.query('SELECT count(*)::int AS n FROM position_fills')).rows[0].n).toBe(1);
     expect(await executions.listPendingBookings(10)).toEqual([]);
@@ -1072,14 +1194,19 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
       tokenDeltaRaw: '100000000',
     };
     const bookedAt = Date.now() - 1_000;
+    // MB-00B-R4 (migration 024): the initial canonical booking stamp
+    // requires its agreeing CANONICAL ledger fill (the REAL booking shape).
+    await seedCanonicalFillFor(exec, evidence);
     await executions.markBooked(exec.id, evidence, bookedAt);
     const afterFirst = (await pool.query(
       'SELECT booked_at, booking_state, filled_amount_sol, filled_token_amount, filled_token_amount_raw, fill_side FROM executions WHERE id = $1',
       [exec.id],
     )).rows[0];
 
-    await expect(executions.markBooked(exec.id, evidence, bookedAt)).resolves.toBeUndefined();
-    await expect(executions.markBooked(exec.id, evidence, Date.now())).resolves.toBeUndefined();
+    // MB-00B-R4 (R4-03): the typed convergence — replays are explicitly
+    // ALREADY_BOOKED (persisted state verified), never a silent void.
+    await expect(executions.markBooked(exec.id, evidence, bookedAt)).resolves.toEqual({ kind: 'ALREADY_BOOKED' });
+    await expect(executions.markBooked(exec.id, evidence, Date.now())).resolves.toEqual({ kind: 'ALREADY_BOOKED' });
 
     const afterReplay = (await pool.query(
       'SELECT booked_at, booking_state, filled_amount_sol, filled_token_amount, filled_token_amount_raw, fill_side FROM executions WHERE id = $1',
@@ -1092,6 +1219,21 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
 
   it('markBooked contradictory replay rejects with a typed conflict, original evidence preserved (A-02)', async () => {
     const { exec } = await seedUnbooked('R-mint-buy', 'BUY');
+    // MB-00B-R4 (migration 024): the canonical stamp requires its fill.
+    await seedCanonicalFillFor(exec, {
+      filledAmountSol: '0.05',
+      filledTokenAmount: '100',
+      filledTokenAmountRaw: '100000000',
+      fillSide: 'BUY',
+      filledLamports: '50000000',
+      feeLamports: '0',
+      tokenDecimals: 6,
+      considerationLamports: '50000000',
+      rentLamports: '0',
+      walletDeltaLamports: '-50000000',
+      otherFlowLamports: '0',
+      tokenDeltaRaw: '100000000',
+    });
     await executions.markBooked(
       exec.id,
       {
@@ -1135,13 +1277,15 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
     const { exec } = await seedUnbooked('R-mint-buy', 'BUY');
     await pool.query(`UPDATE executions SET booking_state = 'UNKNOWN' WHERE id = $1`, [exec.id]);
 
+    // MB-00B-R4 (R4-03): the typed convergence — an explicit REJECTED, the
+    // quarantine untouched (never a silent no-op, never a false success).
     await expect(
       executions.markBooked(
         exec.id,
         { filledAmountSol: '0.99', filledTokenAmount: '999', fillSide: 'SELL' },
         Date.now(),
       ),
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ kind: 'REJECTED', reason: 'BOOKING_EXECUTION_QUARANTINED' });
 
     const row = (await pool.query(
       'SELECT booking_state, booked_at, filled_amount_sol FROM executions WHERE id = $1',
@@ -1169,14 +1313,16 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
       otherFlowLamports: '0',
       tokenDeltaRaw: '100000000',
     };
+    // MB-00B-R4 (migration 024): the canonical stamp requires its fill.
+    await seedCanonicalFillFor(exec, evidence);
     await executions.markBooked(exec.id, evidence, Date.now());
 
     // Five racing identical replays across pool connections: every one must
-    // resolve, and none may disturb the recorded evidence.
+    // resolve as ALREADY_BOOKED, and none may disturb the recorded evidence.
     const replays = await Promise.all(
       Array.from({ length: 5 }, () => executions.markBooked(exec.id, evidence, Date.now())),
     );
-    for (const r of replays) expect(r).toBeUndefined();
+    for (const r of replays) expect(r).toEqual({ kind: 'ALREADY_BOOKED' });
 
     const row = (await pool.query(
       'SELECT booking_state, filled_amount_sol, filled_token_amount, filled_token_amount_raw, fill_side FROM executions WHERE id = $1',
@@ -1219,6 +1365,10 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
       otherFlowLamports: '0',
       tokenDeltaRaw: '-999000000',
     };
+
+    // MB-00B-R4 (migration 024): the canonical stamp requires its fill
+    // agreeing with claim (a) — claim (b) is the contradictory replay.
+    await seedCanonicalFillFor(exec, a);
 
     // Two racing claims on the same execution — the FOR UPDATE lock inside
     // markBooked serializes them, so exactly one commits and the other

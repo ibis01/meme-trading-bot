@@ -1,4 +1,5 @@
 import { InMemoryExecutionStore, StoredExecution } from '../../src/state/executions';
+import { BOOKED_BUY_EVIDENCE } from '../helpers/storageContract';
 import { InMemoryPnlStore } from '../../src/state/dailyPnl';
 import { lamports } from '../../src/financial/exact';
 import { RiskEngine } from '../../src/risk/engine';
@@ -56,7 +57,15 @@ describe('MB-00B-R3 — countDayObligations (in-memory execution store)', () => 
 
   it('CONFIRMED rows with a booking stamp (BOOKED/BOOKED_LEGACY) are NOT open obligations', async () => {
     const store = new InMemoryExecutionStore();
-    await store.save(mkExecution({ id: 'booked', status: 'CONFIRMED', bookedAt: DAY_MS, bookingState: 'BOOKED' }));
+    // MB-00B-R4 (R4-01/R4-06 parity): the canonical BOOKED fixture carries
+    // the complete canonical evidence, a verified chain time (uncertainty
+    // FALSE — the truth table) and a finite booking timestamp — the only
+    // shape the persistence contract accepts for a non-grandfathered row.
+    await store.save(mkExecution({
+      id: 'booked', status: 'CONFIRMED', bookedAt: DAY_MS, bookingState: 'BOOKED',
+      fillEvidence: { ...BOOKED_BUY_EVIDENCE, verifiedExecutedAtMs: DAY_MS },
+      accountingDateUncertain: false,
+    }));
     await store.save(mkExecution({ id: 'legacy-booked', status: 'CONFIRMED', bookingState: 'BOOKED_LEGACY' }));
     const counts = store.countDayObligations(DAY, noExpenses);
     expect(counts.open).toBe(0);
@@ -157,7 +166,11 @@ describe('MB-00B-R3 — the obligation probe drives day completeness (in-memory,
     });
     await env.executions.save(mkExecution({ id: 'open', status: 'SUBMITTED' }));
     expect((await env.pnl.getDayAccountingStatus(DAY)).state).toBe('INCOMPLETE');
-    await env.executions.save(mkExecution({ id: 'resolved', status: 'CONFIRMED', bookedAt: DAY_MS, bookingState: 'BOOKED' }));
+    await env.executions.save(mkExecution({
+      id: 'resolved', status: 'CONFIRMED', bookedAt: DAY_MS, bookingState: 'BOOKED',
+      fillEvidence: { ...BOOKED_BUY_EVIDENCE, verifiedExecutedAtMs: DAY_MS },
+      accountingDateUncertain: false,
+    }));
     // The SUBMITTED outcome is still open — the day stays incomplete...
     expect((await env.pnl.getDayAccountingStatus(DAY)).state).toBe('INCOMPLETE');
     // ...until the outcome resolves into a classified booking.

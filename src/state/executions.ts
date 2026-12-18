@@ -85,6 +85,76 @@ export interface StoredExecution {
   bookingState?: BookingState | null;
   /** Fill evidence recorded at booking time. */
   fillEvidence?: ExecutionFillEvidence | null;
+  /**
+   * MB-00B-R4 (R4-01): explicit accounting-date uncertainty on a booked
+   * row — EXACTLY "no chain-verified execution time" (the truth table
+   * accounting_date_uncertain = (verified_executed_at IS NULL), bound at
+   * the database boundary by migration 024's
+   * executions_accounting_time_binding_check). Absent/undefined on an
+   * unbooked row. Never fabricated, never hidden after the evidence.
+   */
+  accountingDateUncertain?: boolean;
+}
+
+/**
+ * MB-00B-R4 (R4-03): the explicit BOOKING CONVERGENCE RESULT — the typed
+ * outcome of a financial-finalization attempt. A zero-row UPDATE must
+ * NEVER be assumed to mean successful convergence; every caller verifies
+ * the kind before promoting a proposal to EXECUTED or incrementing any
+ * resolved/booked counter.
+ *
+ *   BOOKED          — the canonical booking was written and VERIFIED
+ *                     durably (booked_at + BOOKED classification + complete
+ *                     evidence present on the persisted row after the write).
+ *   ALREADY_BOOKED  — the row already carries the verified canonical booking
+ *                     (idempotent success; the persisted state was re-read
+ *                     and verified).
+ *   LEGACY_VERIFIED — the legacy classification converged against a
+ *                     registered, identity-bound ledger fill and the
+ *                     persisted BOOKED_LEGACY state was re-read and verified.
+ *   REJECTED        — the convergence was refused (no authorization,
+ *                     contradiction, quarantine, invalid state); the row is
+ *                     untouched and the financial obligation stays visible.
+ *   UNRESOLVED      — the target could not be established (missing row,
+ *                     missing evidence, database failure); nothing inferred.
+ */
+export type BookingConvergenceResult =
+  | { kind: 'BOOKED' }
+  | { kind: 'ALREADY_BOOKED' }
+  | { kind: 'LEGACY_VERIFIED' }
+  | { kind: 'REJECTED'; reason: string }
+  | { kind: 'UNRESOLVED'; reason: string };
+
+/**
+ * MB-00B-R4 (R4-06): the identity-aware legacy-ledger witness — the
+ * in-memory backend's ONLY source of legacy-ledger authorization (the
+ * durable backend verifies the same facts through migration 023/024's
+ * triggers and the store-level EXISTS guard). The witness receives the
+ * full execution identity query and must apply the SAME predicate the
+ * database boundary applies: a POSITIVE identity bind (execution_id match
+ * or exact signature match over the full whitespace set) and ZERO
+ * contradictions (execution_id, signature, token mint vs the proposal,
+ * side vs the proposal and the row's fill_side) against a REGISTERED
+ * historical legacy fill. A trade-request match alone authorizes nothing.
+ */
+export interface LegacyLedgerWitnessQuery {
+  executionId: string;
+  tradeRequestId: string;
+  txSignature: string | null;
+  proposalId: string;
+  fillSide: 'BUY' | 'SELL' | null;
+}
+
+export interface LegacyLedgerWitness {
+  hasLegacyFillForExecution(query: LegacyLedgerWitnessQuery): Promise<boolean>;
+  /**
+   * MB-00B-R4 (R4-05 parity): whether the immutable expense ledger carries
+   * a verified failed-transaction fee for this signature — the in-memory
+   * twin of the durable signature⇒failure contradiction guard. Optional:
+   * when absent the in-memory backend cannot observe the expense ledger
+   * and skips this one cross-check (documented intentional difference).
+   */
+  hasFailedTxExpense?(txSignature: string): boolean;
 }
 
 export interface ExecutionStore {
@@ -116,15 +186,21 @@ export interface ExecutionStore {
    * BookingEvidenceConflictError — the original evidence is preserved
    * verbatim, nothing is overwritten. Absence of a field in the incoming
    * evidence is NOT a contradiction (less information, not different).
+   * MB-00B-R4 (R4-03): returns the explicit BookingConvergenceResult — the
+   * caller MUST verify the kind before promoting a proposal or counting a
+   * resolution (a zero-row write is never assumed to be success).
    * Throws:
    *   BookingEvidenceConflictError — contradictory immutable booking evidence.
    */
-  markBooked(id: string, evidence: ExecutionFillEvidence, bookedAt: number): Promise<void>;
+  markBooked(id: string, evidence: ExecutionFillEvidence, bookedAt: number): Promise<BookingConvergenceResult>;
   /**
    * MB-00A: classify a CONFIRMED execution as verified-booked via ledger
    * evidence (position_fills). No timestamp is written — we do not know one.
+   * MB-00B-R4 (R4-03): returns the explicit BookingConvergenceResult —
+   * LEGACY_VERIFIED only when the persisted classification is verified
+   * after the write; REJECTED/UNRESOLVED never falsely report success.
    */
-  markLegacyBooked(id: string): Promise<void>;
+  markLegacyBooked(id: string): Promise<BookingConvergenceResult>;
   /**
    * MB-00A: quarantined historical rows (booking_state = UNKNOWN) for
    * manual investigation. Never auto-processed.
@@ -184,6 +260,11 @@ export interface BookingEvidenceConflict {
     | 'accountingDate'
     | 'executedAt'
     | 'canonicalCompleteness'
+    // MB-00B-R4 (R4-01): the chain-VERIFIED execution time is part of the
+    // immutable evidence contract — a replay claiming a DIFFERENT verified
+    // time (both present) is a typed contradiction; a replay without one is
+    // less information (the recorded value survives via COALESCE).
+    | 'verifiedExecutedAtMs'
     // MB-00B-R3 (finding 8): signature and execution-identity consistency —
     // the ledger fill's signature (and its execution reference) is part of
     // the authoritative evidence a convergence replay must agree with.
@@ -194,7 +275,11 @@ export interface BookingEvidenceConflict {
     // booking timestamp. This is a COMPLETENESS refusal (no timestamp was
     // derivable for the stamp), NOT the A-02 replay-contradiction rule:
     // identical replays keep the original timestamp via COALESCE unchanged.
-    | 'bookedAt';
+    | 'bookedAt'
+    // MB-00B-R4 (R4-01): the accounting-date uncertainty flag is part of the
+    // booking contract — a value contradicting the truth table is a typed
+    // refusal.
+    | 'accountingDateUncertain';
   existing: string;
   incoming: string;
 }
@@ -352,6 +437,21 @@ export function detectBookingEvidenceConflicts(
       incoming: incoming.fillSide,
     });
   }
+  // MB-00B-R4 (R4-01): the chain-verified execution time is immutable
+  // evidence — a replay claiming a DIFFERENT verified time (both present)
+  // is a typed contradiction, never a silent COALESCE. A replay without a
+  // verified time is less information (the recorded value survives).
+  if (
+    ev.verifiedExecutedAtMs !== undefined &&
+    incoming.verifiedExecutedAtMs !== undefined &&
+    ev.verifiedExecutedAtMs !== incoming.verifiedExecutedAtMs
+  ) {
+    conflicts.push({
+      field: 'verifiedExecutedAtMs',
+      existing: String(ev.verifiedExecutedAtMs),
+      incoming: String(incoming.verifiedExecutedAtMs),
+    });
+  }
   return conflicts;
 }
 
@@ -400,20 +500,24 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
    *     financially booked — migration 022 state machine parity);
    *   • markLegacyBooked consults the injected legacy-ledger witness when
    *     one is provided (migration 022 LEGACY-fill precondition parity).
-   *     Without an injected witness the in-memory backend keeps the
-   *     trusted-caller contract — it has no ledger visibility of its own,
-   *     and every production call site invokes markLegacyBooked only after
-   *     the canonical bookkeeper's LEDGER verdict (documented exception,
-   *     audit §13).
+   *
+   * MB-00B-R4 (R4-06 parity): the trusted-caller exception is REMOVED.
+   * markLegacyBooked requires POSITIVE authorization: the identity-aware
+   * legacy-ledger witness (production wiring derives it from the position
+   * ledger — the same facts the durable boundary verifies) is REQUIRED.
+   * A store constructed without one refuses every legacy classification
+   * with an explicit REJECTED convergence result — an unauthorized
+   * classification can never succeed merely because no witness was
+   * supplied. Every intentional backend difference is documented in the
+   * audit (§12-R4).
    *
    * MB-00B-R3 (migration 023 parity): the durable boundary additionally
    * binds the legacy authorization to the EXACT execution identity and
    * freezes the financial identity/time fields of classified rows:
-   *   • the witness receives the execution's signature alongside its trade
-   *     request; an identity-aware witness authorizes only an exact
-   *     signature match (the in-memory twin of migration 023's
-   *     executions_booked_legacy_identity trigger — a trade-request-only
-   *     witness cannot prove the bind and authorizes nothing);
+   *   • the witness receives the FULL execution identity query and applies
+   *     the migration-023/024 predicate: a positive identity bind and zero
+   *     contradictions against a registered historical legacy fill (a
+   *     trade-request-only match authorizes nothing);
    *   • save() refuses to overwrite an existing classified row's financial
    *     identity (booking state, proposal, trade request, signature,
    *     executed_at, booked_at — the in-memory twin of
@@ -422,11 +526,26 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
    *     even express this shape: save() is an INSERT whose PK conflicts);
    *   • markBooked refuses a BOOKED_LEGACY row (the durable trigger refuses
    *     the booking-timestamp fabrication a canonical stamp would write).
+   *
+   * MB-00B-R4 (migration 024 parity, R4-01/R4-02/R4-05): save() additionally
+   * enforces the shared financial contract for NEW rows — the in-memory
+   * twin of the durable boundary's forward-binding objects:
+   *   • the accounting-time truth table (R4-01): a canonical BOOKED row's
+   *     accountingDateUncertain must be EXACTLY (verifiedExecutedAtMs ===
+   *     undefined) — the contradictory accepted state is refused;
+   *   • canonical BOOKED completeness (migration 020 parity on INSERT): the
+   *     complete canonical fill evidence set is required;
+   *   • canonical BOOKED identity (migration 021 parity on INSERT): a
+   *     non-empty signature + finite booked_at + proposal/execution identity;
+   *   • FAILED is terminal (R4-05): a save that would resurrect a FAILED
+   *     row into a bookable state is refused;
+   *   • the signature⇒failure contradiction (R4-05): a canonical BOOKED row
+   *     whose signature carries a failed-transaction expense is refused
+   *     (the witness also exposes expense signatures — the in-memory twin
+   *     of the durable expense-ledger cross-check).
    */
   constructor(
-    private readonly legacyLedgerWitness?: {
-      hasLegacyFill(tradeRequestId: string, txSignature?: string | null): boolean;
-    },
+    private readonly legacyLedgerWitness?: LegacyLedgerWitness,
   ) {}
 
   async save(e: StoredExecution): Promise<void> {
@@ -446,6 +565,85 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
           e.id,
           'booking_state=BOOKED requires booked_at — a booking stamp without its booking timestamp is unwritable (migration 022 state machine)',
         );
+      }
+      // MB-00B-R4 (migration 024 parity, R4-05): the signature⇒failure
+      // contradiction — a transaction signature cannot both FAIL (its fee
+      // is recorded as an exact expense) and SUCCEED (its fill is booked).
+      if (
+        e.bookingState === 'BOOKED' &&
+        e.txSignature &&
+        this.legacyLedgerWitness?.hasFailedTxExpense?.(e.txSignature)
+      ) {
+        throw new BookingStateMachineViolationError(
+          e.id,
+          `the transaction signature already carries a verified failed-transaction expense — a transaction cannot both fail and succeed (migration 024 signature⇒failure contradiction guard)`,
+        );
+      }
+    }
+    // MB-00B-R4 (migration 024 parity, R4-05): FAILED is TERMINAL — a save
+    // that would resurrect a FAILED row into a bookable state is refused
+    // exactly like the durable executions_failed_terminal trigger.
+    const existingForTerminality = this.byId.get(e.id);
+    if (
+      existingForTerminality &&
+      existingForTerminality.status === 'FAILED' &&
+      e.status !== 'FAILED'
+    ) {
+      throw new BookingStateMachineViolationError(
+        e.id,
+        `status=FAILED is terminal — a landed-failed transaction can never be resurrected into a bookable state (migration 024)`,
+      );
+    }
+    // MB-00B-R4 (migration 024 parity, R4-01): the accounting-time truth
+    // table — a canonical BOOKED row's uncertainty is EXACTLY "no verified
+    // chain time" (verified_executed_at IS NULL). The contradictory
+    // previously-accepted state (verified absent + uncertainty FALSE, or
+    // verified present + uncertainty TRUE) is refused at the persistence
+    // boundary. MB-00B-R4 (migration 020/021 parity on INSERT): a NEW
+    // canonical BOOKED row carries the complete canonical fill evidence,
+    // a non-empty signature and a finite booking timestamp.
+    if (e.bookingState === 'BOOKED') {
+      const expectedUncertain = e.fillEvidence?.verifiedExecutedAtMs === undefined;
+      if ((e.accountingDateUncertain ?? false) !== expectedUncertain) {
+        throw new BookingEvidenceConflictError(e.id, [
+          {
+            field: 'accountingDateUncertain',
+            existing: String(e.accountingDateUncertain ?? false),
+            incoming: `accounting_date_uncertain = (verified_executed_at IS NULL) = ${expectedUncertain} (migration 024 truth table)`,
+          },
+        ]);
+      }
+      const missing = missingCanonicalBookingEvidenceFields(
+        e.fillEvidence ?? ({} as ExecutionFillEvidence),
+      );
+      if (missing.length > 0) {
+        throw new BookingEvidenceConflictError(e.id, [
+          {
+            field: 'canonicalCompleteness',
+            existing: `canonical booking evidence missing: ${missing.join(', ')}`,
+            incoming: 'complete canonical evidence (migration 020 booking contract)',
+          },
+        ]);
+      }
+      if (!e.txSignature || e.txSignature === '') {
+        throw new BookingEvidenceConflictError(e.id, [
+          {
+            field: 'txSignature',
+            existing: e.txSignature ?? 'null',
+            incoming:
+              'non-empty transaction signature (migration 021 canonical-booked identity contract)',
+          },
+        ]);
+      }
+      if (!Number.isFinite(e.bookedAt ?? NaN)) {
+        throw new BookingEvidenceConflictError(e.id, [
+          {
+            field: 'bookedAt',
+            existing: String(e.bookedAt),
+            incoming:
+              'a finite booking timestamp (migration 021 canonical-booked identity contract)',
+          },
+        ]);
       }
     }
     // MB-00B-R3 (migration 023 parity): the financial identity of a
@@ -545,14 +743,18 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
       .map((e) => this.clone(e)!);
   }
 
-  async markBooked(id: string, evidence: ExecutionFillEvidence, bookedAt: number): Promise<void> {
+  async markBooked(id: string, evidence: ExecutionFillEvidence, bookedAt: number): Promise<BookingConvergenceResult> {
     const e = this.byId.get(id);
-    if (!e) return;
+    // MB-00B-R4 (R4-03): a missing target is UNRESOLVED — never a false
+    // success.
+    if (!e) return { kind: 'UNRESOLVED', reason: 'EXECUTION_NOT_FOUND' };
     // Quarantined rows (UNKNOWN) are immutable until a human resolves them —
     // never un-quarantined, never given fresh booking evidence (Rule 30).
     // The quarantine check PRECEDES conflict detection: an attempt to book
-    // a quarantined row is silently ignored, never an error and never a write.
-    if (e.bookingState === 'UNKNOWN') return;
+    // a quarantined row is an explicit REJECTED convergence, never a write.
+    if (e.bookingState === 'UNKNOWN') {
+      return { kind: 'REJECTED', reason: 'BOOKING_EXECUTION_QUARANTINED' };
+    }
     // MB-00B-R3 (migration 023 parity): a canonical booking stamp writes a
     // booking timestamp — the durable trigger refuses exactly that on a
     // non-grandfathered BOOKED_LEGACY row (a legacy classification never
@@ -565,8 +767,14 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
     }
     // Acceptance item A-02: contradictory immutable evidence → typed error,
     // thrown BEFORE any mutation. Original evidence preserved verbatim.
+    // MB-00B-R4 (R4-01): includes the verified-execution-time field.
     const conflicts = detectBookingEvidenceConflicts(e, evidence);
     if (conflicts.length > 0) throw new BookingEvidenceConflictError(id, conflicts);
+    // Idempotent replay: the row already carries the verified canonical
+    // booking — re-read and report it explicitly (R4-03).
+    if (e.bookedAt && e.bookingState === 'BOOKED') {
+      return { kind: 'ALREADY_BOOKED' };
+    }
     // COALESCE semantics: identical replay is a no-op; existing evidence,
     // timestamp and classification are never overwritten.
     const mergedBookingState = e.bookingState ?? 'BOOKED';
@@ -625,30 +833,59 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
       bookedAt: e.bookedAt ?? bookedAt,
       bookingState: mergedBookingState,
       fillEvidence: mergedEvidence,
+      // MB-00B-R4 (R4-01, migration 024 truth-table parity): uncertainty is
+      // EXACTLY "no chain-verified execution time" — identical to the
+      // durable markBooked's resulting-verified CASE expression.
+      accountingDateUncertain:
+        (mergedEvidence.verifiedExecutedAtMs ?? e.fillEvidence?.verifiedExecutedAtMs) === undefined,
     };
     this.byId.set(id, merged);
+    return { kind: 'BOOKED' };
   }
 
-  async markLegacyBooked(id: string): Promise<void> {
+  async markLegacyBooked(id: string): Promise<BookingConvergenceResult> {
     const e = this.byId.get(id);
-    if (!e) return;
+    // MB-00B-R4 (R4-03): a missing target is UNRESOLVED — never a false
+    // success.
+    if (!e) return { kind: 'UNRESOLVED', reason: 'EXECUTION_NOT_FOUND' };
     // Quarantined rows stay untouched (same immutability rule as markBooked).
-    if (e.bookingState === 'UNKNOWN') return;
-    // MB-00B-R3 (migration 022): BOOKED_LEGACY is reserved for the
-    // accepted classification paths. When the legacy-ledger witness is
-    // injected, the classification requires the ledger-evidence
-    // precondition — the in-memory twin of migration 022's trigger and of
-    // the Postgres store's EXISTS guard. Without a witness the trusted-
-    // caller contract applies (no ledger visibility; documented exception).
-    // MB-00B-R3 (migration 023): the authorization is IDENTITY-BOUND — the
-    // witness receives the execution's signature; an identity-aware
-    // witness authorizes only an exact signature match (the in-memory
-    // twin of migration 023's executions_booked_legacy_identity trigger).
-    if (
-      this.legacyLedgerWitness &&
-      !this.legacyLedgerWitness.hasLegacyFill(e.tradeRequestId, e.txSignature)
-    ) {
-      return;
+    if (e.bookingState === 'UNKNOWN') {
+      return { kind: 'REJECTED', reason: 'BOOKING_EXECUTION_QUARANTINED' };
+    }
+    // Already-classified rows: the persisted state is VERIFIED before it is
+    // reported as converged (R4-03: an already-classified matching row may
+    // be treated as successful only after its persisted state is verified —
+    // the classification could only have been written by the authorized
+    // paths, which the durable boundary enforces and this store guards).
+    if (e.bookingState === 'BOOKED') {
+      // A canonical booking is never converged as legacy.
+      return { kind: 'ALREADY_BOOKED' };
+    }
+    if (e.bookingState === 'BOOKED_LEGACY') {
+      return { kind: 'LEGACY_VERIFIED' };
+    }
+    // MB-00B-R4 (R4-06, migration 022/023/024 parity): BOOKED_LEGACY is
+    // reserved for the accepted classification paths — POSITIVE
+    // authorization is REQUIRED. The identity-aware witness applies the
+    // full migration-023/024 predicate (positive bind + zero contradictions
+    // against a registered historical legacy fill). Without a witness the
+    // store has NO ledger visibility and refuses explicitly — a zero-row
+    // or witness-less call is never assumed to mean success.
+    if (!this.legacyLedgerWitness) {
+      return { kind: 'REJECTED', reason: 'NO_LEGACY_LEDGER_WITNESS' };
+    }
+    const authorized = await this.legacyLedgerWitness.hasLegacyFillForExecution({
+      executionId: e.id,
+      tradeRequestId: e.tradeRequestId,
+      txSignature: e.txSignature,
+      proposalId: e.proposalId,
+      fillSide: e.fillEvidence?.fillSide ?? null,
+    });
+    if (!authorized) {
+      return {
+        kind: 'REJECTED',
+        reason: 'NO_IDENTITY_BOUND_REGISTERED_LEGACY_EVIDENCE',
+      };
     }
     // No timestamp: we only KNOW the ledger evidence, not when it happened.
     this.byId.set(id, {
@@ -656,6 +893,13 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
       bookingState: e.bookingState ?? 'BOOKED_LEGACY',
       fillEvidence: e.fillEvidence ?? null,
     });
+    // Verify the persisted state after the write (R4-03: durable success is
+    // verified, never assumed).
+    const after = this.byId.get(id);
+    if (after?.bookingState !== 'BOOKED_LEGACY') {
+      return { kind: 'UNRESOLVED', reason: 'CLASSIFICATION_NOT_PERSISTED' };
+    }
+    return { kind: 'LEGACY_VERIFIED' };
   }
 
   async listBookingQuarantine(limit: number): Promise<StoredExecution[]> {
@@ -779,6 +1023,7 @@ interface ExecutionRow {
   other_flow_lamports: string | number | null;
   token_delta_raw: string | null;
   verified_executed_at: Date | null;
+  accounting_date_uncertain: boolean;
 }
 
 export class PostgresExecutionStore implements ExecutionStore, AccountingUnresolvedGate {
@@ -788,14 +1033,27 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
     // MB-00A: the FULL StoredExecution shape round-trips (contract parity with
     // the in-memory store — booking classification, timestamps and fill
     // evidence are never silently dropped at the persistence boundary).
+    // MB-00B-R4 (R4-01): the chain-verified execution time and the explicit
+    // accounting-date uncertainty flag are part of that shape — they were
+    // previously dropped here, which let a classified row lose its verified
+    // time and masked uncertainty. The uncertainty flag defaults to the
+    // truth-table value for a classified row (never contradictory with
+    // migration 024's executions_accounting_time_binding_check).
+    const uncertainty =
+      e.accountingDateUncertain ??
+      (e.bookingState === 'BOOKED'
+        ? e.fillEvidence?.verifiedExecutedAtMs === undefined
+        : false);
     await this.pool.query(
       `INSERT INTO executions
          (id, proposal_id, trade_request_id, tx_signature, status, error, executed_at,
           booked_at, booking_state, filled_amount_sol, filled_token_amount, filled_token_amount_raw, fill_side,
           filled_lamports, fee_lamports, token_decimals,
-          consideration_lamports, rent_lamports, wallet_delta_lamports, other_flow_lamports, token_delta_raw)
+          consideration_lamports, rent_lamports, wallet_delta_lamports, other_flow_lamports, token_delta_raw,
+          verified_executed_at, accounting_date_uncertain)
        VALUES ($1,$2,$3,$4,$5,$6, to_timestamp($7/1000.0),
-               to_timestamp($8/1000.0), $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+               to_timestamp($8/1000.0), $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
+               to_timestamp($22/1000.0), $23)
        ON CONFLICT (tx_signature) DO NOTHING`,
       [
         e.id, e.proposalId, e.tradeRequestId, e.txSignature, e.status, e.error ?? null, e.executedAt,
@@ -812,6 +1070,8 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
         e.fillEvidence?.walletDeltaLamports ?? null,
         e.fillEvidence?.otherFlowLamports ?? null,
         e.fillEvidence?.tokenDeltaRaw ?? null,
+        e.fillEvidence?.verifiedExecutedAtMs ?? null,
+        uncertainty,
       ],
     );
   }
@@ -871,7 +1131,7 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
    * quarantine check happens on the LOCKED row, so it cannot race with a
    * concurrent quarantine write either.
    */
-  async markBooked(id: string, evidence: ExecutionFillEvidence, bookedAt: number): Promise<void> {
+  async markBooked(id: string, evidence: ExecutionFillEvidence, bookedAt: number): Promise<BookingConvergenceResult> {
     const client = await this.pool.connect();
     let finished = false;
     try {
@@ -885,9 +1145,10 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
       );
       if (cur.rows.length === 0) {
         // Unknown execution: nothing to book, nothing to contradict.
+        // MB-00B-R4 (R4-03): an explicit UNRESOLVED — never a false success.
         await client.query('COMMIT');
         finished = true;
-        return;
+        return { kind: 'UNRESOLVED', reason: 'EXECUTION_NOT_FOUND' };
       }
       const existing = this.row(cur.rows[0]);
 
@@ -897,18 +1158,35 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
       if (existing.bookingState === 'UNKNOWN') {
         await client.query('COMMIT');
         finished = true;
-        return;
+        return { kind: 'REJECTED', reason: 'BOOKING_EXECUTION_QUARANTINED' };
       }
 
       // Acceptance item A-02: contradictory immutable evidence → typed
       // error, ROLLBACK, no write. Original evidence preserved verbatim.
+      // MB-00B-R4 (R4-01): includes the verified-execution-time field.
       const conflicts = detectBookingEvidenceConflicts(existing, evidence);
       if (conflicts.length > 0) {
         throw new BookingEvidenceConflictError(id, conflicts);
       }
 
+      // Idempotent replay: the row already carries the verified canonical
+      // booking — report it explicitly after the persisted-state read (R4-03:
+      // an already-classified matching row is successful only after its
+      // persisted state is verified).
+      if (existing.bookedAt && existing.bookingState === 'BOOKED') {
+        await client.query('COMMIT');
+        finished = true;
+        return { kind: 'ALREADY_BOOKED' };
+      }
+
       // COALESCE semantics: identical replay is a no-op; existing evidence,
       // timestamp and classification are never overwritten.
+      // MB-00B-R4 (R4-01, migration 024 truth table): the uncertainty flag
+      // is EXACTLY "the resulting verified_executed_at IS NULL" — computed
+      // from the COALESCE result so the initial booking writes TRUE when no
+      // chain-verified time exists and every replay stays byte-identical
+      // (the flag was previously never written here, which left the
+      // contradictory FALSE-without-verified-time shape writable).
       await client.query(
         `UPDATE executions
            SET status = 'CONFIRMED',
@@ -927,7 +1205,9 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
                wallet_delta_lamports = COALESCE(wallet_delta_lamports, $12),
                other_flow_lamports = COALESCE(other_flow_lamports, $13),
                token_delta_raw = COALESCE(token_delta_raw, $14),
-               verified_executed_at = COALESCE(verified_executed_at, to_timestamp($15/1000.0))
+               verified_executed_at = COALESCE(verified_executed_at, to_timestamp($15/1000.0)),
+               accounting_date_uncertain =
+                 (COALESCE(executions.verified_executed_at, to_timestamp($15/1000.0)) IS NULL)
          WHERE id = $1`,
         [
           id,
@@ -948,8 +1228,22 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
         ],
       );
 
+      // MB-00B-R4 (R4-03): verify the persisted state after the write — the
+      // durable success is read back, never assumed.
+      const after = await client.query<ExecutionRow>(
+        'SELECT * FROM executions WHERE id = $1',
+        [id],
+      );
+      const persisted = after.rows[0];
+      if (!persisted || !persisted.booked_at || persisted.booking_state !== 'BOOKED') {
+        throw new Error(
+          `BOOKING_CONVERGENCE_NOT_PERSISTED(id=${id}: the canonical booking stamp did not persist)`,
+        );
+      }
+
       await client.query('COMMIT');
       finished = true;
+      return existing.bookedAt ? { kind: 'ALREADY_BOOKED' } : { kind: 'BOOKED' };
     } finally {
       if (!finished) {
         // ROLLBACK outside an active transaction is a harmless no-op, so
@@ -964,54 +1258,180 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
     }
   }
 
-  async markLegacyBooked(id: string): Promise<void> {
+  async markLegacyBooked(id: string): Promise<BookingConvergenceResult> {
     // Classification only — no booking timestamp is fabricated here.
-    // Quarantined rows stay untouched (same immutability rule as markBooked).
     //
-    // MB-00B-R3 (migration 022): BOOKED_LEGACY is reserved for the accepted
-    // classification paths — the store itself refuses to classify a row
-    // unless a LEGACY-provenance ledger fill exists for the row's trade
-    // request (the same precondition the canonical bookkeeper verifies
-    // before its LEDGER verdict, and the ONLY condition under which the
-    // executor / reconciliation runner call this method).
-    //
-    // MB-00B-R3 (migration 023): the authorization is IDENTITY-BOUND — the
-    // fill must positively bind to THIS execution (execution_id match, or
-    // an exact signature match over the full whitespace set) and tolerate
-    // zero identity contradictions (execution_id, signature, token mint
-    // against the proposal, side against the proposal and the row's own
-    // fill_side). This is the store-level twin of migration 023's
-    // executions_booked_legacy_identity trigger; the trigger remains the
-    // authoritative database boundary, and this EXISTS guard keeps the
-    // store contract fail-closed on its own — an unauthorized legacy
-    // classification writes zero rows.
-    await this.pool.query(
-      `UPDATE executions SET booking_state = COALESCE(booking_state, 'BOOKED_LEGACY')
-       WHERE id = $1
-         AND (booking_state IS NULL OR booking_state <> 'UNKNOWN')
-         AND EXISTS (
-           SELECT 1
-             FROM position_fills f
-             JOIN trade_proposals tp ON tp.id = executions.proposal_id
-            WHERE f.trade_request_id = executions.trade_request_id
-              AND f.booking_provenance = 'LEGACY'
-              AND (
-                    (f.execution_id IS NOT NULL AND f.execution_id = executions.id)
-                    OR
-                    (f.signature IS NOT NULL AND btrim(f.signature, E' \t\n\r') <> ''
-                     AND executions.tx_signature IS NOT NULL AND btrim(executions.tx_signature, E' \t\n\r') <> ''
-                     AND f.signature = executions.tx_signature)
-                  )
-              AND (f.execution_id IS NULL OR f.execution_id = executions.id)
-              AND (f.signature IS NULL OR btrim(f.signature, E' \t\n\r') = ''
-                   OR executions.tx_signature IS NULL OR btrim(executions.tx_signature, E' \t\n\r') = ''
-                   OR f.signature = executions.tx_signature)
-              AND (f.token_mint IS NULL OR f.token_mint = tp.token_mint)
-              AND f.side = tp.side
-              AND (executions.fill_side IS NULL OR executions.fill_side = f.side)
-         )`,
-      [id],
-    );
+    // MB-00B-R4 (R4-03): the EXPLICIT CONVERGENCE CONTRACT. The previous
+    // void-returning implementation could affect zero rows and still return
+    // "successfully" — the reconciliation runner could report resolution
+    // before financial convergence existed. Now: the row is LOCKED, the
+    // pre-state determines the outcome, the write's affected-row count and
+    // the persisted post-state are VERIFIED, and the result is typed:
+    //   LEGACY_VERIFIED — classified (or already classified) against an
+    //                     identity-bound, REGISTERED legacy fill, verified
+    //                     by re-read after the write.
+    //   ALREADY_BOOKED  — the row already carries the canonical booking
+    //                     (never converged as legacy).
+    //   REJECTED        — quarantine, missing authorization (the migration
+    //                     023/024 identity-bound REGISTERED-fill predicate)
+    //                     or a boundary refusal (the database trigger's
+    //                     exception aborts the transaction and surfaces here
+    //                     as a thrown error — never swallowed into success).
+    //   UNRESOLVED      — missing execution or a classification that did
+    //                     not persist.
+    const client = await this.pool.connect();
+    let finished = false;
+    try {
+      await client.query('BEGIN');
+
+      // Lock the row first: concurrent convergence attempts serialize here
+      // and each re-reads the committed state of its predecessor.
+      const cur = await client.query<ExecutionRow>(
+        'SELECT * FROM executions WHERE id = $1 FOR UPDATE',
+        [id],
+      );
+      if (cur.rows.length === 0) {
+        await client.query('COMMIT');
+        finished = true;
+        return { kind: 'UNRESOLVED', reason: 'EXECUTION_NOT_FOUND' };
+      }
+      const before = cur.rows[0];
+      if (before.booking_state === 'UNKNOWN') {
+        await client.query('COMMIT');
+        finished = true;
+        return { kind: 'REJECTED', reason: 'BOOKING_EXECUTION_QUARANTINED' };
+      }
+      if (before.booking_state === 'BOOKED') {
+        // A canonical booking is never converged as legacy — the canonical
+        // booking service remains the authoritative owner of completion.
+        await client.query('COMMIT');
+        finished = true;
+        return { kind: 'ALREADY_BOOKED' };
+      }
+      if (before.booking_state === 'BOOKED_LEGACY') {
+        // Already classified: the persisted state IS the verified evidence
+        // (the classification could only have been written through the
+        // authorized paths — migrations 022/023/024 enforce that at the
+        // boundary). Verified by read, reported explicitly.
+        await client.query('COMMIT');
+        finished = true;
+        return { kind: 'LEGACY_VERIFIED' };
+      }
+
+      // MB-00B-R3 (migration 023) + MB-00B-R4 (migration 024): the
+      // authorization is IDENTITY-BOUND and, from migration 024 on,
+      // REGISTRY-BOUND — the fill must positively bind to THIS execution
+      // (execution_id match, or an exact signature match over the full
+      // whitespace set), tolerate zero identity contradictions, AND be a
+      // registered migration-era historical row. This is the store-level
+      // twin of the database triggers; the triggers remain the authoritative
+      // boundary and this EXISTS guard keeps the store contract fail-closed
+      // on its own.
+      //
+      // SCHEMA-VERSION ADAPTATION (documented, audit §12-R4): the registry
+      // table exists only from migration 024. The probe runs FIRST and the
+      // guard SQL is selected accordingly, so the SAME binary runs against
+      // the full 024 schema (registry-bound — the authoritative contract)
+      // and against a pre-024 schema (the exact migration-023 identity-bound
+      // contract, which that boundary enforced). A missing registry NEVER
+      // widens anything: the 023 identity binding still applies in full, and
+      // a pre-024 schema has no way to mint a registered legacy fill anyway.
+      // (The probe is a separate statement because the planner resolves all
+      // referenced relations upfront — a to_regclass guard INSIDE one
+      // statement would still fail to plan on a pre-024 schema.)
+      const registryProbe = await client.query<{ present: boolean }>(
+        `SELECT to_regclass('mb00b_r4_legacy_fill_registry') IS NOT NULL AS present`,
+      );
+      const registryBound = registryProbe.rows[0].present;
+      const updated = await client.query(
+        registryBound
+          ? `UPDATE executions SET booking_state = 'BOOKED_LEGACY'
+         WHERE id = $1
+           AND booking_state IS NULL
+           AND EXISTS (
+             SELECT 1
+               FROM position_fills f
+               JOIN mb00b_r4_legacy_fill_registry r ON r.fill_id = f.id
+               JOIN trade_proposals tp ON tp.id = executions.proposal_id
+              WHERE f.trade_request_id = executions.trade_request_id
+                AND f.booking_provenance = 'LEGACY'
+                AND (
+                      (f.execution_id IS NOT NULL AND f.execution_id = executions.id)
+                      OR
+                      (f.signature IS NOT NULL AND btrim(f.signature, E' \\t\\n\\r') <> ''
+                       AND executions.tx_signature IS NOT NULL AND btrim(executions.tx_signature, E' \\t\\n\\r') <> ''
+                       AND f.signature = executions.tx_signature)
+                    )
+                AND (f.execution_id IS NULL OR f.execution_id = executions.id)
+                AND (f.signature IS NULL OR btrim(f.signature, E' \\t\\n\\r') = ''
+                     OR executions.tx_signature IS NULL OR btrim(executions.tx_signature, E' \\t\\n\\r') = ''
+                     OR f.signature = executions.tx_signature)
+                AND (f.token_mint IS NULL OR f.token_mint = tp.token_mint)
+                AND f.side = tp.side
+                AND (executions.fill_side IS NULL OR executions.fill_side = f.side)
+           )`
+          : `UPDATE executions SET booking_state = 'BOOKED_LEGACY'
+         WHERE id = $1
+           AND booking_state IS NULL
+           AND EXISTS (
+             SELECT 1
+               FROM position_fills f
+               JOIN trade_proposals tp ON tp.id = executions.proposal_id
+              WHERE f.trade_request_id = executions.trade_request_id
+                AND f.booking_provenance = 'LEGACY'
+                AND (
+                      (f.execution_id IS NOT NULL AND f.execution_id = executions.id)
+                      OR
+                      (f.signature IS NOT NULL AND btrim(f.signature, E' \\t\\n\\r') <> ''
+                       AND executions.tx_signature IS NOT NULL AND btrim(executions.tx_signature, E' \\t\\n\\r') <> ''
+                       AND f.signature = executions.tx_signature)
+                    )
+                AND (f.execution_id IS NULL OR f.execution_id = executions.id)
+                AND (f.signature IS NULL OR btrim(f.signature, E' \\t\\n\\r') = ''
+                     OR executions.tx_signature IS NULL OR btrim(executions.tx_signature, E' \\t\\n\\r') = ''
+                     OR f.signature = executions.tx_signature)
+                AND (f.token_mint IS NULL OR f.token_mint = tp.token_mint)
+                AND f.side = tp.side
+                AND (executions.fill_side IS NULL OR executions.fill_side = f.side)
+           )`,
+        [id],
+      );
+      if (updated.rowCount !== 1) {
+        // Zero rows: no authorization, no convergence — an explicit typed
+        // REJECTED, never an assumed success.
+        await client.query('COMMIT');
+        finished = true;
+        return {
+          kind: 'REJECTED',
+          reason: 'NO_IDENTITY_BOUND_REGISTERED_LEGACY_EVIDENCE',
+        };
+      }
+
+      // Verify the persisted post-state (R4-03: durable success is verified).
+      const after = await client.query<ExecutionRow>(
+        'SELECT * FROM executions WHERE id = $1',
+        [id],
+      );
+      const persisted = after.rows[0];
+      if (!persisted || persisted.booking_state !== 'BOOKED_LEGACY') {
+        throw new Error(
+          `BOOKING_CONVERGENCE_NOT_PERSISTED(id=${id}: the legacy classification did not persist)`,
+        );
+      }
+
+      await client.query('COMMIT');
+      finished = true;
+      return { kind: 'LEGACY_VERIFIED' };
+    } finally {
+      if (!finished) {
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          /* connection already broken — release below still runs */
+        }
+      }
+      client.release();
+    }
   }
 
   async listBookingQuarantine(limit: number): Promise<StoredExecution[]> {
@@ -1112,6 +1532,10 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
       bookedAt: r.booked_at ? r.booked_at.getTime() : null,
       bookingState: (r.booking_state as BookingState | null) ?? null,
       fillEvidence,
+      // MB-00B-R4 (R4-01): the explicit accounting-date uncertainty round-
+      // trips through the persistence boundary (it was previously dropped
+      // on reconstruction, hiding the flag from every consumer).
+      accountingDateUncertain: r.accounting_date_uncertain,
     };
   }
 }
@@ -1218,7 +1642,15 @@ export class InMemoryFailedTxExpenseStore implements FailedTxExpenseStore {
    * mirrors the immutable record (same ordered mutation — event-loop
    * atomic in memory).
    */
-  constructor(private readonly pnl?: { bookFailedTxFee(accountingDate: string, feeLamports: bigint): Promise<void> }) {}
+  constructor(
+    private readonly pnl?: {
+      bookFailedTxFee(
+        accountingDate: string,
+        feeLamports: bigint,
+        options?: { accountingDateUncertain?: boolean },
+      ): Promise<void>;
+    },
+  ) {}
 
   async recordFailedTxExpense(rec: FailedTxExpenseRecord): Promise<void> {
     const existing = this.bySignature.get(rec.txSignature);
@@ -1234,7 +1666,13 @@ export class InMemoryFailedTxExpenseStore implements FailedTxExpenseStore {
     this.bySignature.set(rec.txSignature, { ...rec });
     this.order.push(rec.txSignature);
     if (this.pnl) {
-      await this.pnl.bookFailedTxFee(rec.accountingDate, BigInt(rec.feeLamports));
+      // MB-00B-R4 (R4-07): the expense's accounting-date uncertainty (the
+      // B-08 policy — verified chain time absent ⇒ uncertain) feeds the day
+      // completeness probe — a fee that could sit either side of the UTC
+      // midnight never leaves the day VERIFIED.
+      await this.pnl.bookFailedTxFee(rec.accountingDate, BigInt(rec.feeLamports), {
+        accountingDateUncertain: rec.verifiedAtMs === undefined,
+      });
     }
   }
 

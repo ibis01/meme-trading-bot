@@ -378,7 +378,12 @@ export class InMemoryPositionLedger implements PositionLedger {
       realizedPnlLamports: exact.realizedPnlLamports,
       tokenDecimals: exact.tokenDecimals,
       bookingProvenance: 'CANONICAL',
-      accountingDate: new Date(input.executedAt).toISOString().slice(0, 10),
+      // MB-00B-R4 (R4-01): the caller-supplied AUTHORITATIVE accounting date
+      // (UTC_DATE(verified OR executed)) when provided; the executedAt basis
+      // remains the fallback for legacy call sites.
+      accountingDate:
+        input.accountingDate ??
+        new Date(input.executedAt).toISOString().slice(0, 10),
     });
   }
 

@@ -1284,6 +1284,159 @@ live trading remains unauthorized (provider guards untouched); no credentials or
 introduced (the diff was scanned for token/key material — zero matches); the CI workflow
 contains no skipped or continue-on-error paths.
 
+## 12-R4 — Consolidated Financial Integrity Closure
+
+Status: **IMPLEMENTATION COMPLETE — AWAITING INDEPENDENT ACCEPTANCE** (not
+self-certified; the acceptance verdict belongs to the independent re-audit).
+
+The independent review of the migration-023 state identified remaining
+integrity defects DESPITE a green CI run (97 unit suites / 820 tests, 7
+integration suites / 247 tests, run 50302530942). This revision addresses
+their root causes, investigates adjacent failure modes and proves the
+complete accounting contract with forward-only migration 024 plus the
+matching application-layer convergence contract.
+
+### Findings → root causes → fixes
+
+| # | Finding | Root cause | Fix |
+|---|---|---|---|
+| R4-01 | The uncertainty truth table was enforced only for the EXPENSE ledger; `PostgresExecutionStore.markBooked` never wrote `accounting_date_uncertain`, `save()` dropped `verified_executed_at`, and the contradictory `verified-NULL + uncertain-FALSE` shape was writable | the executions-side binding did not exist | `executions_accounting_time_binding_check` (024, NOT VALID) binds `accounting_date_uncertain = (verified_executed_at IS NULL)` for canonical BOOKED rows; markBooked computes the flag from the resulting verified time; save()/row() round-trip both fields; the in-memory store enforces the same table in save() and markBooked (migration 024 parity) |
+| R4-02 | `executions.trade_request_id` was not bound to `trade_proposals.trade_request_id`; `position_fills.execution_id` had no FK; a canonical ledger fill could reference an unrelated execution/proposal; a canonical BOOKED stamp needed no ledger fill; expenses were not bound to the execution's ACTUAL proposal/request/signature | identity binding was partial | declarative composite FK `executions_proposal_request_fk` (over `trade_proposals_id_request_unique`), `position_fills_execution_fk`, the `position_fills_canonical_identity` trigger (trade request, submission time, signature, proposal mint/side, `accounting_date = (COALESCE(verified, executed) AT TIME ZONE 'UTC')::date`), the mirror `executions_canonical_fill_agreement` trigger (a canonical BOOKED stamp REQUIRES an agreeing CANONICAL fill bound to the exact execution id — every authoritative amount equal), and `failed_expenses_binding` (execution FAILED + proposal/request/signature agreement) |
+| R4-03 | The runner promoted the proposal to EXECUTED and incremented `resolved` BEFORE `markLegacyBooked` (void; zero rows silently "succeeded"); a pre-existing CANONICAL ledger fill was mis-classifiable BOOKED_LEGACY | no explicit convergence result; ordering | the typed `BookingConvergenceResult` (BOOKED / ALREADY_BOOKED / LEGACY_VERIFIED / REJECTED / UNRESOLVED); `markBooked`/`markLegacyBooked` (both backends) lock, verify rowCount, re-read the persisted post-state; the runner converges FIRST, promotes ONLY after verified convergence through `promoteProposalAfterVerifiedConvergence` (guarded, resolved counted only there); `FillBookingResult.ledgerProvenance` distinguishes LEGACY → markLegacyBooked, CANONICAL → the canonical ledger recovery (markBooked), NULL → explicit unresolved; the executor path implements the same contract |
+| R4-04 | position_fills was documented immutable but UPDATE/DELETE were permitted; new rows could self-declare LEGACY provenance and (via the 022/023 authorization) convert a fabricated fill into a financial classification | no immutability trigger; provenance uncontrolled | `position_fills_append_only` (DELETE refused; UPDATE refused on ANY field change — identical rewrites idempotent; INSERT requires CANONICAL — the historical LEGACY class is CLOSED); the one-time `mb00b_r4_legacy_fill_registry` backfill attests the LEGACY fills that existed at 024-time (closed, immutable); the re-defined `authorize_booked_legacy_identity` (CREATE OR REPLACE in 024 — the final authoritative enforcement after 023's replay) requires a REGISTERED, identity-bound fill with zero contradictions; the store-level guard is registry-bound with a documented schema-version adaptation (to_regclass probe → two SQL variants: registry-bound on 024, the exact 023 predicate on pre-024 schemas — a missing registry NEVER widens the contract) |
+| R4-05 | FAILED was not terminal; a signature could not be prevented from both failing and succeeding | no terminality guard | `executions_failed_terminal` (FAILED → any other status refused, including single-statement composite defeats); `prohibit_booked_failed_signature` (a canonical BOOKED classification is refused when the signature carries an expense — defense in depth behind the FAILED-terminality + tx_signature UNIQUE layers, which make its firing shape unreachable through legitimate SQL, proven layered in the R4 suite) |
+| R4-06 | The in-memory backend kept trusted-caller exceptions and incomplete initial persistence validation; interleaved in-memory bookings could double-mutate | backend drift | the identity-aware `LegacyLedgerWitness` (FULL 023/024 predicate: positive bind + zero contradictions; witness REQUIRED — `markLegacyBooked` without one returns an explicit REJECTED, the trusted-caller exception is REMOVED; production wiring derives the witness from the position ledger + proposal store in BOTH composition roots); save() enforces the shared contract for NEW rows (truth table, 020 completeness, 021 identity, FAILED terminality, the signature⇒expense contradiction via the optional witness hook); the `InMemoryFillBookkeeper` booking chain serializes applyConfirmedFill (no interleaved double mutation) and refuses BOOKED_LEGACY rows BEFORE any mutation (parity with the Postgres bookkeeper); the authoritative accounting date is passed into the ledger fills (verified-time basis parity) |
+| R4-07 | Incomplete accounting could not always be distinguished from complete; uncertain failed-fee timing had no consumer | probe gaps | the day probe counts uncertain-timing expenses (`accounting_date_uncertain` on the immutable expense ledger) and returns UNKNOWN while one is in scope; the InMemoryPnlStore journal tracks expense uncertainty (the store's recordFailedTxExpense passes `accountingDateUncertain = (verifiedAtMs === undefined)`); missing fee / missing day record / canonical fill without execution / EXECUTED-proposal-with-unresolved-execution all remain INCOMPLETE/UNKNOWN via the existing probe (verified by tests); unavailable probes/counts fail closed unchanged (ACCOUNTING_GATE_UNAVAILABLE) |
+| R4-08 | Conservation formulas re-verified, not rewritten | — | BUY/SELL/daily-operational identities hold exactly (integer lamports / base units); the WP4 reference-model randomized sequences (seeds 1337/424242/9001/271828, conservation after every fill) pass with the corrected day-state semantics (uncertain-timing expense days are UNKNOWN — the sums still reconcile exactly) |
+
+### Final accounting state machine (database-enforced, composite 001→024)
+
+1. BOOKED requires status CONFIRMED (022), booked_at (022), complete canonical
+   evidence (020), non-empty signature + identity (021), booked_at ⇒ BOOKED
+   (023), an agreeing REGISTERED-bound CANONICAL ledger fill (024), and the
+   truth table uncertain = (verified IS NULL) (024).
+2. BOOKED_LEGACY requires status CONFIRMED (022) and an identity-bound,
+   REGISTERED legacy fill (023+024); its financial identity is frozen (023).
+3. FAILED is terminal (024); FAILED is never financially booked (022).
+4. SUBMITTED is never financially booked (022).
+5. The UNKNOWN quarantine is immutable (022).
+6. A canonical BOOKED row can never become unbooked/incomplete (023) and its
+   evidence, identity, time and provenance are frozen (022/023/024).
+7. position_fills is append-only (024) — every ledger event immutable.
+8. Expenses bind to their ACTUAL FAILED execution identity (024) and are
+   append-only (019).
+9. A transaction signature can never both fail (expense) and succeed
+   (booking) — layered: UNIQUE(tx_signature) + FAILED terminality + the
+   expense ledger + `prohibit_booked_failed_signature`.
+
+### Financial convergence transaction boundary
+
+The canonical bookkeeper owns completion: one transaction per booking —
+lock execution (FOR UPDATE) → validate identities/timestamps → duplicate
+detection → lock position → exact position mutation → verified-time
+persistence (4.5) → immutable fill insert → day-PnL update → evidence +
+booked_at + uncertainty → guarded proposal EXECUTED → COMMIT. Any failure
+rolls back the whole financial completion. The delayed path (runner) and
+the immediate path (executor) both converge through the bookkeeper and
+verify the typed convergence result before any proposal promotion or
+counter increment.
+
+### Backend parity and documented intentional differences
+
+Every contract test (tests/helpers/storageContract.ts) runs on both
+backends. Intentional, documented differences: (a) the durable legacy
+authorization additionally requires the one-time registry attestation —
+the in-memory ledger IS the attested historical set for its backend;
+(b) the durable save() is an INSERT-on-PK (a re-save of a classified row
+cannot exist), guarded in memory by the identity-immutability checks;
+(c) the in-memory expense-visibility hook (witness.hasFailedTxExpense) is
+optional — when unwired, the one cross-check it enables is skipped.
+
+### Historical compatibility
+
+Grandfathered rows (020 stamp) keep the documented converging-evidence
+path; every 024 trigger and constraint exempts them (or is NOT VALID /
+fires only on new writes). Fresh 001→024, upgrade 001→016→…→023→024, and
+full-migration replay ×2 are byte-inert with all NINE
+mb00a_migration_ledger markers exactly one row. The LEGACY-classification
+POSITIVE path is exercised only through the real migration sequence
+(017 stamps, 024 registers) — the upgrade-context suite seeds pre-017
+shapes and proves the classification converges.
+
+### Threat model (accurate)
+
+The ordinary application role cannot disable the boundary. A privileged
+DBA can deliberately disable triggers/constraints/the registry — no
+database-enforced integrity stops a deliberate administrator, and no claim
+is made that it does. Automated tests reset fixtures with TRUNCATE
+(authorized test cleanup, bypasses row triggers by definition) and own
+isolated scratch databases; the production mutation permissions refuse
+every financial mutation this migration forbids.
+
+### Failure injection, concurrency, and migration verification
+
+- Failure injection: faultAt stages (identity/duplicate/position-lock/
+  position-mutation/fill-insert/pnl/evidence/status) roll the Postgres
+  booking back atomically (existing suites, still green); the convergence
+  suite proves a REJECTED convergence never promotes, never counts, keeps
+  the repair queue and the unresolved-accounting gate closed.
+- Concurrency: concurrent identical Postgres markBooked replays serialize
+  (FOR UPDATE); concurrent contradictory replays — exactly one wins, the
+  loser gets the typed conflict; concurrent identical in-memory bookings
+  serialize through the booking chain (exactly one mutation).
+- Migration verification: fresh 001→024 via the real migrate.ts; upgrade
+  from the accepted R3 (001→023) state preserving every historical row
+  verbatim; full-migration replay ×2 byte-inert; 9 ledger markers exactly
+  one row each; 17 boundary triggers + the composite FKs + the inspection
+  view installed; the mb00b_r4_integrity_inspection view surfaces nothing
+  on a clean database and defines every documented inspection class.
+
+### Fixture and flakiness investigation (§15)
+
+One transient teardown failure was reproduced and root-caused:
+`DROP DATABASE … WITH (FORCE)` racing pg pool teardown emitted an
+unhandled 57P01 (idle-client terminated) that failed the NEXT test. Fix:
+the shared scratch helper drops plainly first (FORCE only as a leaked-
+connection fallback) and attaches an error logger to its pools (a
+discarded pool's teardown termination is logged, never a crash surface —
+no retry, no hidden failure path). Three consecutive full integration
+runs are green after the fix.
+
+### Regression verification (FINAL counts — supersede all earlier counts)
+
+- TypeScript typecheck clean; ESLint clean.
+- Unit suite: **99 suites / 840 tests** green.
+- Integration suites (REAL PostgreSQL 16.16 + Redis 8.0.2): **8 suites /
+  283 tests** green, three consecutive full runs: storageIntegrity 59,
+  mb00bR2Acceptance 33, mb00bExactAccounting 32,
+  mb00bR3GrandfatheredImmutability 19, mb00bR3AcceptanceBlockers 52,
+  mb00bR3FinalIdentityIntegrity 51, e2e 2,
+  **mb00bR4FinancialIntegrity 36 (new — the composite adversarial matrix
+  + migration paths + the registered legacy classification sequence)**.
+- New unit suites: **mb00bR4AccountingContract 11** (the truth table on
+  both persistence paths, verified-time immutability, day-probe
+  uncertainty semantics, gate behavior), **mb00bR4Convergence 8** (the
+  convergence contract: REJECTED never promotes/counts, witness-less
+  explicit refusal, identity-bound authorization, idempotent repeat,
+  in-memory serialization, explicit kinds).
+- The five pre-R4 integration suites run against their own migration
+  context (001→023) in isolated scratch databases: their historical
+  fixtures (LEGACY fills, evidence-less canonical BOOKED rows, pre-binding
+  expense shapes) are exactly the shapes 024 forbids BY DESIGN for new
+  writes; the COMPOSITE 001→024 boundary is verified by the R4 suite.
+- CI is asserted on the exact final commit; the PR body carries the run
+  URL and per-check evidence.
+
+### Boundary compliance
+
+PR #2 remains OPEN and UNMERGED; MB-00C has not started; production
+automatic reconciliation remains prohibited (the A-03 boundary untouched,
+the runner unscheduled); live trading remains unauthorized; migrations
+001–023 are UNCHANGED (git-verified); no financial protections were
+weakened (every refusal above ADDS a boundary); no credentials or secrets
+introduced (the diff was scanned for token/key material — zero matches);
+the CI workflow contains no skipped or continue-on-error paths.
+
 ## 13. Four-line conclusion
 
 ```text

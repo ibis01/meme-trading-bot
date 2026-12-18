@@ -6,6 +6,7 @@ import {
 } from '../src/execution/reconciliationRunner';
 import { NullReconciler, Reconciler, ReconciliationResult } from '../src/execution/reconciliation';
 import { InMemoryFillBookkeeper } from '../src/execution/fillBookkeeper';
+import { inMemoryLegacyLedgerWitness } from '../src/state/legacyWitness';
 import {
   InMemoryExecutionStore,
   StoredExecution,
@@ -315,12 +316,15 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
     expect(r.bookingUnauthorized).toBe(0);
   });
 
-  it('converges a pre-existing LEDGER fill as BOOKED_LEGACY — never a second fill', async () => {
-    // The legacy confirm path (PostgresPositionLedger.open/close) wrote a
-    // position_fills row but NEVER stamped the execution row. The runner's
-    // booking must converge to LEDGER evidence instead of double-booking.
-    const executions = new InMemoryExecutionStore();
-    const proposals = new InMemoryProposalStore();
+  it('recovers a pre-existing CANONICAL ledger fill into the canonical booking stamp — never a second fill', async () => {
+    // MB-00B-R4 (R4-03): the pre-existing fill here is the CANONICAL
+    // bookkeeper's own evidence (openExact stamps CANONICAL provenance) with
+    // an incomplete execution stamp — the CANONICAL LEDGER RECOVERY. The
+    // fill is NEVER mis-classified BOOKED_LEGACY; the canonical stamp
+    // converges and nothing is double-applied (the original objective:
+    // converge a pre-existing ledger fill without a second fill).
+    const localExecutions = new InMemoryExecutionStore();
+    const localProposals = new InMemoryProposalStore();
     // MB-00B-R2 (B-03-R/B-08-R): the ledger fill and the execution row are
     // the SAME event — the fixture derives both timestamps from ONE value
     // (the execution row's authoritative submission time), exactly what a
@@ -328,8 +332,8 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
     // independent Date.now() calls would make the CANONICAL-fill executedAt
     // comparison flaky at millisecond boundaries.
     const executedAt = Date.now();
-    await executions.save(mkExec({ status: 'CONFIRMED', executedAt }));
-    await proposals.save(mkProp());
+    await localExecutions.save(mkExec({ status: 'CONFIRMED', executedAt }));
+    await localProposals.save(mkProp());
 
     const positions = new InMemoryPositionLedger();
     const pnl = new InMemoryPnlStore();
@@ -347,21 +351,72 @@ describe('ReconciliationRunner (Gate 1a / MB-00A)', () => {
     });
 
     const runner = new ReconciliationRunner(
-      executions, proposals,
+      localExecutions, localProposals,
       new StubReconciler(confirmedBuy()),
-      new InMemoryFillBookkeeper(positions, pnl, executions, proposals),
+      new InMemoryFillBookkeeper(positions, pnl, localExecutions, localProposals),
       { bookingAuthorized: true },
     );
     const r = await runner.runOnce();
     expect(r.resolved).toBe(1);
     expect(r.booked).toBe(0); // converged, not re-booked
     expect(r.bookingUnauthorized).toBe(0);
-    const exec = (await executions.getByRequestId('sig:1'))!;
-    // LEDGER convergence records the classification WITHOUT fabricating a
-    // booking timestamp or any financial evidence.
+    const exec = (await localExecutions.getByRequestId('sig:1'))!;
+    // The CANONICAL recovery converges the canonical booking stamp — with
+    // its booking timestamp and evidence, never a legacy classification.
+    expect(exec.bookingState).toBe('BOOKED');
+    expect(exec.bookedAt ?? null).not.toBeNull();
+    expect(exec.fillEvidence ?? null).not.toBeNull();
+    // Exactly ONE ledger fill — nothing double-applied.
+    expect(positions.findFillByTradeRequestId('sig:1')).toBeDefined();
+    expect((await pnl.getExact(new Date(executedAt).toISOString().slice(0, 10))).provenance).toBe('NO_RECORD');
+  });
+
+  it('converges a pre-existing LEGACY fill as BOOKED_LEGACY — never a second fill', async () => {
+    // MB-00B-R4 (R4-03): the LEGACY-provenance variant — the historical
+    // legacy confirm path's row shape (LEGACY provenance, unclassified
+    // execution). The runner converges through markLegacyBooked; the
+    // identity-aware legacy-ledger witness (R4-06 wiring — derived from the
+    // SAME position ledger + proposal store) verifies the authorization.
+    // The classification records NO fabricated booking timestamp or
+    // financial evidence.
+    const localProposals = new InMemoryProposalStore();
+    const positions = new InMemoryPositionLedger();
+    const pnl = new InMemoryPnlStore();
+    const localExecutions = new InMemoryExecutionStore(
+      inMemoryLegacyLedgerWitness(positions, localProposals),
+    );
+    const executedAt = Date.now();
+    await localExecutions.save(mkExec({ status: 'CONFIRMED', executedAt }));
+    await localProposals.save(mkProp());
+
+    // The legacy confirm path's open: quantities/prices only, LEGACY
+    // provenance (the in-memory recordFill shape).
+    await positions.open({
+      tokenMint: 'mint',
+      tradeRequestId: 'sig:1',
+      quantity: 100,
+      priceSol: 0.0005,
+      signature: 'sig_xyz',
+    });
+
+    const runner = new ReconciliationRunner(
+      localExecutions, localProposals,
+      new StubReconciler(confirmedBuy()),
+      new InMemoryFillBookkeeper(positions, pnl, localExecutions, localProposals),
+      { bookingAuthorized: true },
+    );
+    const r = await runner.runOnce();
+    expect(r.resolved).toBe(1);
+    expect(r.booked).toBe(0); // converged, not re-booked
+    expect(r.bookingUnauthorized).toBe(0);
+    const exec = (await localExecutions.getByRequestId('sig:1'))!;
+    // LEDGER (legacy) convergence records the classification WITHOUT
+    // fabricating a booking timestamp or any financial evidence.
     expect(exec.bookingState).toBe('BOOKED_LEGACY');
     expect(exec.bookedAt ?? null).toBeNull();
     expect(exec.fillEvidence ?? null).toBeNull();
+    // Exactly ONE ledger fill — nothing double-applied.
+    expect(positions.findFillByTradeRequestId('sig:1')).toBeDefined();
   });
 
   it('counts booking failures and keeps rows in the repair queue (Rule 23)', async () => {

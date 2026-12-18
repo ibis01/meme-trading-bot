@@ -100,6 +100,12 @@ export interface DayAccountingStatus {
     feesLamports: bigint;
     netRealizedLamports: bigint;
     failedTxFeesLamports: bigint;
+    /**
+     * MB-00B-R4 (R4-07): expenses in scope whose failure time was not
+     * chain-verified (accounting_date_uncertain) — the fee could sit either
+     * side of the UTC midnight; any count > 0 keeps the day UNKNOWN.
+     */
+    uncertainFailedTxFees: number;
   } | null;
 }
 
@@ -115,8 +121,15 @@ export interface ExactPnlStore {
   /**
    * MB-00B-R2 (B-14): records one verified failed-transaction fee expense
    * into the day's accounting (immutable, idempotent at the expense store).
+   * MB-00B-R4 (R4-07): the caller passes the expense's accounting-date
+   * uncertainty so the completeness probe can refuse a VERIFIED day while
+   * an unverified-timing fee is in scope.
    */
-  bookFailedTxFee(accountingDate: string, feeLamports: Lamports): Promise<void>;
+  bookFailedTxFee(
+    accountingDate: string,
+    feeLamports: Lamports,
+    options?: { accountingDateUncertain?: boolean },
+  ): Promise<void>;
   /**
    * MB-00B-R2 (B-11): authoritative completeness probe for one accounting
    * day — reconciles the day record against its booked fills and expenses.
@@ -150,7 +163,7 @@ export class InMemoryPnlStore implements PnlStore, ExactPnlStore {
    * to reconcile the stored day row against its inputs.
    */
   private journal = new Map<string, ExactPnlBooking[]>();
-  private failedFeeJournal = new Map<string, bigint>();
+  private failedFeeJournal = new Map<string, { total: bigint; uncertainCount: number }>();
 
   private obligations?: DayObligationProbe;
 
@@ -213,7 +226,11 @@ export class InMemoryPnlStore implements PnlStore, ExactPnlStore {
   }
 
   /** MB-00B-R2 (B-14): failed-fee expense into the day (atomic, same RMW). */
-  async bookFailedTxFee(accountingDate: string, feeLamports: Lamports): Promise<void> {
+  async bookFailedTxFee(
+    accountingDate: string,
+    feeLamports: Lamports,
+    options?: { accountingDateUncertain?: boolean },
+  ): Promise<void> {
     const cur = this.exactStore.get(accountingDate);
     const next: DailyPnlExact = {
       grossProceedsLamports: cur ? cur.grossProceedsLamports : lamports(0n),
@@ -224,10 +241,15 @@ export class InMemoryPnlStore implements PnlStore, ExactPnlStore {
       provenance: 'RECORDED',
     };
     this.exactStore.set(accountingDate, next);
-    this.failedFeeJournal.set(
-      accountingDate,
-      (this.failedFeeJournal.get(accountingDate) ?? 0n) + feeLamports,
-    );
+    const journal = this.failedFeeJournal.get(accountingDate) ?? { total: 0n, uncertainCount: 0 };
+    this.failedFeeJournal.set(accountingDate, {
+      total: journal.total + feeLamports,
+      // MB-00B-R4 (R4-07): the uncertain-timing count feeds the completeness
+      // probe — a fee booked without a chain-verified failure time could
+      // belong to either side of a UTC midnight (never silently certain).
+      uncertainCount:
+        journal.uncertainCount + (options?.accountingDateUncertain === true ? 1 : 0),
+    });
     this.store.set(accountingDate, Number(next.netRealizedLamports) / 1_000_000_000);
   }
 
@@ -239,13 +261,17 @@ export class InMemoryPnlStore implements PnlStore, ExactPnlStore {
   async getDayAccountingStatus(accountingDate: string): Promise<DayAccountingStatus> {
     const day = this.exactStore.get(accountingDate);
     const fills = this.journal.get(accountingDate) ?? [];
-    const failedFees = this.failedFeeJournal.get(accountingDate) ?? 0n;
+    const failedFees = this.failedFeeJournal.get(accountingDate) ?? { total: 0n, uncertainCount: 0 };
     const fillSums = {
       grossProceedsLamports: fills.reduce((a, b) => a + b.grossProceedsLamports, 0n),
       grossRealizedPnlLamports: fills.reduce((a, b) => a + b.grossRealizedPnlLamports, 0n),
       feesLamports: fills.reduce((a, b) => a + b.feesLamports, 0n),
       netRealizedLamports: fills.reduce((a, b) => a + b.netRealizedLamports, 0n),
-      failedTxFeesLamports: failedFees,
+      failedTxFeesLamports: failedFees.total,
+      // MB-00B-R4 (R4-07): uncertain-timing expenses in scope — a fee whose
+      // failure time was not chain-verified could sit either side of the
+      // UTC midnight; the day is never VERIFIED while one is in scope.
+      uncertainFailedTxFees: failedFees.uncertainCount,
     };
     const obligations: DayObligationCounts = this.obligations
       ? await this.obligations.countsForDay(accountingDate)
@@ -253,7 +279,13 @@ export class InMemoryPnlStore implements PnlStore, ExactPnlStore {
     if (obligations.quarantined > 0) {
       return { state: 'UNKNOWN', provenance: day ? 'RECORDED' : 'NO_RECORD', fillSums };
     }
-    if (!day && fills.length === 0 && failedFees === 0n) {
+    // MB-00B-R4 (R4-07): an uncertain failed-fee timing in scope makes the
+    // day unverifiable — the fee's expense (a real loss) could belong to
+    // this day or the adjacent one; new exposure waits (fail closed).
+    if (failedFees.uncertainCount > 0) {
+      return { state: 'UNKNOWN', provenance: day ? 'RECORDED' : 'NO_RECORD', fillSums };
+    }
+    if (!day && fills.length === 0 && failedFees.total === 0n) {
       if (obligations.open === 0 && obligations.missingExpenses === 0) {
         return { state: 'VERIFIED_ZERO', provenance: 'NO_RECORD', fillSums };
       }
@@ -374,7 +406,16 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
   }
 
   /** MB-00B-R2 (B-14): failed-fee expense into the day (atomic upsert). */
-  async bookFailedTxFee(accountingDate: string, feeLamports: Lamports): Promise<void> {
+  async bookFailedTxFee(
+    accountingDate: string,
+    feeLamports: Lamports,
+    // MB-00B-R4 (R4-07): the durable backend derives the day's uncertain-
+    // timing expense count from the immutable expense TABLE in the
+    // completeness probe (the flag lives on the row); the journal-based
+    // in-memory backend consumes it instead. Kept in the signature for
+    // contract parity.
+    _options?: { accountingDateUncertain?: boolean },
+  ): Promise<void> {
     await this.pool.query(
       `INSERT INTO daily_pnl (date, failed_tx_fees_lamports)
        VALUES ($1, $2)
@@ -414,6 +455,7 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
       net: string;
       legacy_count: string;
       failed_fees: string;
+      uncertain_fees: string;
       quarantined: string;
       open: string;
       missing_expenses: string;
@@ -427,7 +469,11 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
            COUNT(*) FILTER (WHERE booking_provenance = 'LEGACY')::text AS legacy_count
          FROM position_fills WHERE accounting_date = $1::date
        ), expense_sums AS (
-         SELECT COALESCE(SUM(fee_lamports), 0)::text AS failed_fees
+         SELECT COALESCE(SUM(fee_lamports), 0)::text AS failed_fees,
+           -- MB-00B-R4 (R4-07): expenses in scope whose failure time was not
+           -- chain-verified — the fee could sit either side of the UTC
+           -- midnight; the day stays UNKNOWN while one is in scope.
+           COUNT(*) FILTER (WHERE accounting_date_uncertain = TRUE)::text AS uncertain_fees
          FROM failed_transaction_expenses WHERE accounting_date = $1::date
        ), obligations AS (
          SELECT
@@ -447,7 +493,7 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
         WHERE (executed_at AT TIME ZONE 'UTC')::date <= $1::date
        )
        SELECT fill_sums.proceeds, fill_sums.gross_pnl, fill_sums.fees, fill_sums.net,
-              fill_sums.legacy_count, expense_sums.failed_fees,
+              fill_sums.legacy_count, expense_sums.failed_fees, expense_sums.uncertain_fees,
               obligations.quarantined, obligations.open, obligations.missing_expenses
          FROM fill_sums CROSS JOIN expense_sums CROSS JOIN obligations`,
       [accountingDate],
@@ -459,6 +505,8 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
       feesLamports: BigInt(s.fees),
       netRealizedLamports: BigInt(s.net),
       failedTxFeesLamports: BigInt(s.failed_fees),
+      // MB-00B-R4 (R4-07): uncertain-timing expenses in scope.
+      uncertainFailedTxFees: Number(s.uncertain_fees),
     };
     const obligations = {
       quarantined: Number(s.quarantined),
@@ -479,6 +527,17 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
       // Quarantined financial events could belong to any day up to the
       // probed one — the day's accounting is unverifiable while one sits in
       // scope (identical to the in-memory probe's UNKNOWN).
+      const day = await this.getExact(accountingDate);
+      return {
+        state: 'UNKNOWN',
+        provenance: day.provenance,
+        fillSums,
+      };
+    }
+    // MB-00B-R4 (R4-07): an uncertain failed-fee timing in scope makes the
+    // day unverifiable — the fee's expense (a real loss) could belong to
+    // this day or the adjacent one; new exposure waits (fail closed).
+    if (Number(s.uncertain_fees) > 0) {
       const day = await this.getExact(accountingDate);
       return {
         state: 'UNKNOWN',

@@ -31,7 +31,13 @@ defineProposalStoreContract('in-memory', async () => ({
 defineExecutionStoreContract('in-memory', async () => {
   const legacyLedger = new Map<string, string | null>();
   const store = new InMemoryExecutionStore({
-    hasLegacyFill: (tradeRequestId: string, txSignature?: string | null) => {
+    // MB-00B-R4 (R4-06): the identity-aware witness shape — the in-memory
+    // twin of the durable migration-023/024 authorization predicate. The
+    // seeding hook records the (trade request, signature) pair exactly the
+    // way the Postgres factory materializes the REGISTERED LEGACY fill row's
+    // signature; the positive bind is an exact signature match over the
+    // full whitespace set.
+    hasLegacyFillForExecution: async ({ tradeRequestId, txSignature }) => {
       const recorded = legacyLedger.get(tradeRequestId);
       if (recorded === undefined) return false;
       // Identity bind: the recorded signature must be usable and must

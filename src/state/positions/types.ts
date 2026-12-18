@@ -168,6 +168,13 @@ export interface ExactOpenPositionInput {
   signature: string;
   /** Execution timestamp — drives the fill's accounting_date attribution. */
   executedAt: number;
+  /**
+   * MB-00B-R4 (R4-01): the AUTHORITATIVE UTC accounting date when the caller
+   * has already derived it from the execution-time policy
+   * (UTC_DATE(verified_executed_at OR executed_at)). When absent the ledger
+   * falls back to the executedAt basis (the legacy call sites).
+   */
+  accountingDate?: string;
 }
 
 export interface ExactOpenPositionResult {
@@ -196,6 +203,11 @@ export interface ExactClosePositionInput {
   tokenDecimals: number;
   signature: string;
   executedAt: number;
+  /**
+   * MB-00B-R4 (R4-01): the AUTHORITATIVE UTC accounting date (see
+   * ExactOpenPositionInput.accountingDate).
+   */
+  accountingDate?: string;
 }
 
 export interface ExactClosePositionResult {
