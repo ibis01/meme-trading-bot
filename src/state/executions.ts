@@ -405,9 +405,28 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
    *     and every production call site invokes markLegacyBooked only after
    *     the canonical bookkeeper's LEDGER verdict (documented exception,
    *     audit §13).
+   *
+   * MB-00B-R3 (migration 023 parity): the durable boundary additionally
+   * binds the legacy authorization to the EXACT execution identity and
+   * freezes the financial identity/time fields of classified rows:
+   *   • the witness receives the execution's signature alongside its trade
+   *     request; an identity-aware witness authorizes only an exact
+   *     signature match (the in-memory twin of migration 023's
+   *     executions_booked_legacy_identity trigger — a trade-request-only
+   *     witness cannot prove the bind and authorizes nothing);
+   *   • save() refuses to overwrite an existing classified row's financial
+   *     identity (booking state, proposal, trade request, signature,
+   *     executed_at, booked_at — the in-memory twin of
+   *     executions_booked_legacy_identity_immutable and
+   *     executions_canonical_time_immutable; the durable backend cannot
+   *     even express this shape: save() is an INSERT whose PK conflicts);
+   *   • markBooked refuses a BOOKED_LEGACY row (the durable trigger refuses
+   *     the booking-timestamp fabrication a canonical stamp would write).
    */
   constructor(
-    private readonly legacyLedgerWitness?: { hasLegacyFill(tradeRequestId: string): boolean },
+    private readonly legacyLedgerWitness?: {
+      hasLegacyFill(tradeRequestId: string, txSignature?: string | null): boolean;
+    },
   ) {}
 
   async save(e: StoredExecution): Promise<void> {
@@ -426,6 +445,34 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
         throw new BookingStateMachineViolationError(
           e.id,
           'booking_state=BOOKED requires booked_at — a booking stamp without its booking timestamp is unwritable (migration 022 state machine)',
+        );
+      }
+    }
+    // MB-00B-R3 (migration 023 parity): the financial identity of a
+    // CLASSIFIED row is immutable — the in-memory twin of migration 023's
+    // executions_booked_legacy_identity_immutable and
+    // executions_canonical_time_immutable triggers (and of the durable
+    // save() shape, which cannot even express an overwrite: the INSERT's
+    // PRIMARY KEY conflicts). A re-save that changes the booking state,
+    // proposal identity, trade-request identity, signature, submission
+    // time or booking timestamp of a classified row is refused — identical
+    // rewrites (the production idempotent replay shape) stay no-ops.
+    const existing = this.byId.get(e.id);
+    if (
+      existing &&
+      (existing.bookingState === 'BOOKED' || existing.bookingState === 'BOOKED_LEGACY')
+    ) {
+      if (
+        e.bookingState !== existing.bookingState ||
+        e.proposalId !== existing.proposalId ||
+        e.tradeRequestId !== existing.tradeRequestId ||
+        (e.txSignature ?? null) !== (existing.txSignature ?? null) ||
+        e.executedAt !== existing.executedAt ||
+        (e.bookedAt ?? null) !== (existing.bookedAt ?? null)
+      ) {
+        throw new BookingStateMachineViolationError(
+          e.id,
+          `the financial identity of a booking_state=${existing.bookingState} row is immutable (migration 023): booking state, proposal, trade request, signature, executed_at and booked_at can never change after classification — identical rewrites stay idempotent`,
         );
       }
     }
@@ -506,6 +553,16 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
     // The quarantine check PRECEDES conflict detection: an attempt to book
     // a quarantined row is silently ignored, never an error and never a write.
     if (e.bookingState === 'UNKNOWN') return;
+    // MB-00B-R3 (migration 023 parity): a canonical booking stamp writes a
+    // booking timestamp — the durable trigger refuses exactly that on a
+    // non-grandfathered BOOKED_LEGACY row (a legacy classification never
+    // gains a booking timestamp; the in-memory twin refuses too).
+    if (e.bookingState === 'BOOKED_LEGACY') {
+      throw new BookingStateMachineViolationError(
+        id,
+        'booking_state=BOOKED_LEGACY is immutable (migration 023): a legacy classification never gains a canonical booking timestamp or evidence — the classification is converged only through markLegacyBooked',
+      );
+    }
     // Acceptance item A-02: contradictory immutable evidence → typed error,
     // thrown BEFORE any mutation. Original evidence preserved verbatim.
     const conflicts = detectBookingEvidenceConflicts(e, evidence);
@@ -577,13 +634,20 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
     if (!e) return;
     // Quarantined rows stay untouched (same immutability rule as markBooked).
     if (e.bookingState === 'UNKNOWN') return;
-    // MB-00B-R3 (migration 022 parity): BOOKED_LEGACY is reserved for the
+    // MB-00B-R3 (migration 022): BOOKED_LEGACY is reserved for the
     // accepted classification paths. When the legacy-ledger witness is
     // injected, the classification requires the ledger-evidence
     // precondition — the in-memory twin of migration 022's trigger and of
     // the Postgres store's EXISTS guard. Without a witness the trusted-
     // caller contract applies (no ledger visibility; documented exception).
-    if (this.legacyLedgerWitness && !this.legacyLedgerWitness.hasLegacyFill(e.tradeRequestId)) {
+    // MB-00B-R3 (migration 023): the authorization is IDENTITY-BOUND — the
+    // witness receives the execution's signature; an identity-aware
+    // witness authorizes only an exact signature match (the in-memory
+    // twin of migration 023's executions_booked_legacy_identity trigger).
+    if (
+      this.legacyLedgerWitness &&
+      !this.legacyLedgerWitness.hasLegacyFill(e.tradeRequestId, e.txSignature)
+    ) {
       return;
     }
     // No timestamp: we only KNOW the ledger evidence, not when it happened.
@@ -909,18 +973,42 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
     // unless a LEGACY-provenance ledger fill exists for the row's trade
     // request (the same precondition the canonical bookkeeper verifies
     // before its LEDGER verdict, and the ONLY condition under which the
-    // executor / reconciliation runner call this method). The migration-022
-    // trigger is the authoritative database boundary; this EXISTS guard
-    // keeps the store contract fail-closed on its own — an unauthorized
-    // legacy classification writes zero rows.
+    // executor / reconciliation runner call this method).
+    //
+    // MB-00B-R3 (migration 023): the authorization is IDENTITY-BOUND — the
+    // fill must positively bind to THIS execution (execution_id match, or
+    // an exact signature match over the full whitespace set) and tolerate
+    // zero identity contradictions (execution_id, signature, token mint
+    // against the proposal, side against the proposal and the row's own
+    // fill_side). This is the store-level twin of migration 023's
+    // executions_booked_legacy_identity trigger; the trigger remains the
+    // authoritative database boundary, and this EXISTS guard keeps the
+    // store contract fail-closed on its own — an unauthorized legacy
+    // classification writes zero rows.
     await this.pool.query(
       `UPDATE executions SET booking_state = COALESCE(booking_state, 'BOOKED_LEGACY')
        WHERE id = $1
          AND (booking_state IS NULL OR booking_state <> 'UNKNOWN')
          AND EXISTS (
-           SELECT 1 FROM position_fills f
+           SELECT 1
+             FROM position_fills f
+             JOIN trade_proposals tp ON tp.id = executions.proposal_id
             WHERE f.trade_request_id = executions.trade_request_id
               AND f.booking_provenance = 'LEGACY'
+              AND (
+                    (f.execution_id IS NOT NULL AND f.execution_id = executions.id)
+                    OR
+                    (f.signature IS NOT NULL AND btrim(f.signature, E' \t\n\r') <> ''
+                     AND executions.tx_signature IS NOT NULL AND btrim(executions.tx_signature, E' \t\n\r') <> ''
+                     AND f.signature = executions.tx_signature)
+                  )
+              AND (f.execution_id IS NULL OR f.execution_id = executions.id)
+              AND (f.signature IS NULL OR btrim(f.signature, E' \t\n\r') = ''
+                   OR executions.tx_signature IS NULL OR btrim(executions.tx_signature, E' \t\n\r') = ''
+                   OR f.signature = executions.tx_signature)
+              AND (f.token_mint IS NULL OR f.token_mint = tp.token_mint)
+              AND f.side = tp.side
+              AND (executions.fill_side IS NULL OR executions.fill_side = f.side)
          )`,
       [id],
     );

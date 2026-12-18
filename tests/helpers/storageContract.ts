@@ -514,6 +514,33 @@ export function defineExecutionStoreContract(
       expect(loaded.bookedAt ?? null).toBeNull();
     });
 
+    it('markLegacyBooked with a MISMATCHED ledger signature is refused — the authorization is identity-bound (migration 023)', async () => {
+      const e = exec({ status: 'CONFIRMED' });
+      await saveExec(e);
+      // A legacy fill exists FOR THE TRADE REQUEST but carries a DIFFERENT
+      // signature than the classifying execution — migration 023 requires a
+      // POSITIVE identity bind (exact signature match when both sides carry
+      // one); a trade-request match alone is not evidence.
+      await fixture.seedLegacyLedgerEvidence?.(e.tradeRequestId, `other:${randomUUID()}`);
+      await fixture.store.markLegacyBooked(e.id);
+      const loaded = (await fixture.store.getById(e.id))!;
+      expect(loaded.bookingState ?? null).toBeNull(); // refused — zero rows written
+      expect(loaded.bookedAt ?? null).toBeNull();
+    });
+
+    it('markLegacyBooked with an ANONYMOUS ledger fill (no signature) is refused (migration 023)', async () => {
+      const e = exec({ status: 'CONFIRMED' });
+      await saveExec(e);
+      // A historical legacy fill with NO identity evidence (null signature,
+      // no execution reference) authorizes only the one-time migration-
+      // classified grandfathered rows — never a new non-grandfathered row.
+      await fixture.seedLegacyLedgerEvidence?.(e.tradeRequestId, null);
+      await fixture.store.markLegacyBooked(e.id);
+      const loaded = (await fixture.store.getById(e.id))!;
+      expect(loaded.bookingState ?? null).toBeNull(); // refused — zero rows written
+      expect(loaded.bookedAt ?? null).toBeNull();
+    });
+
     it('markBooked / markLegacyBooked never mutate a quarantined UNKNOWN row', async () => {
       const e = exec({ status: 'CONFIRMED', bookingState: 'UNKNOWN' });
       await saveExec(e);

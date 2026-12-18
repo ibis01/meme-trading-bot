@@ -255,7 +255,11 @@ describeIf('MB-00B-R3 migration 022 — the remaining direct-SQL bypasses closed
 
     it('a NEW BOOKED_LEGACY row IS accepted through the ledger-evidence convergence path (LEGACY fill present)', async () => {
       const s = await seedConfirmed(pool, proposals);
-      await seedLegacyFill(pool, s.tradeRequestId, `sig_legacy_${s.executionId}`);
+      // MB-00B-R3 (migration 023): the authorization is IDENTITY-BOUND — the
+      // fixture carries the execution's own signature, exactly the shape the
+      // canonical bookkeeper's LEDGER verdict verifies before the executor /
+      // reconciliation runner call markLegacyBooked.
+      await seedLegacyFill(pool, s.tradeRequestId, `sig_${s.executionId}`);
       await pool.query(
         `UPDATE executions SET booking_state = 'BOOKED_LEGACY' WHERE id = $1`,
         [s.executionId],
@@ -822,9 +826,17 @@ describeIf('MB-00B-R3 migration 022 — in-memory contract parity', () => {
   });
 
   it('markLegacyBooked with an injected witness refuses unauthorized classifications and authorizes ledger-backed ones', async () => {
-    const legacyLedger = new Set<string>();
+    // MB-00B-R3 (migration 023): the witness is IDENTITY-AWARE — it records
+    // (trade request, signature) pairs and authorizes only an exact
+    // signature match, the in-memory twin of migration 023's
+    // executions_booked_legacy_identity trigger.
+    const legacyLedger = new Map<string, string>();
     const store = new InMemoryExecutionStore({
-      hasLegacyFill: (tradeRequestId: string) => legacyLedger.has(tradeRequestId),
+      hasLegacyFill: (tradeRequestId: string, txSignature?: string | null) =>
+        legacyLedger.get(tradeRequestId) !== undefined &&
+        txSignature != null &&
+        txSignature !== '' &&
+        legacyLedger.get(tradeRequestId) === txSignature,
     });
     const unauthorized = {
       id: randomUUID(),
@@ -847,7 +859,7 @@ describeIf('MB-00B-R3 migration 022 — in-memory contract parity', () => {
       executedAt: Date.now(),
     };
     await store.save(authorized);
-    legacyLedger.add(authorized.tradeRequestId); // the LEDGER evidence arrives
+    legacyLedger.set(authorized.tradeRequestId, authorized.txSignature!); // the LEDGER evidence arrives (identity-bound)
     await store.markLegacyBooked(authorized.id);
     const e = await store.getById(authorized.id);
     expect(e!.bookingState).toBe('BOOKED_LEGACY');

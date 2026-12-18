@@ -1029,7 +1029,7 @@ implicit transaction — partial application is impossible).
   grandfathered forgery refused, quarantine escape refused, canonical evidence replacement
   refused, signature-less CONFIRMED refused.
 
-**Regression verification (exact final-commit counts)** — TypeScript compilation clean;
+**Regression verification (final-commit counts of the R3-AB revision)** — TypeScript compilation clean;
 ESLint clean; unit suite 97 suites / 818 tests green; real PostgreSQL 16.4 + Redis
 integration suites 6/6 green (storageIntegrity 57, mb00bR3GrandfatheredImmutability 19,
 mb00bExactAccounting 32, mb00bR2Acceptance 33, mb00bR3AcceptanceBlockers 52 [new],
@@ -1037,10 +1037,252 @@ e2e 2) = 195 integration tests. Remote CI asserted on the exact final commit —
 carries the run URL and per-check evidence table (the self-referential annotation
 convention documented in §10.1).
 
+> **SUPERSEDED (migration 023)**: these R3-AB counts and the 001→022 migration-path
+> claims describe the R3-AB revision and are retained for history. The authoritative
+> final evidence set for MB-00B acceptance is §12-R3-FAR below (migration 023), whose
+> counts supersede every earlier count in this document.
+
 **Boundary compliance** — PR #2 not merged; MB-00C not started; production automatic
 reconciliation booking remains prohibited (A-03 boundary untouched, runner unscheduled);
 live trading remains unauthorized (provider guards untouched); no production automatic
 reconciliation or live trading enabled.
+
+## 12-R3-FAR. MB-00B-R3 FINAL ACCEPTANCE REMEDIATION — identity and time integrity (migration 023)
+
+The independent acceptance audit of the migration-022 state confirmed that the R3-AB
+bypasses were closed, but identified FOUR further database-boundary weaknesses that kept
+MB-00B NO-GO. All four are closed by a single forward-only migration
+(`db/migrations/023_mb00b_r3_final_identity_and_time_integrity.sql`) at the DATABASE
+boundary — never in application code — with migrations 001–022 untouched (Rule 31 /
+MB-00A §5). Every change is forward-only, additive, idempotent and replay-inert;
+migrate.ts sends each file as ONE multi-statement simple query (a single implicit
+transaction — partial application is impossible). The authoritative final evidence set
+for MB-00B acceptance is THIS section; it supersedes every earlier count, SHA and
+migration-path claim above.
+
+### Finding FAR-1 — the legacy authorization was not identity-bound (cross-execution reuse)
+
+- **Before**: migration 022's `enforce_booked_legacy_classification` authorized a
+  non-grandfathered BOOKED_LEGACY classification from ANY `position_fills` row with
+  `booking_provenance = 'LEGACY'` for the same `trade_request_id`. A DIFFERENT execution
+  reusing that trade request could obtain the classification.
+- **After**: a NEW trigger `executions_booked_legacy_identity`
+  (`authorize_booked_legacy_identity()`, firing after the 022 trigger — PostgreSQL fires
+  same-event BEFORE ROW triggers in trigger-name order, so the effective boundary is the
+  CONJUNCTION of both) requires, for every non-grandfathered row BECOMING BOOKED_LEGACY:
+  - a POSITIVE identity bind (at least one): `position_fills.execution_id = executions.id`,
+    OR an exact signature match `position_fills.signature = executions.tx_signature` with
+    BOTH non-empty over the full whitespace set (`btrim(x, E' \t\n\r')`) — the same
+    both-present rule the canonical bookkeeper applies before its LEDGER verdict, so every
+    production convergence path already satisfies it;
+  - ZERO contradictions: a fill bound to a DIFFERENT `execution_id`, a fill whose usable
+    signature differs, a fill whose `token_mint` (when present) differs from the
+    proposal's `token_mint` (the proposal is the mint source of truth — executions
+    carries no mint column), a fill whose `side` differs from the proposal's `side`, or a
+    fill whose `side` differs from `executions.fill_side` (when the row carries one) is
+    never evidence;
+  - `booking_provenance = 'LEGACY'` exactly (a CANONICAL fill authorizes nothing — the
+    022 rule preserved).
+- **Identity-binding policy (documented exception)**: anonymous historical fills
+  (`execution_id IS NULL` AND `signature` NULL/empty — the pre-classification shape the
+  legacy confirm path could leave behind) authorize ONLY the one-time migration-classified
+  (grandfathered) rows, which are exempt through their `canonical_evidence_grandfathered`
+  stamp (immutable since 021). A non-grandfathered execution requires a positive identity
+  bind — an anonymous fill is not evidence of anything. This is upgrade-compatible: every
+  migration-016-classified row is grandfathered and needs no authorization, and the
+  accepted convergence paths (executor LEDGER verdict, reconciliation runner) pass a
+  signature the legacy fill carries.
+- **Store hardening (defense in depth, same predicate)**:
+  `PostgresExecutionStore.markLegacyBooked`'s EXISTS guard is upgraded to the identical
+  identity-bound predicate — an unauthorized classification writes zero rows; the trigger
+  remains the authoritative boundary.
+- **Direct-SQL attack cases proven refused (SQLSTATE 23514, original row byte-identical,
+  no position/PnL/expense side effect)**: fill for another execution with the same trade
+  request; fill with mismatched `execution_id`; fill with mismatched signature; fill for a
+  different trade request; fill with side contradicting the proposal; fill with
+  `token_mint` contradicting the proposal mint; anonymous fill (no identity) for a
+  non-grandfathered row; CANONICAL fill as authorization. Accepted controls: execution_id
+  bind, signature bind (no execution reference), token-mint-matching fill.
+
+### Finding FAR-2 — non-grandfathered BOOKED_LEGACY identity was mutable after classification
+
+- **Before**: migration 022's trigger returned early for rows ALREADY BOOKED_LEGACY —
+  every subsequent UPDATE (identity reassignment, signature replacement, status demotion,
+  booking-state removal) was unguarded.
+- **After**: a NEW trigger `executions_booked_legacy_identity_immutable`
+  (`prohibit_booked_legacy_identity_mutation()`) freezes, on every non-grandfathered
+  BOOKED_LEGACY row: `booking_state` (including removal — a classified row can never
+  become unclassified or quarantined), `id`, `proposal_id`, `trade_request_id`,
+  `tx_signature`, `fill_side` (side identity — with migration 019's all-or-nothing
+  evidence constraint this transitively locks the WHOLE evidence set: partial evidence is
+  unwritable and adding evidence requires setting fill_side), `token_decimals`,
+  `executed_at`, `status` (a financially booked row stays CONFIRMED), `booked_at` (a
+  legacy classification never gains a booking timestamp — booking timestamps are never
+  fabricated), `verified_executed_at` and `accounting_date_uncertain`. Identical rewrites
+  stay idempotent; `error` stays writable (non-financial diagnostic metadata, written by
+  updateStatus). Grandfathered rows keep the documented historical policy (the
+  converging-evidence path) — the exemption is NOT broadened to newly classified rows.
+- **Direct-SQL attack cases proven refused**: trade-request reassignment, proposal
+  reassignment, signature replacement, status demotion (FAILED/SUBMITTED),
+  booking-state removal (→NULL), re-quarantine (→UNKNOWN), re-classification (→BOOKED),
+  executed_at shift, fill_side addition (the evidence-set window), booked_at fabrication.
+  Identical replay proven accepted and byte-identical.
+
+### Finding FAR-3 — canonical TIME and accounting identity were mutable after the evidence
+
+- **Before**: migration 022's evidence trigger protected the amount and identity fields
+  but not the time fields that determine accounting-day attribution: `executed_at` could
+  be shifted to another UTC day, `verified_executed_at` could be added, removed or
+  replaced, `booked_at` could be re-dated, `booking_state` could be replaced, and
+  `accounting_date_uncertain` could be flipped to hide uncertainty.
+- **After**: a NEW trigger `executions_canonical_time_immutable`
+  (`prohibit_canonical_time_replacement()`) freezes, on every non-grandfathered
+  evidence-bearing row (`fill_side IS NOT NULL` — migration 019's all-or-nothing class
+  marker): `executed_at`, `verified_executed_at` (never added/removed/replaced after the
+  evidence), `booked_at`, `booking_state` (FINDING 4 invariant 6 — a canonical BOOKED row
+  can never become an unbooked or incomplete accounting state) and
+  `accounting_date_uncertain`. The INITIAL unbooked → canonical booking transition stays
+  allowed: the trigger keys on OLD carrying no evidence, and the bookkeeper's stage-7
+  write and markBooked write the evidence and the time fields in the SAME first
+  statement. Identical writes stay idempotent (`IS DISTINCT FROM`). Grandfathered rows
+  are exempt (the documented converging-evidence path).
+- **Time immutability policy**: the verified chain time arrives only with the initial
+  booking transition; afterwards it is frozen including its NULL (uncertainty preserved,
+  never fabricated). The accounting-date attribution can never move after the evidence.
+- **Direct-SQL attack cases proven refused**: executed_at replacement (accounting date
+  verified unchanged after every refusal), verified-time replacement / removal / addition,
+  booked_at re-dating and removal, uncertainty fabrication, booking-state replacement
+  (BOOKED → NULL/UNKNOWN/BOOKED_LEGACY), full evidence strip. Identical direct-SQL
+  rewrite of the whole evidence+time set proven accepted and byte-identical.
+
+### Finding FAR-4 — the state-machine invariant completed
+
+Combined with migrations 016/019/020/021/022 the database now enforces the full machine
+(every invariant verified by direct-SQL tests):
+
+1. BOOKED requires `status = 'CONFIRMED'` (022 CHECK), `booked_at IS NOT NULL` (022
+   CHECK), complete canonical fill evidence (020 trigger), a non-empty signature,
+   proposal and execution identity (021 trigger) — and, NEW: a booking timestamp REQUIRES
+   the BOOKED classification on non-grandfathered rows via the NOT VALID CHECK
+   `executions_booked_at_classification_check` (`canonical_evidence_grandfathered OR
+   booked_at IS NULL OR booking_state IS NOT DISTINCT FROM 'BOOKED'`). The three-valued
+   form is deliberate (`booking_state = 'BOOKED'` alone evaluates NULL when
+   booking_state IS NULL and would let a phantom booked_at-without-classification row
+   pass): such a row would evade the repair queue, the unresolved-accounting count and
+   the evidence gates simultaneously. BOOKED_LEGACY deliberately does NOT satisfy it — a
+   legacy classification never carries a booking timestamp.
+2. BOOKED_LEGACY requires `status = 'CONFIRMED'` (022) and the identity-bound
+   legacy-ledger authorization (FAR-1).
+3. FAILED is never financially booked (022, regression-tested).
+4. SUBMITTED is never financially booked (022, regression-tested).
+5. The UNKNOWN quarantine is immutable (022, regression-tested — no automated
+   un-quarantine; resolution remains an explicit human/DBA operation).
+6. A canonical BOOKED row can never become an unbooked or incomplete accounting state
+   (FAR-3 booking_state freeze + 022 evidence immutability + 019 all-or-nothing).
+7. Historical grandfathered rows remain compatible with the documented migration policy
+   (every new trigger exempts them; converging evidence and historical identity updates
+   stay allowed).
+
+### Finding FAR-5 — write-path audit (all production writes verified against the new boundary)
+
+All application writes to `booking_state`, `booked_at`,
+`canonical_evidence_grandfathered`, `executed_at`, `verified_executed_at`,
+`accounting_date_uncertain`, `status` and the canonical financial evidence were re-audited
+against migration 023:
+
+- `PostgresExecutionStore.save` — INSERT only (`ON CONFLICT (tx_signature) DO NOTHING`;
+  the PRIMARY KEY makes an id-overwrite impossible); never writes
+  `verified_executed_at`/`accounting_date_uncertain`/the grandfathered flag.
+- `PostgresExecutionStore.updateStatus` — `status`/`error` only; the 022 CHECK binds
+  booked rows to CONFIRMED; the 023 triggers freeze classified rows' identity.
+- `PostgresExecutionStore.markBooked` — SELECT FOR UPDATE + COALESCE UPDATE: the initial
+  transition (OLD carries no evidence) writes evidence + `booked_at` + `booking_state` +
+  `verified_executed_at` in ONE statement (allowed); replays write byte-identical values
+  (idempotent under `IS DISTINCT FROM`). Bookkeeper LEDGER verdicts route to
+  markLegacyBooked instead — markBooked never runs on a BOOKED_LEGACY row.
+- `PostgresExecutionStore.markLegacyBooked` — EXISTS guard upgraded to the identity-bound
+  predicate (FAR-1); classification only, no timestamp.
+- `PostgresFillBookkeeper.applyConfirmedFill` — stages 1–8 re-verified: the stage-7
+  evidence write is the INITIAL transition (the row is locked, `booked_at IS NULL`, no
+  pre-existing fill); LEDGER convergence compares every authoritative field BEFORE the
+  classification; the executor and reconciliation runner call markLegacyBooked ONLY on
+  the LEDGER verdict.
+- `InMemoryExecutionStore` — migration-023 parity guards added: save() refuses to
+  overwrite a classified row's financial identity (booking state, proposal, trade
+  request, signature, executed_at, booked_at — the durable backend cannot even express
+  this shape: save() is an INSERT whose PK conflicts); markBooked refuses a BOOKED_LEGACY
+  row (the durable trigger refuses the booking-timestamp fabrication); the legacy-ledger
+  witness contract is identity-aware (`hasLegacyFill(tradeRequestId, txSignature)` — an
+  exact signature match, the in-memory twin of the 023 trigger). Production injects NO
+  witness (the documented trusted-caller exception, unchanged); the contract suite now
+  exercises the identity-bound witness on BOTH backends (mismatched-signature and
+  anonymous-fill refusals are asserted in the shared contract).
+- `PostgresFailedTxExpenseStore` — append-only ledger untouched (019 immutability
+  trigger + 022 signature binding still hold).
+- Reconciliation runner — booking remains gated by the A-03 authorization boundary;
+  convergence only through the bookkeeper; the mirror markBooked stays byte-identical.
+- Migration backfills (016/017/019/020) — one-time, marker-guarded, always run BEFORE
+  023's objects exist on every legitimate path; replays stay inert.
+
+No production write path requires a trigger bypass. The in-memory backend keeps contract
+parity wherever the same operation exists; the one structural difference (save() is an
+INSERT-on-PK on Postgres, an upsert-by-id in memory) is now guarded to the same effective
+contract for classified rows.
+
+### Migration-path verification (real PostgreSQL 16.4, port-bound local server; real `migrate.ts`)
+
+- FRESH: `migrate.ts` over an empty database, 001→023 complete (23 files, one implicit
+  transaction each); all three 023 trigger functions, all three 023 triggers and the
+  023 NOT VALID CHECK present; all eight `mb00a_migration_ledger` markers exactly one row.
+- UPGRADE from the accepted R3-AB (migration-022) state (scratch database): 001→015
+  applied, historical rows seeded in their pre-classification shape, 016→019 (016's
+  one-time classification runs exactly once; 017 stamps the historical fill LEGACY),
+  canonical row seeded, 020+021+022 (the accepted R3-AB state), then 023 — every
+  historical row preserved verbatim (BOOKED / BOOKED_LEGACY / UNKNOWN grandfathered
+  states byte-identical), identity-bound convergence works on the upgraded database
+  (new execution + identity-matched LEGACY fill → classified), anonymous fills refuse,
+  the classified row's identity is immediately immutable, and the grandfathered policy
+  is preserved.
+- REPLAY: full `migrate.ts` run THREE times on the scratch database (initial + two
+  replays) — executions, position_fills and positions rows are BYTE-FOR-BYTE identical
+  (full-row `SELECT *` snapshots compared with strict equality); every
+  `mb00a_migration_ledger` marker remains exactly one row (016…023 inclusive, 8 markers);
+  no stray markers.
+- Post-023 adversarial shape on the upgraded database: self-declared BOOKED_LEGACY
+  refused, grandfathered forgery refused, quarantine escape refused, canonical evidence
+  replacement refused, canonical time shift refused, signature-less CONFIRMED refused.
+
+### Regression verification (FINAL acceptance counts — supersede all earlier counts)
+
+- TypeScript typecheck clean; ESLint clean.
+- Unit suite: **97 suites / 820 tests** green (`npm test`).
+- Integration suites (REAL PostgreSQL 16.4 + Redis): **7 suites / 247 tests** green
+  (`npm run test:integration`): storageIntegrity 59, mb00bR3GrandfatheredImmutability 19,
+  mb00bExactAccounting 32, mb00bR2Acceptance 33, mb00bR3AcceptanceBlockers 52,
+  **mb00bR3FinalIdentityIntegrity 50 (new — the A–T adversarial matrix)**, e2e 2.
+- The new suite covers: (A) cross-execution legacy authorization, (B) legacy identity
+  mutation, (C) signature mismatch, (D) proposal/trade-request mismatch, (E) token/side
+  mismatch, (F) executed-time mutation (+ pre-booking control), (G) verified-time
+  mutation (add/remove/replace), (H) booking-time mutation, (I) accounting-uncertainty
+  mutation, (J) invalid state transitions, (K) FAILED/SUBMITTED booking attempts,
+  (L) UNKNOWN quarantine escape, (M) canonical evidence replacement, (N) identical
+  replay idempotency (bookkeeper + mirror + direct SQL), (O) historical grandfathered
+  convergence, (P) fresh migration, (Q) upgrade migration, (R) full replay twice,
+  (S) marker count exactly once, (T) row state unchanged after every rejected operation
+  (full-row snapshots; positions/fills/daily_pnl/expenses side-effect snapshots on the
+  world-level assertions). Every rejection asserts the expected SQLSTATE (23514), no
+  partial mutation and no hidden ledger side effect.
+- Remote CI is asserted on the exact final commit — the PR body carries the run URL and
+  the per-check evidence table (the self-referential annotation convention documented in
+  §10.1).
+
+### Boundary compliance
+
+PR #2 remains OPEN and UNMERGED; MB-00C has not started; production automatic
+reconciliation booking remains prohibited (A-03 boundary untouched, runner unscheduled);
+live trading remains unauthorized (provider guards untouched); no credentials or secrets
+introduced (the diff was scanned for token/key material — zero matches); the CI workflow
+contains no skipped or continue-on-error paths.
 
 ## 13. Four-line conclusion
 

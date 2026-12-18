@@ -500,28 +500,57 @@ describeIf('MB-00B-R2 acceptance closure (real PostgreSQL)', () => {
     });
 
     it('the migrations one-time backfill stamps already-booked rows without verified time (upgrade path)', async () => {
-      // Simulate an R1-era row: booked, no verified time, flag FALSE.
-      // MB-00B-R3 FINAL BLOCKER (migration 021): canonical_evidence_grandfathered
-      // is IMMUTABLE after migration classification — a direct write setting it
-      // to TRUE is refused at the database boundary, so the historical shape is
-      // simulated through a COMPLETE canonical BOOKED write (the only legal
-      // non-grandfathered booking stamp) instead of the forbidden
-      // grandfathered self-declaration the pre-021 fixture used.
-      const s = await seed('SELL', Date.UTC(2026, 11, 15, 12, 0, 0));
-      await pool.query(
-        `UPDATE executions SET booked_at = NOW(), booking_state = 'BOOKED', accounting_date_uncertain = FALSE,
-           fill_side = 'SELL', filled_token_amount_raw = '60000000', filled_lamports = '42000000',
-           fee_lamports = '5000', token_decimals = 6, consideration_lamports = '42000000',
-           rent_lamports = '0', wallet_delta_lamports = '41995000', other_flow_lamports = '0',
-           token_delta_raw = '-60000000'
-         WHERE id = $1`,
-        [s.executionId],
-      );
-      // Replay migration 019 upgrade semantics: reset its marker, re-apply.
-      await pool.query(`DELETE FROM mb00a_migration_ledger WHERE id = '019_mb00b_r2_acceptance_closure'`);
-      await applyMigrations(pool, ['019_mb00b_r2_acceptance_closure.sql']);
-      const row = (await pool.query(`SELECT accounting_date_uncertain FROM executions WHERE id = $1`, [s.executionId])).rows[0];
-      expect(row.accounting_date_uncertain).toBe(true);
+      // An R1-era row (booked by the old bookkeeper, no verified time, no
+      // classification yet) is materialized through its REAL upgrade
+      // sequence on a scratch database — the shape no write can produce
+      // after migrations 020/021/022/023 exist (021 made the grandfathered
+      // stamp unwritable; migration 023 made the canonical time/accounting
+      // identity immutable once evidence is written). On the genuine
+      // upgrade path 019's one-time backfill runs BEFORE those migrations,
+      // against the then-legal historical shape.
+      const scratchName = `mb00b_r2_uncertainty_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const admin = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, '/postgres') });
+      try {
+        await admin.query(`CREATE DATABASE ${scratchName}`);
+        const p = new Pool({ connectionString: TEST_DB_URL.replace(/\/[^/]+$/, `/${scratchName}`) });
+        try {
+          await applyMigrations(p, ALL_FILES.filter((f) => f < '016'));
+          await p.query(`INSERT INTO tokens (mint) VALUES ($1) ON CONFLICT DO NOTHING`, [MINT]);
+          const scratchProposals = new PostgresProposalStore(p);
+          const proposalId = randomUUID();
+          await scratchProposals.save(mkProposal(proposalId, 'tr-r1-era', 'SELL'));
+          const r1Era = randomUUID();
+          await p.query(
+            `INSERT INTO executions (id, proposal_id, trade_request_id, tx_signature, status, executed_at, booked_at)
+             VALUES ($1, $2, 'tr-r1-era', 'sig-r1-era', 'CONFIRMED', NOW(), NOW())`,
+            [r1Era, proposalId],
+          );
+          // The upgrade: 016 classifies the row BOOKED from its verified
+          // booking stamp; 019's one-time backfill stamps the uncertainty.
+          await applyMigrations(p, ALL_FILES.filter((f) => f >= '016' && f < '020'));
+          const stamped = (await p.query(
+            `SELECT accounting_date_uncertain, verified_executed_at FROM executions WHERE id = $1`,
+            [r1Era],
+          )).rows[0];
+          expect(stamped.accounting_date_uncertain).toBe(true);
+          expect(stamped.verified_executed_at).toBeNull(); // never fabricated
+          // Replay semantics: resetting 019's marker and re-applying it —
+          // even on the fully migrated database (through 023) — never
+          // falsifies the record (the row's uncertainty stays exactly TRUE,
+          // byte-identical).
+          await applyMigrations(p, ALL_FILES.filter((f) => f >= '020'));
+          const before = await p.query(`SELECT * FROM executions WHERE id = $1`, [r1Era]).then((r) => r.rows[0]);
+          await p.query(`DELETE FROM mb00a_migration_ledger WHERE id = '019_mb00b_r2_acceptance_closure'`);
+          await applyMigrations(p, ['019_mb00b_r2_acceptance_closure.sql']);
+          const after = await p.query(`SELECT * FROM executions WHERE id = $1`, [r1Era]).then((r) => r.rows[0]);
+          expect(after).toEqual(before); // byte-for-byte — the stamp is idempotent
+        } finally {
+          await p.end();
+          await admin.query(`DROP DATABASE IF EXISTS ${scratchName} WITH (FORCE)`);
+        }
+      } finally {
+        await admin.end();
+      }
     });
   });
 
