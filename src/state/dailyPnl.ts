@@ -1,5 +1,5 @@
 import { Pool } from 'pg';
-import { lamports, Lamports } from '../financial/exact';
+import { lamports, Lamports, shiftUtcDate } from '../financial/exact';
 import { DayObligationCounts, DayObligationProbe } from './executions';
 
 export interface PnlStore {
@@ -254,24 +254,66 @@ export class InMemoryPnlStore implements PnlStore, ExactPnlStore {
   }
 
   /**
+   * MB-00B-R5 (R5-04): deep state capture for the bookkeeper's failure-safe
+   * rollback. bigint values are immutable; the journal arrays are copied
+   * per-entry so a restore cannot alias a mutated entry.
+   */
+  captureRollbackState(): unknown {
+    return {
+      store: new Map(this.store),
+      exactStore: new Map([...this.exactStore].map(([k, v]) => [k, { ...v }])),
+      journal: new Map([...this.journal].map(([k, v]) => [k, v.map((b) => ({ ...b }))])),
+      failedFeeJournal: new Map([...this.failedFeeJournal].map(([k, v]) => [k, { ...v }])),
+    };
+  }
+
+  restoreRollbackState(state: unknown): void {
+    const s = state as {
+      store: Map<string, number>;
+      exactStore: Map<string, DailyPnlExact>;
+      journal: Map<string, ExactPnlBooking[]>;
+      failedFeeJournal: Map<string, { total: bigint; uncertainCount: number }>;
+    };
+    this.store = new Map(s.store);
+    this.exactStore = new Map([...s.exactStore].map(([k, v]) => [k, { ...v }]));
+    this.journal = new Map([...s.journal].map(([k, v]) => [k, v.map((b) => ({ ...b }))]));
+    this.failedFeeJournal = new Map([...s.failedFeeJournal].map(([k, v]) => [k, { ...v }]));
+  }
+
+  /**
    * MB-00B-R2 (B-11): completeness probe — reconciles the stored day against
    * its booking journal. Mismatch → INCOMPLETE (a lost update or corrupt
    * state); no fills and no record → VERIFIED_ZERO.
+   *
+   * MB-00B-R5 (R5-03): the UNCERTAIN-TIMING WINDOW. An uncertain failed fee
+   * recorded on date D (the B-08 submission-time policy — no chain-verified
+   * failure time) is potentially attributable to D or D+1: the fee could sit
+   * either side of a UTC midnight (submitted just before, landed just
+   * after). The probe of day X therefore treats uncertain failed fees
+   * recorded on [X−1, X] as IN SCOPE — the same one-day look-back the
+   * existing uncertain-SELL policy applies for the risk gate — and keeps
+   * the day UNKNOWN while one is in scope. A fee can never precede its
+   * submission, so days before X−1 are never affected. The daily SUMS stay
+   * assigned to the RECORDED accounting date (never moved); missing or
+   * uncertain fees are never silently treated as zero.
    */
   async getDayAccountingStatus(accountingDate: string): Promise<DayAccountingStatus> {
     const day = this.exactStore.get(accountingDate);
     const fills = this.journal.get(accountingDate) ?? [];
     const failedFees = this.failedFeeJournal.get(accountingDate) ?? { total: 0n, uncertainCount: 0 };
+    const windowStart = shiftUtcDate(accountingDate, -1);
+    const windowUncertainFailedFees =
+      (this.failedFeeJournal.get(windowStart)?.uncertainCount ?? 0) +
+      failedFees.uncertainCount;
     const fillSums = {
       grossProceedsLamports: fills.reduce((a, b) => a + b.grossProceedsLamports, 0n),
       grossRealizedPnlLamports: fills.reduce((a, b) => a + b.grossRealizedPnlLamports, 0n),
       feesLamports: fills.reduce((a, b) => a + b.feesLamports, 0n),
       netRealizedLamports: fills.reduce((a, b) => a + b.netRealizedLamports, 0n),
       failedTxFeesLamports: failedFees.total,
-      // MB-00B-R4 (R4-07): uncertain-timing expenses in scope — a fee whose
-      // failure time was not chain-verified could sit either side of the
-      // UTC midnight; the day is never VERIFIED while one is in scope.
-      uncertainFailedTxFees: failedFees.uncertainCount,
+      // MB-00B-R5 (R5-03): uncertain-timing expenses IN THE WINDOW — the
+      // recorded day AND the adjacent day the fee could have landed on.
+      uncertainFailedTxFees: windowUncertainFailedFees,
     };
     const obligations: DayObligationCounts = this.obligations
       ? await this.obligations.countsForDay(accountingDate)
@@ -279,10 +321,11 @@ export class InMemoryPnlStore implements PnlStore, ExactPnlStore {
     if (obligations.quarantined > 0) {
       return { state: 'UNKNOWN', provenance: day ? 'RECORDED' : 'NO_RECORD', fillSums };
     }
-    // MB-00B-R4 (R4-07): an uncertain failed-fee timing in scope makes the
-    // day unverifiable — the fee's expense (a real loss) could belong to
-    // this day or the adjacent one; new exposure waits (fail closed).
-    if (failedFees.uncertainCount > 0) {
+    // MB-00B-R4 (R4-07) + MB-00B-R5 (R5-03): an uncertain failed-fee timing
+    // in the window makes the day unverifiable — the fee's expense (a real
+    // loss) could belong to this day or the adjacent one; new exposure waits
+    // (fail closed). The fee is never silently treated as zero.
+    if (windowUncertainFailedFees > 0) {
       return { state: 'UNKNOWN', provenance: day ? 'RECORDED' : 'NO_RECORD', fillSums };
     }
     if (!day && fills.length === 0 && failedFees.total === 0n) {
@@ -469,12 +512,23 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
            COUNT(*) FILTER (WHERE booking_provenance = 'LEGACY')::text AS legacy_count
          FROM position_fills WHERE accounting_date = $1::date
        ), expense_sums AS (
-         SELECT COALESCE(SUM(fee_lamports), 0)::text AS failed_fees,
-           -- MB-00B-R4 (R4-07): expenses in scope whose failure time was not
-           -- chain-verified — the fee could sit either side of the UTC
-           -- midnight; the day stays UNKNOWN while one is in scope.
-           COUNT(*) FILTER (WHERE accounting_date_uncertain = TRUE)::text AS uncertain_fees
-         FROM failed_transaction_expenses WHERE accounting_date = $1::date
+         SELECT
+           -- MB-00B-R5 (R5-03): the day's SUM stays assigned to the RECORDED
+           -- accounting date (never moved to another day).
+           COALESCE(SUM(fee_lamports) FILTER (WHERE accounting_date = $1::date), 0)::text AS failed_fees,
+           -- MB-00B-R4 (R4-07) + MB-00B-R5 (R5-03): the UNCERTAIN-TIMING
+           -- WINDOW — an uncertain failed fee recorded on D could belong to
+           -- D or D+1 (submitted just before, landed just after a UTC
+           -- midnight, no verified block time). The probe of day X counts
+           -- uncertain fees recorded on [X-1, X] — the same one-day look-
+           -- back the uncertain-SELL policy applies. A fee can never
+           -- precede its submission, so earlier days are never affected.
+           COUNT(*) FILTER (WHERE accounting_date_uncertain = TRUE
+             AND accounting_date >= ($1::date - INTERVAL '1 day')
+             AND accounting_date <= $1::date)::text AS uncertain_fees
+         FROM failed_transaction_expenses
+        WHERE accounting_date >= ($1::date - INTERVAL '1 day')
+          AND accounting_date <= $1::date
        ), obligations AS (
          SELECT
            COUNT(*) FILTER (WHERE booking_state = 'UNKNOWN')::text AS quarantined,
@@ -534,9 +588,11 @@ export class PostgresPnlStore implements PnlStore, ExactPnlStore {
         fillSums,
       };
     }
-    // MB-00B-R4 (R4-07): an uncertain failed-fee timing in scope makes the
-    // day unverifiable — the fee's expense (a real loss) could belong to
-    // this day or the adjacent one; new exposure waits (fail closed).
+    // MB-00B-R4 (R4-07) + MB-00B-R5 (R5-03): an uncertain failed-fee timing
+    // in the WINDOW (the recorded day or the adjacent day the fee could
+    // have landed on) makes the day unverifiable — the fee's expense (a
+    // real loss) could belong to this day or the next; new exposure waits
+    // (fail closed). Missing or uncertain fees are never treated as zero.
     if (Number(s.uncertain_fees) > 0) {
       const day = await this.getExact(accountingDate);
       return {

@@ -265,6 +265,29 @@ export function utcAccountingDate(executedAtMs: number): string {
   return new Date(executedAtMs).toISOString().slice(0, 10);
 }
 
+/**
+ * MB-00B-R5 (R5-03): shift a UTC accounting date (YYYY-MM-DD) by a whole
+ * number of days. Pure UTC arithmetic (UTC has no DST, so fixed 86,400,000 ms
+ * steps are exact); the input is strictly validated, never guessed.
+ * Used by the day-completeness probe to scope the explicit UNCERTAIN-TIMING
+ * window: an uncertain-timing financial event recorded on date D is
+ * potentially attributable to D or D+1, so the probe of day X includes
+ * uncertain events recorded on [X−1, X] — the same one-day look-back the
+ * existing uncertain-SELL policy applies for the risk gate.
+ */
+export function shiftUtcDate(date: string, days: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (!m) throw new Error(`FINANCIAL_DATE_INVALID(${date})`);
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) {
+    throw new Error(`FINANCIAL_DATE_INVALID(${date})`);
+  }
+  const ms = Date.UTC(y, mo - 1, d) + days * 86_400_000;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
 // ── unrealized PnL (exact, presentation-time) ───────────────────────────
 
 /**

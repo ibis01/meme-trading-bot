@@ -14,6 +14,7 @@ import { PnlStore } from '../state/dailyPnl';
 import { IdempotencyService } from '../infra/idempotency';
 import { ExecutionProvider } from './types';
 import { FillBookkeeper, FillBookingInput, buildExecutionEvidence } from './fillBookkeeper';
+import { synchronousProposalPromotion } from '../state/proposals';
 import { logger } from '../utils/logger';
 
 export interface TradeExecutorDeps {
@@ -486,49 +487,38 @@ export class TradeExecutor {
 
       const applied = await this.deps.bookkeeper.applyConfirmedFill(booking);
       if (applied.alreadyBooked) {
-        // ── MB-00B-R4 (R4-03): the same convergence contract as the
-        // reconciliation runner — an LEDGER verdict carries its ledger fill's
-        // provenance:
-        //   LEGACY    → markLegacyBooked (typed convergence verified).
+        // ── MB-00B-R5 (R5-01): the SAME ONE AUTHORITATIVE CONVERGENCE
+        // TRANSACTION the reconciliation runner uses — no separate
+        // classification-then-promotion operations. The convergence locks
+        // and validates the execution and the proposal rows plus the ledger
+        // evidence, applies or verifies the booking classification, promotes
+        // the proposal only after the financial convergence is established,
+        // verifies the affected rows and commits; any refusal rolls the
+        // whole convergence back (the execution stays unclassified in the
+        // persistent repair queue — never a false financial completion).
+        //   LEGACY    → converge the legacy classification.
         //   CANONICAL → the CANONICAL LEDGER RECOVERY: converge the canonical
-        //               booking stamp through markBooked; a pre-existing
-        //               canonical fill is NEVER mis-classified BOOKED_LEGACY.
+        //               booking stamp; a pre-existing canonical fill is NEVER
+        //               mis-classified BOOKED_LEGACY.
         //   NULL      → unresolved: the provenance cannot be established —
         //               the execution stays unclassified (repair queue).
-        // A REJECTED/UNRESOLVED convergence leaves the execution
-        // CONFIRMED-but-unbooked (the persistent repair queue; new BUYs
-        // blocked until drained) — never a false financial completion.
         if (applied.evidence === 'LEDGER') {
+          let convergence;
           if (applied.ledgerProvenance === 'LEGACY') {
-            const convergence = await this.deps.executions.markLegacyBooked(execution.id);
-            if (convergence.kind !== 'LEGACY_VERIFIED') {
-              logger.error(
-                {
-                  event: 'BOOKING_LEGACY_CONVERGENCE_REFUSED',
-                  tradeRequestId: proposal.tradeRequestId,
-                  convergence,
-                },
-                'Legacy convergence did not verify — execution stays unclassified in the repair queue',
-              );
-              return;
-            }
-          } else if (applied.ledgerProvenance === 'CANONICAL') {
-            const convergence = await this.deps.executions.markBooked(
-              execution.id,
-              buildExecutionEvidence(booking),
-              Date.now(),
+            convergence = await this.deps.executions.convergeReconciliation(
+              { mode: 'LEGACY', executionId: execution.id },
+              synchronousProposalPromotion(this.deps.proposals),
             );
-            if (convergence.kind !== 'BOOKED' && convergence.kind !== 'ALREADY_BOOKED') {
-              logger.error(
-                {
-                  event: 'BOOKING_CANONICAL_RECOVERY_REFUSED',
-                  tradeRequestId: proposal.tradeRequestId,
-                  convergence,
-                },
-                'Canonical ledger recovery did not verify — execution stays unclassified in the repair queue',
-              );
-              return;
-            }
+          } else if (applied.ledgerProvenance === 'CANONICAL') {
+            convergence = await this.deps.executions.convergeReconciliation(
+              {
+                mode: 'CANONICAL',
+                executionId: execution.id,
+                evidence: buildExecutionEvidence(booking),
+                bookedAt: Date.now(),
+              },
+              synchronousProposalPromotion(this.deps.proposals),
+            );
           } else {
             logger.error(
               {
@@ -536,6 +526,17 @@ export class TradeExecutor {
                 tradeRequestId: proposal.tradeRequestId,
               },
               'Ledger evidence provenance cannot be established — execution stays unclassified in the repair queue',
+            );
+            return;
+          }
+          if (convergence.kind !== 'CONVERGED') {
+            logger.error(
+              {
+                event: 'BOOKING_CONVERGENCE_REFUSED',
+                tradeRequestId: proposal.tradeRequestId,
+                convergence,
+              },
+              'Immediate-path convergence refused — execution stays unclassified in the repair queue, nothing counted',
             );
             return;
           }

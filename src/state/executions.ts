@@ -1,5 +1,6 @@
 import { Pool } from 'pg';
 import { utcAccountingDate } from '../financial/exact';
+import { PROMOTABLE_PROPOSAL_STATES, SynchronousProposalPromotion } from './proposals';
 
 export type ExecutionStatus = 'SUBMITTED' | 'UNKNOWN' | 'CONFIRMED' | 'FAILED';
 
@@ -125,6 +126,78 @@ export type BookingConvergenceResult =
   | { kind: 'REJECTED'; reason: string }
   | { kind: 'UNRESOLVED'; reason: string };
 
+// ── MB-00B-R5 (R5-01): the ATOMIC RECONCILIATION CONVERGENCE ────────────
+
+/**
+ * Test-only fault-injection seam for the convergence transaction (never set
+ * in production code paths). Stages, in order:
+ *   lock          — before the execution/proposal rows are locked and read;
+ *   validate      — after the locks, before any classification decision;
+ *   classification — before the booking classification is applied/verified;
+ *   promotion     — between the classification and the proposal promotion
+ *                   (the historical crash window: a classified execution
+ *                   with an unpromoted proposal);
+ *   verify        — before the affected-row re-reads;
+ *   commit        — before COMMIT.
+ * A fault at any stage must leave the FULL observable state unchanged
+ * (rollback) — proven by the R5 fault-injection suites on both backends.
+ */
+export type ReconciliationConvergenceStage =
+  | 'lock'
+  | 'validate'
+  | 'classification'
+  | 'promotion'
+  | 'verify'
+  | 'commit';
+
+export type ReconciliationConvergenceInput =
+  | {
+      /** Converge the legacy classification (the markLegacyBooked semantics). */
+      mode: 'LEGACY';
+      executionId: string;
+      faultAt?: ReconciliationConvergenceStage;
+    }
+  | {
+      /** Converge the canonical booking stamp (the markBooked semantics). */
+      mode: 'CANONICAL';
+      executionId: string;
+      evidence: ExecutionFillEvidence;
+      bookedAt: number;
+      faultAt?: ReconciliationConvergenceStage;
+    };
+
+/**
+ * MB-00B-R5 (R5-01): the outcome of the ONE authoritative convergence
+ * transaction. The transaction locks and validates the execution and the
+ * proposal rows plus the relevant ledger evidence, applies or verifies the
+ * booking classification, promotes the proposal ONLY after the financial
+ * convergence is established, verifies the affected rows, and commits —
+ * any failure ROLLS BACK the whole convergence (network confirmation stays
+ * durably visible only when the accounting converged; a refused convergence
+ * leaves the obligation exactly as visible as before).
+ *
+ *   CONVERGED — committed: the classification is durable and the proposal
+ *               promotion is durable (proposalPromoted distinguishes a fresh
+ *               promotion from an idempotent ALREADY_EXECUTED no-op).
+ *   REJECTED  — refused BEFORE any durable effect: missing/locked-away
+ *               proposal, non-bookable proposal state, quarantine, missing
+ *               identity-bound ledger evidence. The caller must NOT count a
+ *               resolution (R5-02) — the obligation stays visible.
+ *   UNRESOLVED — the target could not be established (missing execution);
+ *               nothing inferred, nothing written.
+ * Thrown typed errors (BookingEvidenceConflictError,
+ * BookingStateMachineViolationError, BOOKING_* failures) roll the
+ * transaction back and are classified by the caller's failure lane.
+ */
+export type ReconciliationConvergenceResult =
+  | {
+      kind: 'CONVERGED';
+      classification: 'BOOKED' | 'ALREADY_BOOKED' | 'LEGACY_VERIFIED';
+      proposalPromoted: boolean;
+    }
+  | { kind: 'REJECTED'; reason: string }
+  | { kind: 'UNRESOLVED'; reason: string };
+
 /**
  * MB-00B-R4 (R4-06): the identity-aware legacy-ledger witness — the
  * in-memory backend's ONLY source of legacy-ledger authorization (the
@@ -201,6 +274,32 @@ export interface ExecutionStore {
    * after the write; REJECTED/UNRESOLVED never falsely report success.
    */
   markLegacyBooked(id: string): Promise<BookingConvergenceResult>;
+  /**
+   * MB-00B-R5 (R5-01): the ONE authoritative reconciliation convergence
+   * transaction — lock + validate the execution and the proposal rows plus
+   * the relevant ledger evidence, apply or verify the booking classification,
+   * promote the proposal ONLY after the financial convergence is established,
+   * verify the affected rows, commit; any failure rolls the whole convergence
+   * back. The legacy classification and the proposal promotion are never two
+   * separate operations again: the crash window between them is closed.
+   *
+   * `promotion` carries the SYNCHRONOUS proposal-promotion capability for the
+   * in-memory backend (event-loop atomic with the execution write). The
+   * durable backend promotes inside its own SQL transaction and ignores it.
+   * The in-memory convergence FAILS CLOSED (typed refusal) when the caller
+   * cannot offer the capability — a convergence without the ability to
+   * promote is never half-applied.
+   *
+   * Throws:
+   *   BookingEvidenceConflictError — contradictory immutable evidence
+   *                                  (CANONICAL mode, thrown before any write).
+   *   BookingStateMachineViolationError — a canonical stamp on a classified
+   *                                  BOOKED_LEGACY row (never writable).
+   */
+  convergeReconciliation(
+    input: ReconciliationConvergenceInput,
+    promotion?: SynchronousProposalPromotion | null,
+  ): Promise<ReconciliationConvergenceResult>;
   /**
    * MB-00A: quarantined historical rows (booking_state = UNKNOWN) for
    * manual investigation. Never auto-processed.
@@ -299,6 +398,19 @@ export class BookingStateMachineViolationError extends Error {
   ) {
     super(`BOOKING_STATE_MACHINE_VIOLATION(${executionId}): ${violation}`);
     this.name = 'BookingStateMachineViolationError';
+  }
+}
+
+/**
+ * MB-00B-R5 (R5-01/R5-02): module-private marker for a proposal-promotion
+ * refusal INSIDE the atomic convergence block — the catch maps it to an
+ * explicit typed REJECTED result after the rollback, so a refused promotion
+ * is never reported as a converged (or counted) resolution.
+ */
+class ProposalPromotionRefusalError extends Error {
+  constructor(readonly reason: string) {
+    super(reason);
+    this.name = 'ProposalPromotionRefusalError';
   }
 }
 
@@ -779,14 +891,30 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
     // timestamp and classification are never overwritten.
     const mergedBookingState = e.bookingState ?? 'BOOKED';
     const mergedEvidence = e.fillEvidence ?? { ...evidence };
-    // MB-00B-R3 (migration 020 parity): a CANONICAL booking stamp (BOOKED —
-    // distinct from the grandfathered/legacy classifications) must carry
-    // COMPLETE canonical fill evidence. This is the in-memory twin of
-    // migration 020's forward-binding database trigger: an incomplete
-    // canonical claim is a typed refusal BEFORE any mutation, never a
-    // booked row with missing immutable evidence. A replay that cannot
-    // derive a field is LESS information (A-02) and keeps the already-stored
-    // evidence — so completeness is evaluated on the MERGED evidence.
+    // The completeness/identity validations (migration 020/021 parity) and
+    // the merge construction are SHARED with the R5 atomic convergence — one
+    // definition inside buildCanonicalMergedRow, so the convergence can never
+    // diverge from markBooked.
+    const merged = this.buildCanonicalMergedRow(id, e, evidence, bookedAt, mergedBookingState, mergedEvidence);
+    this.byId.set(id, merged);
+    return { kind: 'BOOKED' };
+  }
+
+  /**
+   * MB-00B-R5 (R5-01): the canonical merged row construction — the SINGLE
+   * definition shared by markBooked and convergeReconciliation (COALESCE
+   * semantics, the migration-024 truth table, complete canonical evidence).
+   * Callers must have already run the A-02 conflict detection and the
+   * already-booked idempotency gate.
+   */
+  private buildCanonicalMergedRow(
+    id: string,
+    e: StoredExecution,
+    evidence: ExecutionFillEvidence,
+    bookedAt: number,
+    mergedBookingState: BookingState,
+    mergedEvidence: ExecutionFillEvidence,
+  ): StoredExecution {
     if (mergedBookingState === 'BOOKED') {
       const missing = missingCanonicalBookingEvidenceFields(mergedEvidence);
       if (missing.length > 0) {
@@ -798,13 +926,6 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
           },
         ]);
       }
-      // MB-00B-R3 FINAL BLOCKER (migration 021 parity): a canonical BOOKED
-      // stamp must additionally carry a NON-EMPTY transaction signature and a
-      // finite booking timestamp — the in-memory twin of migration 021's
-      // canonical-booked-identity database trigger. The in-memory backend has
-      // no grandfathered rows (every row is canonical), so the contract
-      // applies unconditionally here. Execution identity (id) and proposal
-      // identity (proposalId) are structurally guaranteed by StoredExecution.
       if (!e.txSignature || e.txSignature === '') {
         throw new BookingEvidenceConflictError(id, [
           {
@@ -826,7 +947,7 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
         ]);
       }
     }
-    const merged: StoredExecution = {
+    return {
       ...e,
       status: 'CONFIRMED',
       error: undefined,
@@ -839,8 +960,6 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
       accountingDateUncertain:
         (mergedEvidence.verifiedExecutedAtMs ?? e.fillEvidence?.verifiedExecutedAtMs) === undefined,
     };
-    this.byId.set(id, merged);
-    return { kind: 'BOOKED' };
   }
 
   async markLegacyBooked(id: string): Promise<BookingConvergenceResult> {
@@ -900,6 +1019,207 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
       return { kind: 'UNRESOLVED', reason: 'CLASSIFICATION_NOT_PERSISTED' };
     }
     return { kind: 'LEGACY_VERIFIED' };
+  }
+
+  /**
+   * MB-00B-R5 (R5-04): deep state capture for rollback. Every write path on
+   * this store REPLACES the row object (never mutates in place), so
+   * clone-level row copies fully capture the observable state.
+   */
+  captureRollbackState(): unknown {
+    return {
+      byId: new Map([...this.byId].map(([k, v]) => [k, this.clone(v)!])),
+      byRequest: new Map(this.byRequest),
+      bySignature: new Map(this.bySignature),
+      byIdOrder: [...this.byIdOrder],
+    };
+  }
+
+  restoreRollbackState(state: unknown): void {
+    const s = state as {
+      byId: Map<string, StoredExecution>;
+      byRequest: Map<string, string>;
+      bySignature: Map<string, string>;
+      byIdOrder: string[];
+    };
+    this.byId.clear();
+    for (const [k, v] of s.byId) this.byId.set(k, this.clone(v)!);
+    this.byRequest.clear();
+    for (const [k, v] of s.byRequest) this.byRequest.set(k, v);
+    this.bySignature.clear();
+    for (const [k, v] of s.bySignature) this.bySignature.set(k, v);
+    this.byIdOrder.length = 0;
+    this.byIdOrder.push(...s.byIdOrder);
+  }
+
+  /**
+   * MB-00B-R5 (R5-01): the ATOMIC RECONCILIATION CONVERGENCE — one
+   * authoritative operation that validates the execution AND the proposal,
+   * applies or verifies the booking classification, promotes the proposal
+   * ONLY after the financial convergence is established, verifies the
+   * affected rows and commits. The in-memory backend has no cross-store
+   * transaction: the atomic block is (a) full validation BEFORE any write,
+   * (b) a single SYNCHRONOUS write section with no intervening await
+   * (event-loop atomic), (c) a pre-state snapshot restore when a fault or a
+   * promotion refusal occurs between the execution write and the promotion —
+   * a refused convergence never leaves a classified execution with an
+   * unpromoted proposal (the historical crash window is closed).
+   */
+  async convergeReconciliation(
+    input: ReconciliationConvergenceInput,
+    promotion?: SynchronousProposalPromotion | null,
+  ): Promise<ReconciliationConvergenceResult> {
+    const fault = (stage: ReconciliationConvergenceStage): void => {
+      if (input.faultAt === stage) throw new Error(`FAULT_INJECTED:${stage}`);
+    };
+    fault('lock');
+    const e = this.byId.get(input.executionId);
+    if (!e) return { kind: 'UNRESOLVED', reason: 'EXECUTION_NOT_FOUND' };
+    // Quarantined rows are immutable until a human resolves them.
+    if (e.bookingState === 'UNKNOWN') {
+      return { kind: 'REJECTED', reason: 'BOOKING_EXECUTION_QUARANTINED' };
+    }
+    fault('validate');
+    // R5-02: the proposal is validated BEFORE any write. A missing proposal
+    // or a non-bookable state is an explicit typed refusal — never a
+    // half-applied convergence and never a counted resolution.
+    const promo = promotion ?? null;
+    if (!promo) {
+      return { kind: 'REJECTED', reason: 'NO_PROMOTION_TARGET' };
+    }
+    const proposalStatus = promo.getProposalStatusSync(e.proposalId);
+    if (proposalStatus === null) {
+      return { kind: 'REJECTED', reason: 'PROPOSAL_NOT_FOUND' };
+    }
+    if (proposalStatus !== 'EXECUTED' && !PROMOTABLE_PROPOSAL_STATES.includes(proposalStatus)) {
+      return { kind: 'REJECTED', reason: `PROPOSAL_NOT_BOOKABLE(status=${proposalStatus})` };
+    }
+
+    // Classification decision (pure reads — no write yet).
+    let classification: 'BOOKED' | 'ALREADY_BOOKED' | 'LEGACY_VERIFIED';
+    let executionWrite: StoredExecution | null = null;
+    let expectedState: BookingState;
+    if (input.mode === 'LEGACY') {
+      if (e.bookingState === 'BOOKED') {
+        // A canonical booking is never converged as legacy — but the row IS
+        // financially complete, so the promotion may proceed (idempotent).
+        classification = 'ALREADY_BOOKED';
+        expectedState = 'BOOKED';
+      } else if (e.bookingState === 'BOOKED_LEGACY') {
+        classification = 'LEGACY_VERIFIED';
+        expectedState = 'BOOKED_LEGACY';
+      } else {
+        // booking_state NULL: the identity-aware witness authorizes (the
+        // migration-022/023/024 predicate; without positive authorization
+        // the convergence is refused — nothing written).
+        if (!this.legacyLedgerWitness) {
+          return { kind: 'REJECTED', reason: 'NO_LEGACY_LEDGER_WITNESS' };
+        }
+        const authorized = await this.legacyLedgerWitness.hasLegacyFillForExecution({
+          executionId: e.id,
+          tradeRequestId: e.tradeRequestId,
+          txSignature: e.txSignature,
+          proposalId: e.proposalId,
+          fillSide: e.fillEvidence?.fillSide ?? null,
+        });
+        if (!authorized) {
+          return { kind: 'REJECTED', reason: 'NO_IDENTITY_BOUND_REGISTERED_LEGACY_EVIDENCE' };
+        }
+        // Re-read after the await — a concurrent convergence may have won.
+        const eNow = this.byId.get(input.executionId);
+        if (!eNow) return { kind: 'UNRESOLVED', reason: 'EXECUTION_NOT_FOUND' };
+        if (eNow.bookingState === 'UNKNOWN') {
+          return { kind: 'REJECTED', reason: 'BOOKING_EXECUTION_QUARANTINED' };
+        }
+        if (eNow.bookingState === 'BOOKED') {
+          classification = 'ALREADY_BOOKED';
+          expectedState = 'BOOKED';
+        } else if (eNow.bookingState === 'BOOKED_LEGACY') {
+          classification = 'LEGACY_VERIFIED';
+          expectedState = 'BOOKED_LEGACY';
+        } else {
+          // The classification write: NO timestamp is fabricated; the network
+          // confirmation is finalized durably WITH the classification.
+          classification = 'LEGACY_VERIFIED';
+          expectedState = 'BOOKED_LEGACY';
+          executionWrite = { ...eNow, status: 'CONFIRMED', error: undefined, bookingState: 'BOOKED_LEGACY' };
+        }
+      }
+    } else {
+      // CANONICAL mode: the A-02 conflict detection precedes ANY write (a
+      // contradictory replay is a typed refusal, original evidence kept);
+      // the merge construction is the SHARED markBooked definition.
+      const conflicts = detectBookingEvidenceConflicts(e, input.evidence);
+      if (conflicts.length > 0) throw new BookingEvidenceConflictError(input.executionId, conflicts);
+      if (e.bookingState === 'BOOKED_LEGACY') {
+        throw new BookingStateMachineViolationError(
+          input.executionId,
+          'booking_state=BOOKED_LEGACY is immutable (migration 023): a legacy classification never gains a canonical booking timestamp or evidence — the classification is converged only through markLegacyBooked',
+        );
+      }
+      if (e.bookedAt && e.bookingState === 'BOOKED') {
+        classification = 'ALREADY_BOOKED';
+        expectedState = 'BOOKED';
+        // Idempotent status finalization (the COALESCE row itself is already
+        // complete — the write below is a verified no-op replay).
+        executionWrite = { ...e, status: 'CONFIRMED', error: undefined };
+      } else {
+        classification = 'BOOKED';
+        expectedState = 'BOOKED';
+        const mergedBookingState = e.bookingState ?? 'BOOKED';
+        const mergedEvidence = e.fillEvidence ?? { ...input.evidence };
+        executionWrite = this.buildCanonicalMergedRow(
+          input.executionId, e, input.evidence, input.bookedAt, mergedBookingState, mergedEvidence,
+        );
+      }
+    }
+
+    // ── The ATOMIC BLOCK: synchronous, no awaits between the writes ──
+    const execSnapshot = this.captureRollbackState();
+    const proposalSnapshot = promo.captureRollbackState();
+    try {
+      fault('classification');
+      if (executionWrite) {
+        this.byId.set(input.executionId, executionWrite);
+      }
+      fault('promotion');
+      const promotionOutcome = promo.promoteToExecutedSync(e.proposalId);
+      if (promotionOutcome === 'NOT_FOUND') {
+        throw new ProposalPromotionRefusalError('PROPOSAL_NOT_FOUND');
+      }
+      if (promotionOutcome === 'REFUSED_NON_BOOKABLE') {
+        throw new ProposalPromotionRefusalError(
+          `PROPOSAL_NOT_BOOKABLE(status=${promo.getProposalStatusSync(e.proposalId)})`,
+        );
+      }
+      fault('verify');
+      const after = this.byId.get(input.executionId);
+      if (
+        !after ||
+        after.bookingState !== expectedState ||
+        after.status !== 'CONFIRMED' ||
+        (input.mode === 'CANONICAL' && classification === 'BOOKED' && !after.bookedAt)
+      ) {
+        throw new Error(
+          `BOOKING_CONVERGENCE_NOT_PERSISTED(id=${input.executionId}: the convergence did not persist)`,
+        );
+      }
+      fault('commit');
+      return {
+        kind: 'CONVERGED',
+        classification,
+        proposalPromoted: promotionOutcome === 'PROMOTED',
+      };
+    } catch (err) {
+      // Any failure ROLLS BACK the whole convergence — both stores return to
+      // their exact pre-convergence state.
+      this.restoreRollbackState(execSnapshot);
+      promo.restoreRollbackState(proposalSnapshot);
+      if (err instanceof ProposalPromotionRefusalError) {
+        return { kind: 'REJECTED', reason: err.reason };
+      }
+      throw err;
+    }
   }
 
   async listBookingQuarantine(limit: number): Promise<StoredExecution[]> {
@@ -1422,6 +1742,274 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
       await client.query('COMMIT');
       finished = true;
       return { kind: 'LEGACY_VERIFIED' };
+    } finally {
+      if (!finished) {
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          /* connection already broken — release below still runs */
+        }
+      }
+      client.release();
+    }
+  }
+
+  /**
+   * MB-00B-R5 (R5-01): the ATOMIC RECONCILIATION CONVERGENCE — ONE
+   * authoritative PostgreSQL transaction. Locks the execution row and the
+   * proposal row (SELECT … FOR UPDATE), validates the booking preconditions
+   * (quarantine, proposal existence/bookability, A-02 evidence conflicts),
+   * applies or verifies the booking classification, promotes the proposal
+   * ONLY after the financial convergence is established, verifies the
+   * affected rows, and commits. Any failure — a typed refusal, a thrown
+   * conflict, a fault-injected or real database error — ROLLS BACK the
+   * whole convergence: the legacy classification and the proposal promotion
+   * are never two separate operations again, so the historical crash window
+   * (a classified execution with an unpromoted proposal) is closed. The
+   * network confirmation (status CONFIRMED) is finalized durably WITH the
+   * classification; a refused convergence leaves the obligation exactly as
+   * visible as before.
+   *
+   * The registry probe + the identity-bound LEGACY predicate are byte-
+   * identical to markLegacyBooked (schema-version adaptation preserved);
+   * the CANONICAL UPDATE is byte-identical to markBooked (COALESCE + the
+   * migration-024 truth table). The `promotion` capability parameter is
+   * IGNORED here — the durable backend promotes inside this transaction.
+   */
+  async convergeReconciliation(
+    input: ReconciliationConvergenceInput,
+    _promotion?: SynchronousProposalPromotion | null,
+  ): Promise<ReconciliationConvergenceResult> {
+    const fault = (stage: ReconciliationConvergenceStage): void => {
+      if (input.faultAt === stage) throw new Error(`FAULT_INJECTED:${stage}`);
+    };
+    const client = await this.pool.connect();
+    let finished = false;
+    try {
+      await client.query('BEGIN');
+      fault('lock');
+
+      // Lock the execution row first: concurrent convergence attempts
+      // serialize here and each re-reads the committed state of its
+      // predecessor.
+      const cur = await client.query<ExecutionRow>(
+        'SELECT * FROM executions WHERE id = $1 FOR UPDATE',
+        [input.executionId],
+      );
+      if (cur.rows.length === 0) {
+        await client.query('COMMIT');
+        finished = true;
+        return { kind: 'UNRESOLVED', reason: 'EXECUTION_NOT_FOUND' };
+      }
+      const existing = this.row(cur.rows[0]);
+      if (existing.bookingState === 'UNKNOWN') {
+        await client.query('COMMIT');
+        finished = true;
+        return { kind: 'REJECTED', reason: 'BOOKING_EXECUTION_QUARANTINED' };
+      }
+
+      fault('validate');
+      // R5-02: the proposal is locked and validated BEFORE any write — a
+      // missing proposal or a non-bookable state is an explicit typed
+      // refusal, never a half-applied convergence.
+      const propRes = await client.query<{ id: string; status: string }>(
+        'SELECT id, status FROM trade_proposals WHERE id = $1 FOR UPDATE',
+        [existing.proposalId],
+      );
+      if (propRes.rows.length === 0) {
+        await client.query('COMMIT');
+        finished = true;
+        return { kind: 'REJECTED', reason: 'PROPOSAL_NOT_FOUND' };
+      }
+      const propStatus = propRes.rows[0].status;
+      if (propStatus !== 'EXECUTED' && !PROMOTABLE_PROPOSAL_STATES.includes(propStatus as never)) {
+        await client.query('COMMIT');
+        finished = true;
+        return { kind: 'REJECTED', reason: `PROPOSAL_NOT_BOOKABLE(status=${propStatus})` };
+      }
+
+      // Classification decision + write (all inside the open transaction).
+      let classification: 'BOOKED' | 'ALREADY_BOOKED' | 'LEGACY_VERIFIED';
+      let expectedState: string;
+      if (input.mode === 'LEGACY') {
+        if (existing.bookingState === 'BOOKED') {
+          classification = 'ALREADY_BOOKED';
+          expectedState = 'BOOKED';
+        } else {
+          fault('classification');
+          if (existing.bookingState === 'BOOKED_LEGACY') {
+            // Already classified: verified by read; the state machine (022)
+            // guarantees CONFIRMED for classified rows.
+            classification = 'LEGACY_VERIFIED';
+            expectedState = 'BOOKED_LEGACY';
+          } else {
+            // booking_state NULL: the identity-bound, registry-bound
+            // classification — byte-identical to markLegacyBooked's UPDATE —
+            // plus the network-confirmation finalization in the SAME
+            // statement (the 022 state machine validates the NEW row, so
+            // classification + CONFIRMED land atomically).
+            const registryProbe = await client.query<{ present: boolean }>(
+              `SELECT to_regclass('mb00b_r4_legacy_fill_registry') IS NOT NULL AS present`,
+            );
+            const registryBound = registryProbe.rows[0].present;
+            const identityPredicate = `
+                EXISTS (
+                  SELECT 1
+                    FROM position_fills f
+                    ${registryBound ? 'JOIN mb00b_r4_legacy_fill_registry r ON r.fill_id = f.id' : ''}
+                    JOIN trade_proposals tp ON tp.id = executions.proposal_id
+                   WHERE f.trade_request_id = executions.trade_request_id
+                     AND f.booking_provenance = 'LEGACY'
+                     AND (
+                           (f.execution_id IS NOT NULL AND f.execution_id = executions.id)
+                           OR
+                           (f.signature IS NOT NULL AND btrim(f.signature, E' \\t\\n\\r') <> ''
+                            AND executions.tx_signature IS NOT NULL AND btrim(executions.tx_signature, E' \\t\\n\\r') <> ''
+                            AND f.signature = executions.tx_signature)
+                         )
+                     AND (f.execution_id IS NULL OR f.execution_id = executions.id)
+                     AND (f.signature IS NULL OR btrim(f.signature, E' \\t\\n\\r') = ''
+                          OR executions.tx_signature IS NULL OR btrim(executions.tx_signature, E' \\t\\n\\r') = ''
+                          OR f.signature = executions.tx_signature)
+                     AND (f.token_mint IS NULL OR f.token_mint = tp.token_mint)
+                     AND f.side = tp.side
+                     AND (executions.fill_side IS NULL OR executions.fill_side = f.side)
+                )`;
+            const updated = await client.query(
+              `UPDATE executions
+                  SET booking_state = 'BOOKED_LEGACY', status = 'CONFIRMED', error = NULL
+                WHERE id = $1
+                  AND booking_state IS NULL
+                  AND ${identityPredicate}`,
+              [input.executionId],
+            );
+            if (updated.rowCount !== 1) {
+              await client.query('COMMIT');
+              finished = true;
+              return {
+                kind: 'REJECTED',
+                reason: 'NO_IDENTITY_BOUND_REGISTERED_LEGACY_EVIDENCE',
+              };
+            }
+            classification = 'LEGACY_VERIFIED';
+            expectedState = 'BOOKED_LEGACY';
+          }
+        }
+      } else {
+        // CANONICAL mode: A-02 conflict detection precedes ANY write.
+        const conflicts = detectBookingEvidenceConflicts(existing, input.evidence);
+        if (conflicts.length > 0) {
+          throw new BookingEvidenceConflictError(input.executionId, conflicts);
+        }
+        fault('classification');
+        // Byte-identical to markBooked's COALESCE UPDATE (which also
+        // finalizes status CONFIRMED and the migration-024 truth table).
+        await client.query(
+          `UPDATE executions
+             SET status = 'CONFIRMED',
+                 error = NULL,
+                 booked_at = COALESCE(booked_at, to_timestamp($2/1000.0)),
+                 booking_state = COALESCE(booking_state, 'BOOKED'),
+                 filled_amount_sol = COALESCE(filled_amount_sol, $3),
+                 filled_token_amount = COALESCE(filled_token_amount, $4),
+                 filled_token_amount_raw = COALESCE(filled_token_amount_raw, $5),
+                 fill_side = COALESCE(fill_side, $6),
+                 filled_lamports = COALESCE(filled_lamports, $7),
+                 fee_lamports = COALESCE(fee_lamports, $8),
+                 token_decimals = COALESCE(token_decimals, $9),
+                 consideration_lamports = COALESCE(consideration_lamports, $10),
+                 rent_lamports = COALESCE(rent_lamports, $11),
+                 wallet_delta_lamports = COALESCE(wallet_delta_lamports, $12),
+                 other_flow_lamports = COALESCE(other_flow_lamports, $13),
+                 token_delta_raw = COALESCE(token_delta_raw, $14),
+                 verified_executed_at = COALESCE(verified_executed_at, to_timestamp($15/1000.0)),
+                 accounting_date_uncertain =
+                   (COALESCE(executions.verified_executed_at, to_timestamp($15/1000.0)) IS NULL)
+           WHERE id = $1`,
+          [
+            input.executionId,
+            input.bookedAt,
+            input.evidence.filledAmountSol,
+            input.evidence.filledTokenAmount,
+            input.evidence.filledTokenAmountRaw ?? null,
+            input.evidence.fillSide,
+            input.evidence.filledLamports ?? null,
+            input.evidence.feeLamports ?? null,
+            input.evidence.tokenDecimals ?? null,
+            input.evidence.considerationLamports ?? null,
+            input.evidence.rentLamports ?? null,
+            input.evidence.walletDeltaLamports ?? null,
+            input.evidence.otherFlowLamports ?? null,
+            input.evidence.tokenDeltaRaw ?? null,
+            input.evidence.verifiedExecutedAtMs ?? null,
+          ],
+        );
+        classification =
+          existing.bookedAt && existing.bookingState === 'BOOKED' ? 'ALREADY_BOOKED' : 'BOOKED';
+        expectedState = 'BOOKED';
+      }
+
+      // ── R5-01: the proposal promotion — only AFTER the financial
+      // convergence is established, INSIDE the same transaction. Guarded
+      // (only bookable states promote); a zero-row promotion is re-read
+      // under the held row lock: EXECUTED is the idempotent no-op, anything
+      // else is a refusal that ROLLS THE WHOLE CONVERGENCE BACK.
+      fault('promotion');
+      const promoted = await client.query(
+        `UPDATE trade_proposals SET status = 'EXECUTED'
+          WHERE id = $1 AND status IN ('APPROVED','SUBMITTED','UNKNOWN','CONFIRMED')`,
+        [existing.proposalId],
+      );
+      let proposalPromoted = false;
+      if (promoted.rowCount === 0) {
+        const nowStatus = await client.query<{ status: string }>(
+          'SELECT status FROM trade_proposals WHERE id = $1',
+          [existing.proposalId],
+        );
+        const s = nowStatus.rows[0]?.status;
+        if (s !== 'EXECUTED') {
+          // Zero-row promotion on a non-EXECUTED proposal — the convergence
+          // is refused AS A WHOLE (rollback in the finally block).
+          throw new Error(
+            `BOOKING_PROPOSAL_PROMOTION_REFUSED(id=${existing.proposalId}: status=${s ?? 'MISSING'} — the convergence is rolled back, no resolution is counted)`,
+          );
+        }
+      } else {
+        proposalPromoted = true;
+      }
+
+      fault('verify');
+      // Verify the affected rows (R4-03 discipline: durable success is read
+      // back, never assumed) — execution AND proposal, before COMMIT.
+      const afterExec = await client.query<ExecutionRow>(
+        'SELECT * FROM executions WHERE id = $1',
+        [input.executionId],
+      );
+      const persisted = afterExec.rows[0];
+      if (
+        !persisted ||
+        persisted.booking_state !== expectedState ||
+        persisted.status !== 'CONFIRMED' ||
+        (input.mode === 'CANONICAL' && classification === 'BOOKED' && !persisted.booked_at)
+      ) {
+        throw new Error(
+          `BOOKING_CONVERGENCE_NOT_PERSISTED(id=${input.executionId}: the convergence did not persist)`,
+        );
+      }
+      const afterProp = await client.query<{ status: string }>(
+        'SELECT status FROM trade_proposals WHERE id = $1',
+        [existing.proposalId],
+      );
+      if (afterProp.rows[0]?.status !== 'EXECUTED') {
+        throw new Error(
+          `BOOKING_CONVERGENCE_NOT_PERSISTED(id=${input.executionId}: the proposal promotion did not persist)`,
+        );
+      }
+
+      fault('commit');
+      await client.query('COMMIT');
+      finished = true;
+      return { kind: 'CONVERGED', classification, proposalPromoted };
     } finally {
       if (!finished) {
         try {

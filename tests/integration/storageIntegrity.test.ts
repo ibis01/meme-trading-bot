@@ -1381,7 +1381,20 @@ describeIf('ReconciliationRunner + PostgresFillBookkeeper (canonical booking)', 
     const rejected = results.filter((r) => r.status === 'rejected');
     expect(fulfilled).toHaveLength(1);
     expect(rejected).toHaveLength(1);
-    expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(BookingEvidenceConflictError);
+    // MB-00B-R5: the loser is refused in ONE of two legitimate shapes,
+    // both enforcing the SAME integrity:
+    //   • claim (a) reached the lock first → claim (b) re-reads the
+    //     committed evidence and gets the TYPED A-02 conflict;
+    //   • claim (b) reached the lock first → its stamp is refused by
+    //     migration 024's mirror trigger (a canonical BOOKED stamp requires
+    //     the AGREEING ledger fill) — the durable boundary refuses the
+    //     contradictory claim before it can ever persist.
+    const loser = (rejected[0] as PromiseRejectedResult).reason;
+    const isTypedConflict = loser instanceof BookingEvidenceConflictError;
+    const isDurableBoundary =
+      !(loser instanceof BookingEvidenceConflictError) &&
+      /agreeing CANONICAL ledger fill/.test(String((loser as Error).message));
+    expect(isTypedConflict || isDurableBoundary).toBe(true);
 
     // The stored evidence is exactly ONE of the two claims — never a mix,
     // never both, never overwritten afterwards.

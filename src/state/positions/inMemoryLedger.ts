@@ -39,6 +39,26 @@ export class InMemoryPositionLedger implements PositionLedger {
   private readonly byMint = new Map<string, Position>();
   private readonly fills: PositionFill[] = [];
 
+  /**
+   * MB-00B-R5 (R5-04): deep state capture for the bookkeeper's failure-safe
+   * rollback — the position map and the COMPLETE fill list are captured
+   * per-entry, so a restore cannot alias a mutated row.
+   */
+  captureRollbackState(): unknown {
+    return {
+      byMint: new Map([...this.byMint].map(([k, v]) => [k, { ...v }])),
+      fills: this.fills.map((f) => ({ ...f })),
+    };
+  }
+
+  restoreRollbackState(state: unknown): void {
+    const s = state as { byMint: Map<string, Position>; fills: PositionFill[] };
+    this.byMint.clear();
+    for (const [k, v] of s.byMint) this.byMint.set(k, { ...v });
+    this.fills.length = 0;
+    this.fills.push(...s.fills.map((f) => ({ ...f })));
+  }
+
   async open(input: OpenPositionInput): Promise<Position> {
     validateQuantity(input.quantity);
     validatePrice(input.priceSol);

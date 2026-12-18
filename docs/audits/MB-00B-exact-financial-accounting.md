@@ -1437,6 +1437,175 @@ weakened (every refusal above ADDS a boundary); no credentials or secrets
 introduced (the diff was scanned for token/key material — zero matches);
 the CI workflow contains no skipped or continue-on-error paths.
 
+## 12-R5 — Targeted Transactional Completion and Final Acceptance
+
+Status: **IMPLEMENTATION COMPLETE — AWAITING INDEPENDENT ACCEPTANCE** (not
+self-certified; the acceptance verdict belongs to the independent re-audit).
+
+The independent review of the migration-024 state identified five remaining
+weaknesses in the RECONCILIATION CONVERGENCE PATH and the daily accounting
+probe — the layers the previous revisions verified only per-operation, not
+per-transaction. This revision closes them with NO new migration: the fix is
+transactional structure in the application layer (one authoritative
+convergence transaction on both backends) plus one probe window. Every
+existing boundary (migrations 001–024, the A-03 authorization gate, the
+canonical bookkeeper's own transaction) is preserved verbatim.
+
+### Findings → root causes → fixes
+
+**R5-01 — financial convergence was NOT atomic (classification and proposal
+promotion in separate operations).**
+Root cause: the runner's convergence branches called
+`markLegacyBooked`/`markBooked` (one transaction) and then promoted the
+proposal with separate store calls (`updateStatus`, `proposals.updateStatus`)
+— a crash between them left a CLASSIFIED execution with an UNPROMOTED
+proposal (and, in the immediate executor path, a converged classification
+with no promotion at all). Fix: a NEW authoritative store operation
+`ExecutionStore.convergeReconciliation(input, promotion?)` — ONE transaction
+(Postgres: BEGIN; `SELECT … FOR UPDATE` on the execution row AND the proposal
+row; quarantine/proposal-state/A-02 validation; the identity-bound
+registry-guarded LEGACY classification UPDATE (byte-identical to
+`markLegacyBooked`, plus the network-confirmation finalization
+`status='CONFIRMED'` in the SAME statement — migration 022's state machine
+validates the NEW row, so classification + CONFIRMED land atomically) or the
+byte-identical markBooked COALESCE update; the GUARDED proposal promotion
+(`UPDATE … WHERE status IN ('APPROVED','SUBMITTED','UNKNOWN','CONFIRMED')`)
+only after the financial convergence is established; affected-row
+verification (execution AND proposal re-read before COMMIT); COMMIT — any
+failure, refusal or fault ROLLS THE WHOLE CONVERGENCE BACK. The in-memory
+backend reproduces the contract with full validation, one synchronous
+event-loop-atomic write section and pre-state snapshot restore (see R5-04's
+capture/restore capability). The runner and the immediate executor path both
+converge ONLY through this operation now (`promoteProposalAfterVerified-
+Convergence` is REMOVED — the promotion is inside the transaction); the
+`faultAt` fault seam (`lock|validate|classification|promotion|verify|commit`)
+proves rollback at every stage on both backends. The
+bookkeeper's fresh booking (its own transaction: positions, ledger fill, PnL,
+evidence, status, promotion) is unchanged — the convergence then VERIFIES the
+persisted completion idempotently (never duplicating accounting, never
+applying a fill twice).
+
+**R5-02 — a refused proposal promotion was reported as RESOLVED.**
+Root cause: `promoteProposalAfterVerifiedConvergence` fell through to
+`result.resolved += 1` when the proposal was missing or in a non-bookable
+state. Fix: the convergence validates the proposal BEFORE any write and
+returns explicit typed refusals (`PROPOSAL_NOT_FOUND`,
+`PROPOSAL_NOT_BOOKABLE(status=…)`, `NO_PROMOTION_TARGET`,
+`NO_LEGACY_LEDGER_WITNESS`, `NO_IDENTITY_BOUND_REGISTERED_LEGACY_EVIDENCE`,
+`BOOKING_EXECUTION_QUARANTINED`); a zero-row promotion is re-read under the
+held row lock — EXECUTED is the idempotent no-op, anything else is a refusal
+that rolls the whole convergence back. The runner counts `resolved` (and
+`booked`) ONLY after a committed `CONVERGED` result; every refusal increments
+`bookingFailures`/`errors` and logs the typed reason, leaving the unresolved
+obligation visible (`countUnresolvedAccounting`, the repair queue and the
+day-completeness probe all still see it).
+
+**R5-03 — uncertain failed-fee timing was scoped to ONE accounting date.**
+Root cause: both day-completeness probes counted `accounting_date_uncertain`
+expenses only on the probed date, while a fee with no chain-verified failure
+time (B-08 submission-date policy) can belong to the recorded day OR the
+adjacent UTC day (submitted just before midnight, landed just after). Fix:
+ONE explicit uncertainty window, consistent with the existing uncertain-SELL
+policy (`countUncertainTiming(yesterday)` — the same one-day look-back): an
+uncertain failed fee recorded on date D is in scope for the probes of D and
+D+1 (window `[X−1, X]` for a probe of X; a fee can never precede its
+submission, so earlier days are never affected). Daily SUMS stay assigned to
+the RECORDED date (never moved); an uncertain fee in the window keeps the day
+UNKNOWN — missing or uncertain fees are never silently treated as zero.
+Implemented in BOTH probes (`PostgresPnlStore.getDayAccountingStatus` SQL
+window, `InMemoryPnlStore.getDayAccountingStatus` journal window) with the
+shared `shiftUtcDate` helper (pure UTC arithmetic, strictly validated).
+Both potentially affected day checks BLOCK NEW EXPOSURE: the midnight-straddle
+probes return UNKNOWN and the entry gate refuses with ACCOUNTING_INCOMPLETE
+(proven through `evaluateRisk` on both backends).
+
+**R5-04 — the in-memory accounting operation was not failure-safe.**
+Root cause: serialization (the R4-06 booking chain) ordered the mutations but
+could not UNDO them — a failure at the PnL, evidence or proposal stage left
+position/PnL/execution/proposal mutations half-applied (the code itself
+documented "memory cannot roll back"). Fix: the `RollbackCapableStore`
+capability (`captureRollbackState()` / `restoreRollbackState()`) implemented
+by ALL four in-memory stores (position ledger incl. the fill list, exact PnL
+store incl. both journals, execution store, proposal store — deep,
+per-entry copies). `InMemoryFillBookkeeper.applyConfirmedFillLocked` captures
+every store before the FIRST mutation and restores ALL of them (plus the
+booked-set marker) on ANY failure — the observable end state after a failure
+is byte-identical to the pre-booking state, matching the Postgres rollback
+semantics. A store that cannot offer the capability is a fail-closed refusal
+(`BOOKING_ROLLBACK_UNSUPPORTED`) BEFORE any mutation. Fault injection at
+EVERY mutation boundary (position-lock, position-mutation, pnl, evidence,
+status) proves the FULL snapshot unchanged for BUY and SELL.
+
+**R5-05 — prior acceptance suites ran only against the pre-024 schema.**
+Fix: the COMPLETE shared storage acceptance contract
+(`defineProposalStoreContract` + `defineExecutionStoreContract`, every
+assertion unchanged) now ALSO runs against a fresh 001→024 scratch database
+(`postgres-001-024` fixtures in
+`tests/integration/mb00bR5TransactionalAcceptance.test.ts`) — the historical
+pinned suites (001→023 scratch DBs) are preserved unchanged. Replay
+verification: THREE consecutive full migration replays over a COMPLETE
+financial snapshot (executions, position_fills, positions, daily_pnl,
+failed_transaction_expenses, trade_proposals, the legacy-fill registry,
+migration markers) seeded THROUGH THE REAL STORES (booked BUY, booked SELL
+with daily PnL, a CONFIRMED-unbooked repair row, a verified failed-fee
+expense) — each replay compared byte-for-byte against the pre-replay
+snapshot, and every one of the NINE `mb00a_migration_ledger` markers exactly
+one row after each replay. The repair queue survives the replays unchanged.
+
+### Concurrency verification (real PostgreSQL 16.4)
+
+Five concurrent IDENTICAL convergences serialize — exactly one stamp write
+and one promotion, the rest ALREADY_BOOKED, one fill, one proposal EXECUTED.
+Concurrent CONTRADICTORY convergences — exactly one stamp commits and the
+loser is ALWAYS refused, in one of two legitimate shapes: the typed A-02
+conflict (when the agreeing claim committed first) or migration 024's mirror
+trigger refusal (when the contradictory claim went first — the durable
+boundary enforces the fill agreement directly); the persisted stamp agrees
+with the ledger fill in EVERY case (the contradictory claim can never
+persist). Two concurrent reconciliation passes never double-book (one fill,
+one stamp, one promotion, no day-PnL row for a BUY). The pre-existing
+storageIntegrity concurrent-markBooked race test had a latent ordering
+assumption (it assumed the typed conflict for BOTH lock orders); its loser
+assertion now accepts both refusal shapes with the reasoning documented —
+the intent (exactly one winner, the loser refused, exactly one claim owns
+the row) is unchanged and the durable outcome is stronger than assumed.
+
+### Regression verification (FINAL counts — supersede all earlier counts)
+
+- typecheck + ESLint clean; unit **102 suites / 864 tests** green (new:
+  `mb00bR5Regression` 8 — the failing-first regressions for R5-01/02/03/04;
+  `mb00bR5ConvergenceAtomicity` 16 — the store-level convergence contract
+  with fault stages, typed refusals and rollback on the in-memory backend).
+- Integration **9 suites / 327 tests** green on real PostgreSQL 16.4 + Redis
+  8.0.2, THREE consecutive full runs (run 1 on a FRESH database, runs 2–3 on
+  the reused database): storageIntegrity 59, mb00bExactAccounting 32,
+  mb00bR2Acceptance 33, mb00bR3AcceptanceBlockers 52,
+  mb00bR3FinalIdentityIntegrity 50, mb00bR3GrandfatheredImmutability 19,
+  mb00bR4FinancialIntegrity 36, e2e 2, **mb00bR5TransactionalAcceptance 44
+  (new: fault-injected atomic convergence on both convergence modes incl.
+  the registered-LEGACY path through the real migration sequence, typed
+  refusals, runner counters, the uncertainty-window probes with controls,
+  the shared acceptance contracts on 001→024, three snapshot-compared
+  full replays, and the concurrency matrix)**.
+- Historical upgrade paths: the R2/R3/R4 upgrade suites (grandfathered and
+  legacy rows preserved verbatim) plus the R5 registered-legacy migration
+  sequence (001→016 → seed → 017→024 — the only way registered legacy fills
+  can exist) all green.
+- No credentials or secrets introduced; migrations 001–024 untouched (no new
+  migration was needed — the closure is transactional structure).
+
+### Boundary compliance
+
+PR #2 remains OPEN and UNMERGED; MB-00C has not started; production
+automatic reconciliation remains prohibited (the A-03 boundary untouched —
+the runner still refuses booking without the explicit non-production flag
+and stays unscheduled); live trading remains unauthorized; migrations
+001–024 are UNCHANGED; no financial protections were weakened (the
+convergence transaction ADDS a boundary — classification and promotion are
+now atomic; the probe window ADDS a boundary — uncertain fees can no longer
+conceal on the adjacent day); no credentials or secrets introduced; the CI
+workflow contains no skipped or continue-on-error paths.
+
 ## 13. Four-line conclusion
 
 ```text

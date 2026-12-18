@@ -1096,6 +1096,29 @@ function signedSolDisplayText(v: bigint): string {
 // ── In-memory (paper mode / unit tests) ─────────────────────────────────
 
 /**
+ * MB-00B-R5 (R5-04): the rollback capability the failure-safe in-memory
+ * accounting operation requires from EVERY store it mutates. The in-memory
+ * backend has no cross-store transaction: the bookkeeper therefore captures
+ * a deep pre-state snapshot of each store before the first mutation and
+ * restores ALL of them verbatim when any later mutation stage fails — the
+ * observable end state after a failure is byte-identical to the pre-booking
+ * state, matching the Postgres transaction's rollback semantics.
+ */
+export interface RollbackCapableStore {
+  captureRollbackState(): unknown;
+  restoreRollbackState(state: unknown): void;
+}
+
+function toRollbackCapable(s: unknown): RollbackCapableStore | null {
+  const c = s as Partial<RollbackCapableStore> | null;
+  return c &&
+    typeof c.captureRollbackState === 'function' &&
+    typeof c.restoreRollbackState === 'function'
+    ? (s as RollbackCapableStore)
+    : null;
+}
+
+/**
  * In-memory canonical bookkeeper — SAME identity binding, SAME conflict
  * rules, SAME rounding policies and SAME fee attribution as the Postgres
  * bookkeeper (contract parity, proven by the shared test suites). Memory
@@ -1400,80 +1423,111 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
       throw new Error(`BOOKING_INVALID_PROPOSAL_STATE(status=${proposal.status})`);
     }
 
-    // ── Stage 3+4: exact position mutation (validation inside) ──
-    throwIfFault('position-lock');
-    throwIfFault('position-mutation');
-    const consideration = lamports(input.considerationLamports);
-    const fee = lamports(input.feeLamports);
-    const exactInput = {
-      tokenMint: input.tokenMint,
-      tradeRequestId: input.tradeRequestId,
-      quantityRaw: input.tokenQuantityRaw,
-      considerationLamports: input.considerationLamports,
-      feeLamports: input.feeLamports,
-      rentLamports: input.rentLamports,
-      walletDeltaLamports: input.walletDeltaLamports,
-      otherAttributedNetFlowLamports: input.otherAttributedNetFlowLamports,
-      tokenDeltaRaw: input.tokenDeltaRaw,
-      tokenDecimals: input.tokenDecimals,
-      signature: input.txSignature ?? '',
-      executedAt: input.executedAt,
-      // MB-00B-R4 (R4-01): the AUTHORITATIVE accounting date — the same
-      // verified-time-or-submission-time policy the Postgres bookkeeper and
-      // the daily-PnL booking use — passed through so the ledger fill's
-      // accounting_date matches every other consumer of the same event
-      // (backend parity; previously the in-memory fill derived the date
-      // from the submission time alone).
-      accountingDate,
-    };
-    let allocated: string | null = null;
-    let netProceeds: string | null = null;
-    let grossRealizedPnl: string | null = null;
-    let realized: string | null = null;
-    if (input.side === 'BUY') {
-      await this.positions.openExact(exactInput);
-    } else {
-      const close = await this.positions.closeExact(exactInput);
-      allocated = close.allocatedCostBasisLamports;
-      netProceeds = close.netProceedsLamports;
-      grossRealizedPnl = close.grossRealizedPnlLamports;
-      realized = close.realizedPnlLamports;
+    // ── MB-00B-R5 (R5-04): FAILURE-SAFE ACCOUNTING. Serialization alone
+    // cannot undo a partial mutation sequence: from here on the operation
+    // captures a deep pre-state snapshot of EVERY store it is about to
+    // mutate, applies the mutation stages, and on ANY failure (a fault
+    // injection, a refused promotion, a store error) restores ALL stores to
+    // their exact pre-booking state — the Postgres transaction's rollback
+    // semantics, reproduced in memory. A store that cannot offer the
+    // capability is a fail-closed refusal BEFORE any mutation.
+    const rollbackStores = [
+      this.positions,
+      this.pnl,
+      this.executions,
+      this.proposals,
+    ].map((s) => toRollbackCapable(s));
+    if (rollbackStores.some((s) => s === null)) {
+      throw new Error(
+        'BOOKING_ROLLBACK_UNSUPPORTED — the in-memory accounting operation requires rollback-capable stores (failure-safe accounting, MB-00B-R5): refusing to book with a partial-mutation risk',
+      );
     }
-
-    // ── Stage 6: realized-PnL day update (SELL only) ──
-    throwIfFault('pnl');
-    if (input.side === 'SELL') {
-      // MB-00B-R1 (B-01): gross proceeds, gross realized PnL (SIGNED) and
-      // net realized PnL (SIGNED) are separate quantities.
-      await this.pnl.bookExact({
+    const snapshots = rollbackStores.map((s) => s!.captureRollbackState());
+    const hadBooked = this.booked.has(input.executionId);
+    try {
+      // ── Stage 3+4: exact position mutation (validation inside) ──
+      throwIfFault('position-lock');
+      throwIfFault('position-mutation');
+      const consideration = lamports(input.considerationLamports);
+      const fee = lamports(input.feeLamports);
+      const exactInput = {
+        tokenMint: input.tokenMint,
+        tradeRequestId: input.tradeRequestId,
+        quantityRaw: input.tokenQuantityRaw,
+        considerationLamports: input.considerationLamports,
+        feeLamports: input.feeLamports,
+        rentLamports: input.rentLamports,
+        walletDeltaLamports: input.walletDeltaLamports,
+        otherAttributedNetFlowLamports: input.otherAttributedNetFlowLamports,
+        tokenDeltaRaw: input.tokenDeltaRaw,
+        tokenDecimals: input.tokenDecimals,
+        signature: input.txSignature ?? '',
+        executedAt: input.executedAt,
+        // MB-00B-R4 (R4-01): the AUTHORITATIVE accounting date — the same
+        // verified-time-or-submission-time policy the Postgres bookkeeper and
+        // the daily-PnL booking use — passed through so the ledger fill's
+        // accounting_date matches every other consumer of the same event
+        // (backend parity; previously the in-memory fill derived the date
+        // from the submission time alone).
         accountingDate,
-        grossProceedsLamports: consideration,
-        grossRealizedPnlLamports: BigInt(grossRealizedPnl!),
-        feesLamports: fee,
-        netRealizedLamports: BigInt(realized!), // SIGNED — losses are negative
-      });
-    }
-    void allocated;
-    void netProceeds;
+      };
+      let allocated: string | null = null;
+      let netProceeds: string | null = null;
+      let grossRealizedPnl: string | null = null;
+      let realized: string | null = null;
+      if (input.side === 'BUY') {
+        await this.positions.openExact(exactInput);
+      } else {
+        const close = await this.positions.closeExact(exactInput);
+        allocated = close.allocatedCostBasisLamports;
+        netProceeds = close.netProceedsLamports;
+        grossRealizedPnl = close.grossRealizedPnlLamports;
+        realized = close.realizedPnlLamports;
+      }
 
-    // ── Stage 7: booking evidence persistence ──
-    throwIfFault('evidence');
-    await this.executions.markBooked(input.executionId, evidence, Date.now());
+      // ── Stage 6: realized-PnL day update (SELL only) ──
+      throwIfFault('pnl');
+      if (input.side === 'SELL') {
+        // MB-00B-R1 (B-01): gross proceeds, gross realized PnL (SIGNED) and
+        // net realized PnL (SIGNED) are separate quantities.
+        await this.pnl.bookExact({
+          accountingDate,
+          grossProceedsLamports: consideration,
+          grossRealizedPnlLamports: BigInt(grossRealizedPnl!),
+          feesLamports: fee,
+          netRealizedLamports: BigInt(realized!), // SIGNED — losses are negative
+        });
+      }
+      void allocated;
+      void netProceeds;
 
-    this.booked.add(input.executionId);
-    // ── Stage 8: proposal EXECUTED — MB-00B-R2 (B-15): the final accounting
-    // status is part of the same ordered mutation sequence as the financial
-    // mutation (event-loop atomic in memory; one transaction in Postgres).
-    // Guarded: only bookable proposal states promote. A fault here mirrors
-    // the Postgres crash window (memory cannot roll back — the repair queue
-    // and the missing EXECUTED status surface the inconsistency).
-    throwIfFault('status');
-    const promoted = ['APPROVED', 'SUBMITTED', 'UNKNOWN', 'CONFIRMED'].includes(proposal.status);
-    if (!promoted) {
-      throw new Error(`BOOKING_INVALID_PROPOSAL_STATE(status=${proposal.status})`);
+      // ── Stage 7: booking evidence persistence ──
+      throwIfFault('evidence');
+      await this.executions.markBooked(input.executionId, evidence, Date.now());
+
+      this.booked.add(input.executionId);
+      // ── Stage 8: proposal EXECUTED — MB-00B-R2 (B-15): the final accounting
+      // status is part of the same failure-safe mutation sequence as the
+      // financial mutation (one atomic rollback envelope in memory; one
+      // transaction in Postgres). Guarded: only bookable proposal states
+      // promote. A fault here now ROLLS EVERYTHING BACK instead of surfacing
+      // the inconsistency (the historical memory gap).
+      throwIfFault('status');
+      const promoted = ['APPROVED', 'SUBMITTED', 'UNKNOWN', 'CONFIRMED'].includes(proposal.status);
+      if (!promoted) {
+        throw new Error(`BOOKING_INVALID_PROPOSAL_STATE(status=${proposal.status})`);
+      }
+      await this.proposals.updateStatus(input.proposalId, 'EXECUTED');
+      return { alreadyBooked: false };
+    } catch (err) {
+      // R5-04: the whole accounting operation is one atomic unit — restore
+      // every store (reverse order for symmetry) and the booked-set marker.
+      for (let i = rollbackStores.length - 1; i >= 0; i -= 1) {
+        rollbackStores[i]!.restoreRollbackState(snapshots[i]);
+      }
+      if (!hadBooked) this.booked.delete(input.executionId);
+      throw err;
     }
-    await this.proposals.updateStatus(input.proposalId, 'EXECUTED');
-    return { alreadyBooked: false };
   }
 
   async listPendingBookings(limit: number): Promise<Array<{ executionId: string }>> {

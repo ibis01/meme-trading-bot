@@ -1,5 +1,5 @@
-import { ExecutionStore, StoredExecution, FailedTxExpenseStore, assertFailedExecutionBinding, buildFailedTxExpenseRecord } from '../state/executions';
-import { ProposalStore } from '../state/proposals';
+import { ExecutionStore, StoredExecution, FailedTxExpenseStore, assertFailedExecutionBinding, buildFailedTxExpenseRecord, ReconciliationConvergenceInput } from '../state/executions';
+import { ProposalStore, synchronousProposalPromotion } from '../state/proposals';
 import { Reconciler } from './reconciliation';
 import { FillBookkeeper, FillBookingInput, buildExecutionEvidence } from './fillBookkeeper';
 import { logger } from '../utils/logger';
@@ -263,160 +263,105 @@ export class ReconciliationRunner {
 
       const applied = await this.bookkeeper.applyConfirmedFill(booking);
 
+      // ── MB-00B-R5 (R5-01): THE ONE AUTHORITATIVE CONVERGENCE TRANSACTION.
+      // Every convergence path below goes through executions.converge-
+      // Reconciliation(): ONE transaction (or one event-loop-atomic block in
+      // memory) that locks and validates the execution AND the proposal rows
+      // plus the relevant ledger evidence, applies or verifies the booking
+      // classification, promotes the proposal ONLY after the financial
+      // convergence is established, verifies the affected rows, and commits.
+      // Any refusal or failure ROLLS THE WHOLE CONVERGENCE BACK — the
+      // historical crash window (a classified execution with an unpromoted
+      // proposal) is closed, and R5-02 holds: a refused promotion is NEVER
+      // reported resolved; success is counted only after committed
+      // convergence.
+      let convergenceInput: ReconciliationConvergenceInput;
+      let freshBooking = false;
       if (applied.alreadyBooked) {
-        // ── MB-00B-R4 (R4-03): CONVERGENCE BEFORE ANY FINALIZATION.
-        // The convergence result is verified BEFORE the proposal is
-        // promoted to EXECUTED and BEFORE any resolved/booked counter is
-        // incremented — a zero-row write can never again be reported as a
-        // successful financial resolution.
-        //
-        //   LEDGER + LEGACY provenance → markLegacyBooked: the typed
-        //     convergence verifies the classification durably (rowCount +
-        //     persisted post-state re-read).
+        //   LEDGER + LEGACY provenance → converge the legacy classification.
         //   LEDGER + CANONICAL provenance → CANONICAL LEDGER RECOVERY: the
         //     pre-existing fill is the canonical bookkeeper's own evidence
         //     (position and accounting mutations already committed) with an
-        //     incomplete execution stamp — converge the CANONICAL stamp
-        //     through markBooked; the fill is NEVER mis-classified
-        //     BOOKED_LEGACY.
+        //     incomplete execution stamp — converge the CANONICAL stamp; the
+        //     fill is NEVER mis-classified BOOKED_LEGACY.
         //   LEDGER + NULL provenance → unresolved: the fill's provenance
         //     cannot be established — an explicit UNRESOLVED, never a
         //     guessed classification (the repair queue keeps the row).
         //   CANONICAL → the canonical booking service already owns the
-        //     completion; markBooked mirrors/converges the stamp with
-        //     COALESCE semantics and the result is verified.
+        //     completion; the convergence verifies the persisted stamp.
         if (applied.evidence === 'LEDGER') {
           if (applied.ledgerProvenance === 'LEGACY') {
-            const convergence = await this.executions.markLegacyBooked(exec.id);
-            if (convergence.kind !== 'LEGACY_VERIFIED') {
-              result.bookingFailures += 1;
-              result.errors += 1;
-              logger.error(
-                {
-                  event: 'RECONCILE_LEGACY_CONVERGENCE_REFUSED',
-                  tradeRequestId: exec.tradeRequestId,
-                  convergence,
-                },
-                'Legacy convergence did not verify — proposal NOT promoted, no resolution counted, the obligation stays visible',
-              );
-              return;
-            }
-            // Financial completion proven. Promote the proposal NOW (never
-            // before) and count the resolution (never before durable
-            // success).
-            await this.promoteProposalAfterVerifiedConvergence(exec, result);
-            logger.info(
-              { event: 'RECONCILE_BOOKING_IDEMPOTENT_SKIP', tradeRequestId: exec.tradeRequestId, evidence: applied.evidence, convergence: convergence.kind },
-              'Fill already booked (legacy ledger convergence verified) — idempotent re-run, nothing double-counted',
+            convergenceInput = { mode: 'LEGACY', executionId: exec.id };
+          } else if (applied.ledgerProvenance === 'CANONICAL') {
+            convergenceInput = { mode: 'CANONICAL', executionId: exec.id, evidence, bookedAt: Date.now() };
+          } else {
+            // NULL provenance: the fill's provenance cannot be established —
+            // fail closed into the repair queue (never guessed).
+            result.bookingFailures += 1;
+            result.errors += 1;
+            logger.error(
+              {
+                event: 'RECONCILE_LEDGER_PROVENANCE_UNKNOWN',
+                tradeRequestId: exec.tradeRequestId,
+              },
+              'Ledger evidence provenance cannot be established — no classification, no promotion, the obligation stays visible',
             );
             return;
           }
-          if (applied.ledgerProvenance === 'CANONICAL') {
-            // CANONICAL LEDGER RECOVERY (R4-03 special case): the fill is
-            // canonical bookkeeper evidence — require the financial
-            // mutations it documents (its full derived amounts were
-            // field-compared in stage 2) and converge the canonical stamp.
-            const convergence = await this.executions.markBooked(exec.id, evidence, Date.now());
-            if (convergence.kind !== 'BOOKED' && convergence.kind !== 'ALREADY_BOOKED') {
-              result.bookingFailures += 1;
-              result.errors += 1;
-              logger.error(
-                {
-                  event: 'RECONCILE_CANONICAL_RECOVERY_REFUSED',
-                  tradeRequestId: exec.tradeRequestId,
-                  convergence,
-                },
-                'Canonical ledger recovery did not verify — proposal NOT promoted, the unresolved state is retained',
-              );
-              return;
-            }
-            await this.promoteProposalAfterVerifiedConvergence(exec, result);
-            logger.info(
-              { event: 'RECONCILE_CANONICAL_LEDGER_RECOVERY', tradeRequestId: exec.tradeRequestId, convergence: convergence.kind },
-              'Canonical ledger evidence recovered into the canonical booking stamp — nothing double-applied',
-            );
-            return;
-          }
-          // NULL provenance: the fill's provenance cannot be established —
-          // fail closed into the repair queue (never guessed).
-          result.bookingFailures += 1;
-          result.errors += 1;
-          logger.error(
-            {
-              event: 'RECONCILE_LEDGER_PROVENANCE_UNKNOWN',
-              tradeRequestId: exec.tradeRequestId,
-            },
-            'Ledger evidence provenance cannot be established — no classification, no promotion, the obligation stays visible',
-          );
-          return;
+        } else {
+          convergenceInput = { mode: 'CANONICAL', executionId: exec.id, evidence, bookedAt: Date.now() };
         }
-        // CANONICAL verdict: the canonical booking service already owns the
-        // completion. The markBooked mirror converges the stamp (COALESCE —
-        // byte-identical replays) and its typed result is verified before
-        // any finalization.
-        const convergence = await this.executions.markBooked(exec.id, evidence, Date.now());
-        if (convergence.kind !== 'BOOKED' && convergence.kind !== 'ALREADY_BOOKED') {
-          result.bookingFailures += 1;
-          result.errors += 1;
-          logger.error(
-            {
-              event: 'RECONCILE_CANONICAL_CONVERGENCE_REFUSED',
-              tradeRequestId: exec.tradeRequestId,
-              convergence,
-            },
-            'Canonical booking stamp did not verify — proposal NOT promoted, no resolution counted',
-          );
-          return;
-        }
-        await this.promoteProposalAfterVerifiedConvergence(exec, result);
-        logger.info(
-          { event: 'RECONCILE_BOOKING_IDEMPOTENT_SKIP', tradeRequestId: exec.tradeRequestId, evidence: applied.evidence, convergence: convergence.kind },
-          'Fill already booked (canonical booking verified) — idempotent re-run, nothing double-counted',
-        );
-        return;
+      } else {
+        // Fresh booking: the canonical bookkeeper owns the whole FINANCIAL
+        // completion inside ITS transaction (positions, ledger fill, PnL,
+        // execution evidence + booked_at + uncertainty, proposal EXECUTED —
+        // Postgres). The convergence below is the authoritative completion
+        // verification: it re-verifies the persisted state and closes any
+        // residual finalization atomically with the promotion — never
+        // duplicating the accounting or applying the fill twice.
+        freshBooking = true;
+        convergenceInput = { mode: 'CANONICAL', executionId: exec.id, evidence, bookedAt: Date.now() };
       }
 
-      // Fresh booking: the canonical bookkeeper owns the whole financial
-      // completion inside ITS transaction (positions, ledger fill, PnL,
-      // execution evidence + booked_at + uncertainty, proposal EXECUTED —
-      // Postgres). The mirror markBooked is byte-identical (COALESCE); its
-      // typed result is verified BEFORE the runner's own status finalization
-      // and counters — the runner never independently finalizes financial
-      // state outside the verified convergence.
-      const convergence = await this.executions.markBooked(exec.id, evidence, Date.now());
-      if (convergence.kind !== 'BOOKED' && convergence.kind !== 'ALREADY_BOOKED') {
+      const convergence = await this.executions.convergeReconciliation(
+        convergenceInput,
+        synchronousProposalPromotion(this.proposals),
+      );
+      if (convergence.kind !== 'CONVERGED') {
+        // MB-00B-R5 (R5-02): an explicit typed refusal — the proposal was
+        // NOT promoted (missing proposal, non-bookable state, unauthorized
+        // classification, quarantine). NOTHING is counted as resolved or
+        // booked: the unresolved obligation stays visible and the
+        // diagnostics carry the typed reason.
         result.bookingFailures += 1;
         result.errors += 1;
         logger.error(
           {
-            event: 'RECONCILE_BOOKING_CONVERGENCE_REFUSED',
+            event: 'RECONCILE_CONVERGENCE_REFUSED',
             tradeRequestId: exec.tradeRequestId,
             convergence,
           },
-          'Fresh booking did not verify — proposal NOT promoted, no resolution counted, the obligation stays visible',
+          'Reconciliation convergence refused — proposal NOT promoted, no resolution counted, the obligation stays visible',
         );
         return;
       }
-      // Store-level status finalization — the network confirmation status is
-      // durably CONFIRMED (a rejected convergence above keeps the row in the
-      // repair queue while unresolved accounting stays visible).
-      await this.executions.updateStatus(exec.id, 'CONFIRMED', r.error);
-      // The proposal promotion: only AFTER the verified convergence. The
-      // Postgres bookkeeper promoted inside its transaction (updateStatus is
-      // then an idempotent re-assert); the in-memory bookkeeper relies on
-      // this promotion — either way it never precedes proven completion.
-      await this.promoteProposalAfterVerifiedConvergence(exec, result);
-      result.booked += 1;
+      // Committed convergence — the ONLY place these counters are
+      // incremented for a booking (R5-02: never before durable success).
+      if (freshBooking) result.booked += 1;
+      result.resolved += 1;
       logger.info(
         {
-          event: 'RECONCILE_BOOKED',
+          event: freshBooking ? 'RECONCILE_BOOKED' : 'RECONCILE_BOOKING_IDEMPOTENT_SKIP',
           tradeRequestId: exec.tradeRequestId,
           signature: exec.txSignature,
           side: booking.side,
           considerationLamports: booking.considerationLamports,
           tokenQuantityRaw: booking.tokenQuantityRaw,
+          convergence: convergence.classification,
         },
-        'Reconciled execution booked into positions/PnL via canonical bookkeeper (convergence verified)',
+        freshBooking
+          ? 'Reconciled execution booked into positions/PnL via canonical bookkeeper (convergence committed)'
+          : 'Fill already booked (convergence committed, nothing double-counted)',
       );
     } catch (err) {
       if (String(err instanceof Error ? err.message : err).startsWith('BOOKING_')) {
@@ -434,45 +379,6 @@ export class ReconciliationRunner {
         'Reconciliation threw',
       );
     }
-  }
-
-  /**
-   * MB-00B-R4 (R4-03): the ONLY proposal-promotion path in the delayed
-   * reconciliation flow — called exclusively AFTER the booking convergence
-   * has been VERIFIED (BOOKED / ALREADY_BOOKED / LEGACY_VERIFIED). The
-   * promotion is guarded (only bookable states promote) and the resolved
-   * counter is incremented only here — never before durable financial
-   * success.
-   */
-  private async promoteProposalAfterVerifiedConvergence(
-    exec: StoredExecution,
-    result: RunnerResult,
-  ): Promise<void> {
-    const proposal = await this.proposals.getById(exec.proposalId);
-    if (!proposal) {
-      logger.error(
-        { event: 'RECONCILE_PROPOSAL_PROMOTION_REFUSED', tradeRequestId: exec.tradeRequestId, proposalId: exec.proposalId },
-        'Financial convergence verified but the proposal does not exist — inspect manually',
-      );
-      result.resolved += 1;
-      return;
-    }
-    // MB-00B-R2 (B-15) guarded promotion — only bookable states promote; a
-    // REJECTED/PENDING proposal is never flipped to EXECUTED by the runner.
-    if (['APPROVED', 'SUBMITTED', 'UNKNOWN', 'CONFIRMED'].includes(proposal.status)) {
-      await this.proposals.updateStatus(exec.proposalId, 'EXECUTED');
-    } else if (proposal.status !== 'EXECUTED') {
-      logger.error(
-        {
-          event: 'RECONCILE_PROPOSAL_PROMOTION_REFUSED',
-          tradeRequestId: exec.tradeRequestId,
-          proposalId: exec.proposalId,
-          proposalState: proposal.status,
-        },
-        'Financial convergence verified but the proposal is in a non-bookable state — inspect manually',
-      );
-    }
-    result.resolved += 1;
   }
 
   /**
