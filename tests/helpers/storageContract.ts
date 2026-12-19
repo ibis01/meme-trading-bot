@@ -74,6 +74,38 @@ export interface ExecutionStoreFixture {
    * plumbing so the SAME assertions run on every backend.
    */
   ensureProposalRef?: (proposalId: string, tradeRequestId: string) => Promise<void>;
+  /**
+   * MB-00B-R3 (migration 022): BOOKED_LEGACY is reserved for the accepted
+   * classification paths — a LEGACY-provenance ledger fill for the
+   * execution's trade request is the database-observable authorization
+   * token. Tests that exercise the markLegacyBooked contract seed this
+   * precondition through the backend-specific hook (the durable PostgreSQL
+   * boundary refuses the classification without it; the in-memory backend
+   * consults its injected legacy-ledger witness). The contract assertions
+   * themselves are unchanged.
+   */
+  seedLegacyLedgerEvidence?: (tradeRequestId: string, signature: string | null) => Promise<void>;
+  /**
+   * MB-00B-R4 (migration 024): whether the backend can construct LEGACY
+   * ledger evidence AT ALL. The durable boundary CLOSES the historical
+   * LEGACY class — new position_fills rows are CANONICAL-only and the
+   * one-time registry attestation cannot grow — so a postgres fixture
+   * CANNOT seed legacy evidence through any legitimate write; the legacy
+   * POSITIVE-classification contract is exercised against a real migration
+   * sequence in tests/integration/mb00bR4FinancialIntegrity.test.ts (the
+   * upgrade scratch database). The refusal tests still run on both
+   * backends (an unauthorized classification writes nothing).
+   */
+  legacyEvidenceSupported?: boolean;
+  /**
+   * MB-00B-R4 (migration 024): materialize the CANONICAL ledger fill that
+   * agrees with the booking evidence — the fill/execution agreement the
+   * durable boundary requires for the INITIAL canonical booking stamp.
+   * Backends with a database-level agreement trigger (postgres) implement
+   * this so the store-contract tests exercise the REAL booking shape; the
+   * in-memory backend has no database trigger and leaves it undefined.
+   */
+  seedCanonicalLedgerFill?: (e: StoredExecution, evidence: ExecutionFillEvidence) => Promise<void>;
   dispose?: () => Promise<void>;
 }
 
@@ -242,11 +274,27 @@ export function defineProposalStoreContract(
   });
 }
 
+/**
+ * MB-00B-R2 (B-13): a canonical booking carries EVERY authoritative field —
+ * the store contract (and migration 019's database boundary) refuses partial
+ * canonical evidence, so the fixture mirrors exactly what the canonical
+ * bookkeeper writes (buildExecutionEvidence): BUY of 0.05 SOL trade
+ * consideration for 100 tokens (6 decimals → 100000000 base units), zero
+ * fee/rent, signed wallet delta.
+ */
 export const BOOKED_BUY_EVIDENCE: ExecutionFillEvidence = {
   filledAmountSol: '0.05',
   filledTokenAmount: '100',
   filledTokenAmountRaw: '100000000',
   fillSide: 'BUY',
+  filledLamports: '50000000',
+  feeLamports: '0',
+  tokenDecimals: 6,
+  considerationLamports: '50000000',
+  rentLamports: '0',
+  walletDeltaLamports: '-50000000',
+  otherFlowLamports: '0',
+  tokenDeltaRaw: '100000000',
 };
 
 export function defineExecutionStoreContract(
@@ -320,12 +368,22 @@ export function defineExecutionStoreContract(
       await saveExec(e);
       expect(await fixture.store.listPendingBookings(10)).toHaveLength(1);
 
+      // MB-00B-R4 (migration 024): the initial canonical booking stamp
+      // requires its agreeing CANONICAL ledger fill — the REAL booking shape.
+      await fixture.seedCanonicalLedgerFill?.(e, BOOKED_BUY_EVIDENCE);
       await fixture.store.markBooked(e.id, BOOKED_BUY_EVIDENCE, Date.now());
       const pending = await fixture.store.listPendingBookings(10);
       expect(pending).toHaveLength(0); // verified booked → never re-booked
     });
 
     it('excludes classified rows (BOOKED_LEGACY, UNKNOWN quarantine) from the repair queue', async () => {
+      // MB-00B-R4 (migration 024): the durable LEGACY class is CLOSED — a
+      // postgres fixture cannot construct legacy evidence through any
+      // legitimate write, so the classification-positive variant of this
+      // contract runs only where legacy evidence is constructible; the
+      // durable positive path is exercised against a real migration
+      // sequence in the R4 suite (upgrade scratch database).
+      if (fixture.legacyEvidenceSupported === false) return;
       const legacy = exec({ status: 'CONFIRMED' });
       // UNKNOWN is the quarantine classification migration 016 stamps onto
       // unverifiable historical rows; stores must surface it only through
@@ -334,6 +392,9 @@ export function defineExecutionStoreContract(
       await saveExec(legacy);
       await saveExec(unknown);
 
+      // MB-00B-R3 (migration 022): the classification is authorized by its
+      // LEGACY ledger evidence — the fixture models the real precondition.
+      await fixture.seedLegacyLedgerEvidence?.(legacy.tradeRequestId, legacy.txSignature ?? null);
       await fixture.store.markLegacyBooked(legacy.id);
       const quarantined = await fixture.store.listBookingQuarantine(10);
       expect(quarantined.map((x) => x.id)).toContain(unknown.id);
@@ -349,6 +410,8 @@ export function defineExecutionStoreContract(
       const e = exec({ status: 'CONFIRMED' });
       await saveExec(e);
       const bookedAt = Date.now();
+      // MB-00B-R4 (migration 024): the canonical stamp requires its fill.
+      await fixture.seedCanonicalLedgerFill?.(e, BOOKED_BUY_EVIDENCE);
       await fixture.store.markBooked(e.id, BOOKED_BUY_EVIDENCE, bookedAt);
 
       const loaded = (await fixture.store.getById(e.id))!;
@@ -363,17 +426,22 @@ export function defineExecutionStoreContract(
       const e = exec({ status: 'CONFIRMED' });
       await saveExec(e);
       const bookedAt = Date.now() - 5_000;
+      // MB-00B-R4 (migration 024): the canonical stamp requires its fill.
+      await fixture.seedCanonicalLedgerFill?.(e, BOOKED_BUY_EVIDENCE);
       await fixture.store.markBooked(e.id, BOOKED_BUY_EVIDENCE, bookedAt);
       const afterFirst = (await fixture.store.getById(e.id))!;
 
       // The SAME replay (same evidence, same claim) must resolve without
       // error and must not move any recorded value.
+      // MB-00B-R4 (R4-03): the typed convergence — an identical replay is
+      // explicitly ALREADY_BOOKED (persisted state verified), never a
+      // silent void.
       await expect(
         fixture.store.markBooked(e.id, BOOKED_BUY_EVIDENCE, bookedAt),
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({ kind: 'ALREADY_BOOKED' });
       await expect(
         fixture.store.markBooked(e.id, BOOKED_BUY_EVIDENCE, Date.now()),
-      ).resolves.toBeUndefined(); // fresh wall-clock claim ≠ contradiction
+      ).resolves.toEqual({ kind: 'ALREADY_BOOKED' }); // fresh wall-clock claim ≠ contradiction
 
       const afterReplay = (await fixture.store.getById(e.id))!;
       expect(afterReplay.fillEvidence).toEqual(BOOKED_BUY_EVIDENCE);
@@ -385,6 +453,8 @@ export function defineExecutionStoreContract(
       const e = exec({ status: 'CONFIRMED' });
       await saveExec(e);
       const first = Date.now() - 5_000;
+      // MB-00B-R4 (migration 024): the canonical stamp requires its fill.
+      await fixture.seedCanonicalLedgerFill?.(e, BOOKED_BUY_EVIDENCE);
       await fixture.store.markBooked(e.id, BOOKED_BUY_EVIDENCE, first);
 
       // A DIFFERENT fill claims the same execution: different SOL amount,
@@ -425,6 +495,8 @@ export function defineExecutionStoreContract(
     it('markBooked: absence of a raw quantity in the replay is NOT a contradiction (A-02)', async () => {
       const e = exec({ status: 'CONFIRMED' });
       await saveExec(e);
+      // MB-00B-R4 (migration 024): the canonical stamp requires its fill.
+      await fixture.seedCanonicalLedgerFill?.(e, BOOKED_BUY_EVIDENCE);
       await fixture.store.markBooked(e.id, BOOKED_BUY_EVIDENCE, Date.now());
 
       // A replay that derives less information (no raw quantity) contradicts
@@ -439,7 +511,7 @@ export function defineExecutionStoreContract(
           },
           Date.now(),
         ),
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({ kind: 'ALREADY_BOOKED' }); // less information, not a contradiction
 
       const loaded = (await fixture.store.getById(e.id))!;
       expect(loaded.fillEvidence).toEqual(BOOKED_BUY_EVIDENCE); // raw kept verbatim
@@ -449,19 +521,72 @@ export function defineExecutionStoreContract(
       // A well-formed id that does not exist (the Postgres id column is UUID,
       // so the id must at least be castable — the contract under test is the
       // missing-row no-op, not identifier validation).
+      // MB-00B-R4 (R4-03): a missing target is an explicit UNRESOLVED —
+      // never a false success.
       await expect(
         fixture.store.markBooked(randomUUID(), BOOKED_BUY_EVIDENCE, Date.now()),
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({ kind: 'UNRESOLVED', reason: 'EXECUTION_NOT_FOUND' });
     });
 
     it('markLegacyBooked classifies WITHOUT fabricating a booking timestamp', async () => {
+      // MB-00B-R4 (migration 024): durable positive classification requires
+      // a REGISTERED legacy fill — constructible only through the real
+      // migration sequence (the R4 upgrade suite). See the note above.
+      if (fixture.legacyEvidenceSupported === false) return;
       const e = exec({ status: 'CONFIRMED' });
       await saveExec(e);
+      // MB-00B-R3 (migration 022): the classification is authorized by its
+      // LEGACY ledger evidence — the fixture models the real precondition
+      // (a legacy fill for this trade request, as the canonical bookkeeper
+      // verifies before its LEDGER verdict). The contract assertions are
+      // unchanged: classification only, no fabricated timestamp/evidence.
+      await fixture.seedLegacyLedgerEvidence?.(e.tradeRequestId, e.txSignature ?? null);
       await fixture.store.markLegacyBooked(e.id);
       const loaded = (await fixture.store.getById(e.id))!;
       expect(loaded.bookingState).toBe('BOOKED_LEGACY');
       expect(loaded.bookedAt ?? null).toBeNull(); // no fabricated timestamp
       expect(loaded.fillEvidence ?? null).toBeNull(); // no fabricated evidence
+    });
+
+    it('markLegacyBooked without ledger evidence is refused — no unauthorized legacy classification (migration 022)', async () => {
+      const e = exec({ status: 'CONFIRMED' });
+      await saveExec(e);
+      // NO seedLegacyLedgerEvidence call: the row carries no legacy fill.
+      await fixture.store.markLegacyBooked(e.id);
+      const loaded = (await fixture.store.getById(e.id))!;
+      // The classification is refused at the persistence boundary — the row
+      // stays unclassified (the durable PostgreSQL trigger refuses with
+      // 23514; the Postgres store's EXISTS guard and the in-memory witness
+      // write nothing).
+      expect(loaded.bookingState ?? null).toBeNull();
+      expect(loaded.bookedAt ?? null).toBeNull();
+    });
+
+    it('markLegacyBooked with a MISMATCHED ledger signature is refused — the authorization is identity-bound (migration 023)', async () => {
+      const e = exec({ status: 'CONFIRMED' });
+      await saveExec(e);
+      // A legacy fill exists FOR THE TRADE REQUEST but carries a DIFFERENT
+      // signature than the classifying execution — migration 023 requires a
+      // POSITIVE identity bind (exact signature match when both sides carry
+      // one); a trade-request match alone is not evidence.
+      await fixture.seedLegacyLedgerEvidence?.(e.tradeRequestId, `other:${randomUUID()}`);
+      await fixture.store.markLegacyBooked(e.id);
+      const loaded = (await fixture.store.getById(e.id))!;
+      expect(loaded.bookingState ?? null).toBeNull(); // refused — zero rows written
+      expect(loaded.bookedAt ?? null).toBeNull();
+    });
+
+    it('markLegacyBooked with an ANONYMOUS ledger fill (no signature) is refused (migration 023)', async () => {
+      const e = exec({ status: 'CONFIRMED' });
+      await saveExec(e);
+      // A historical legacy fill with NO identity evidence (null signature,
+      // no execution reference) authorizes only the one-time migration-
+      // classified grandfathered rows — never a new non-grandfathered row.
+      await fixture.seedLegacyLedgerEvidence?.(e.tradeRequestId, null);
+      await fixture.store.markLegacyBooked(e.id);
+      const loaded = (await fixture.store.getById(e.id))!;
+      expect(loaded.bookingState ?? null).toBeNull(); // refused — zero rows written
+      expect(loaded.bookedAt ?? null).toBeNull();
     });
 
     it('markBooked / markLegacyBooked never mutate a quarantined UNKNOWN row', async () => {

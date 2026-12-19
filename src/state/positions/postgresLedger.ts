@@ -3,6 +3,7 @@ import { Pool } from 'pg';
 import {
   ClosePositionInput,
   CloseResult,
+  ExactPosition,
   OpenPositionInput,
   Position,
   PositionFill,
@@ -56,8 +57,8 @@ export class PostgresPositionLedger implements PositionLedger {
 
       await client.query(
         `INSERT INTO position_fills
-           (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature)
-         VALUES ($1, $2, 'BUY', $3, $4, $5, $6)`,
+           (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature, booking_provenance)
+         VALUES ($1, $2, 'BUY', $3, $4, $5, $6, 'LEGACY')`,
         [
           updated.id,
           input.tradeRequestId,
@@ -112,8 +113,8 @@ export class PostgresPositionLedger implements PositionLedger {
 
       await client.query(
         `INSERT INTO position_fills
-           (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature)
-         VALUES ($1, $2, 'SELL', $3, $4, $5, $6)`,
+           (position_id, trade_request_id, side, quantity, price_sol, total_sol, signature, booking_provenance)
+         VALUES ($1, $2, 'SELL', $3, $4, $5, $6, 'LEGACY')`,
         [
           existing.id,
           input.tradeRequestId,
@@ -164,6 +165,34 @@ export class PostgresPositionLedger implements PositionLedger {
     );
     return r.rows.map(rowToFill);
   }
+
+  /**
+   * MB-00B: the authoritative exact position state. Returns the row
+   * regardless of quantity; a row without exact columns (or a row stamped
+   * LEGACY_AMBIGUOUS by migration 017) is reported as LEGACY_AMBIGUOUS —
+   * the canonical bookkeeper refuses to mutate it.
+   */
+  async getExact(tokenMint: string): Promise<ExactPosition | null> {
+    const r = await this.pool.query<PositionRow>(
+      'SELECT * FROM positions WHERE token_mint = $1',
+      [tokenMint],
+    );
+    if (r.rows.length === 0) return null;
+    const row = r.rows[0];
+    const exact =
+      row.cost_basis_state === 'EXACT' &&
+      row.quantity_raw !== null &&
+      row.total_cost_basis_lamports !== null &&
+      row.token_decimals !== null;
+    return {
+      positionId: row.id,
+      tokenMint: row.token_mint,
+      quantityRaw: row.quantity_raw ?? '',
+      totalCostBasisLamports: row.total_cost_basis_lamports !== null ? String(row.total_cost_basis_lamports) : '',
+      tokenDecimals: row.token_decimals ?? -1,
+      costBasisState: exact ? 'EXACT' : 'LEGACY_AMBIGUOUS',
+    };
+  }
 }
 
 interface PositionRow {
@@ -174,6 +203,10 @@ interface PositionRow {
   opened_at: Date;
   updated_at: Date;
   closed_at: Date | null;
+  token_decimals: number | null;
+  quantity_raw: string | null;
+  total_cost_basis_lamports: string | number | null;
+  cost_basis_state: string | null;
 }
 
 interface FillRow {
@@ -192,11 +225,21 @@ function rowToPosition(r: PositionRow): Position {
   return {
     id: r.id,
     tokenMint: r.token_mint,
+    // Display values: for EXACT rows they are derived from the authoritative
+    // exact columns (bookkeeper keeps them in sync); for LEGACY_AMBIGUOUS
+    // rows the stored display column is shown verbatim.
     quantity: Number(r.quantity),
     avgCostSol: Number(r.avg_cost_sol),
     openedAt: r.opened_at.getTime(),
     updatedAt: r.updated_at.getTime(),
     closedAt: r.closed_at ? r.closed_at.getTime() : undefined,
+    quantityRaw: r.quantity_raw ?? undefined,
+    totalCostBasisLamports:
+      r.total_cost_basis_lamports !== null && r.total_cost_basis_lamports !== undefined
+        ? String(r.total_cost_basis_lamports)
+        : undefined,
+    tokenDecimals: r.token_decimals,
+    costBasisState: (r.cost_basis_state as Position['costBasisState']) ?? null,
   };
 }
 

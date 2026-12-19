@@ -1,4 +1,6 @@
 import { TradeExecutor } from '../src/execution/executor';
+import { InMemoryFillBookkeeper } from '../src/execution/fillBookkeeper';
+
 import {
   PaperExecutionProvider,
   StaticPriceOracle,
@@ -95,10 +97,11 @@ function mkExecutor(provider: ExecutionProvider) {
   const killSwitch = new InMemoryKillSwitch();
   const pnl = new InMemoryPnlStore();
   const positions = new InMemoryPositionLedger();
-  const riskEngine = new RiskEngine({ killSwitch, pnl, positions });
-  const proposals = new InMemoryProposalStore();
   const executions = new InMemoryExecutionStore();
+  const riskEngine = new RiskEngine({ killSwitch, pnl, positions, unresolvedGate: executions });
+  const proposals = new InMemoryProposalStore();
   const idempotency = new IdempotencyService(new MockRedis());
+  const bookkeeper = new InMemoryFillBookkeeper(positions, pnl, executions, proposals);
   const executor = new TradeExecutor({
     riskEngine,
     killSwitch,
@@ -108,6 +111,7 @@ function mkExecutor(provider: ExecutionProvider) {
     idempotency,
     provider,
     pnl,
+    bookkeeper,
   });
   return { executor, proposals, executions, idempotency };
 }
@@ -197,19 +201,23 @@ describe('TradeExecutor — state machine (P1-6)', () => {
     await killSwitch.activate('test', '1');
     const pnl = new InMemoryPnlStore();
     const positions = new InMemoryPositionLedger();
-    const riskEngine = new RiskEngine({ killSwitch, pnl, positions });
+    const ksExecutions = new InMemoryExecutionStore();
+    const riskEngine = new RiskEngine({ killSwitch, pnl, positions, unresolvedGate: ksExecutions });
     const idempotency = new IdempotencyService(new MockRedis());
     const proposals = new InMemoryProposalStore();
     await proposals.save(proposal('ks'));
+    const killExecutions = new InMemoryExecutionStore();
+    const bookkeeper = new InMemoryFillBookkeeper(positions, pnl, killExecutions, proposals);
     const executor = new TradeExecutor({
       riskEngine,
       killSwitch,
       positions,
       proposals,
-      executions: new InMemoryExecutionStore(),
+      executions: killExecutions,
       idempotency,
       provider,
       pnl,
+      bookkeeper,
     });
     const r = await executor.execute(proposal('ks'));
     expect(r.kind).toBe('REJECTED');

@@ -45,6 +45,15 @@ const proposal = (o: Partial<TradeProposal> = {}): TradeProposal => ({
 const snapshot = (o: Partial<RiskSnapshot> = {}): RiskSnapshot => ({
   killSwitchActive: false,
   dailyPnLSol: -0.1,
+  // MB-00B: exact lamport view is the authoritative gate input.
+  dailyNetRealizedLamports: '-100000000',
+  // MB-00B-R1 (B-09): authoritative unresolved-accounting count (no open
+  // accounting in these fixtures).
+  unresolvedAccountingCount: 0,
+  // MB-00B-R2 (B-11/B-08-R): completeness and timing gates — verified-clean
+  // in these fixtures; fail-closed behavior is exercised in riskEngine.test.ts.
+  dayAccountingStatus: { state: 'VERIFIED_ZERO' as const, provenance: 'NO_RECORD' as const },
+  uncertainTimingCount: 0,
   currentOpenPositions: 1,
   now: Date.now(),
   ...o,
@@ -197,6 +206,9 @@ describe('Orchestrator admission of the sizing contract (MB-00A §4)', () => {
       killSwitch,
       pnl: new pnlMod.InMemoryPnlStore(),
       positions: new positionsMod.InMemoryPositionStore(),
+      // MB-00B-R1 (B-09): the risk engine requires the persistent
+      // unresolved-accounting gate; this fixture has no open accounting.
+      unresolvedGate: { countUnresolvedAccounting: async () => 0, countUncertainTiming: async () => 0 },
     });
     const proposals = new proposalsMod.InMemoryProposalStore();
     const signals = new signalsMod.InMemorySignalStore();
