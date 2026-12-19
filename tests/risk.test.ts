@@ -54,6 +54,8 @@ const snapshot = (o: Partial<RiskSnapshot> = {}): RiskSnapshot => {
     // override them explicitly when exercising the fail-closed behavior.
     dayAccountingStatus: { state: 'VERIFIED_ZERO' as const, provenance: 'NO_RECORD' as const },
     uncertainTimingCount: 0,
+    // MB-00C: no unresolved broadcast attempts in the base fixture.
+    unresolvedAttemptCount: 0,
     ...o,
   };
   return {
