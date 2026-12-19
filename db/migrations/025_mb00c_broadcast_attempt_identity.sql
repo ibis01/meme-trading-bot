@@ -22,8 +22,7 @@
 -- migrate.ts re-runs every migration file on every invocation and there is no
 -- schema-version tracking, so earlier migrations may already be applied to
 -- persistent environments: every statement below is idempotent (IF NOT
--- EXISTS / OR REPLACE / constraint probes) and the one-time ledger marker is
--- guarded by mb00a_migration_ledger. No down-migration is deliberately
+-- EXISTS / OR REPLACE / constraint probes). No down-migration is deliberately
 -- provided (reverting application code does not reverse database migrations).
 -- The table is NEW — no historical row is rewritten or reclassified, and the
 -- migration replay is byte-inert.
@@ -211,13 +210,10 @@ CREATE TRIGGER transaction_attempts_no_delete
   BEFORE DELETE ON transaction_attempts
   FOR EACH ROW EXECUTE FUNCTION prohibit_transaction_attempt_delete();
 
--- ── Ledger marker (the TENTH mb00a_migration_ledger row) ────────────────────
-DO $mb00c_broadcast_attempt_identity$
-BEGIN
-  IF NOT EXISTS (SELECT 1 FROM mb00a_migration_ledger WHERE id = '025_mb00c_broadcast_attempt_identity') THEN
-    INSERT INTO mb00a_migration_ledger (id, note)
-    VALUES ('025_mb00c_broadcast_attempt_identity',
-            'MB-00C: durable pre-broadcast transaction-attempt identity — immutable attempt lifecycle (PREPARED→…→AMBIGUOUS + terminal CONFIRMED/FAILED/RELEASED/QUARANTINED), one live attempt per trade request, one attempt per signature, set-once evidence, terminal freeze, DELETE refused. Forward-only; replay-inert; no historical row rewritten.');
-  END IF;
-END
-$mb00c_broadcast_attempt_identity$;
+-- ── Ledger marker: deliberately NONE ────────────────────────────────────────
+-- mb00a_migration_ledger is "narrowly scoped to one-time data classification —
+-- NOT a general schema-version tracker" (migration 016). Migration 025 is PURE
+-- idempotent schema (CREATE TABLE IF NOT EXISTS / OR REPLACE / constraint
+-- probes) with NO one-time data write, so it records no marker: a full
+-- migrate.ts replay is byte-inert WITHOUT one, and the nine historical
+-- markers remain exactly one row each.
