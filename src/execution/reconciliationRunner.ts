@@ -3,6 +3,14 @@ import { ProposalStore, synchronousProposalPromotion } from '../state/proposals'
 import { Reconciler } from './reconciliation';
 import { FillBookkeeper, FillBookingInput, buildExecutionEvidence } from './fillBookkeeper';
 import { logger } from '../utils/logger';
+import {
+  TransactionAttemptStore,
+  AttemptOutcomeStatus,
+} from '../state/txAttempts';
+import {
+  recoverBroadcastAttempts,
+  AttemptRecoveryCounters,
+} from './attemptRecovery';
 
 export interface RunnerResult {
   scanned: number;
@@ -20,6 +28,19 @@ export interface RunnerResult {
    * that reconciliation is running in reconcile-only mode.
    */
   bookingUnauthorized: number;
+  // ── MB-00C: broadcast-attempt recovery counters (0 when no ledger wired).
+  attemptsScanned: number;
+  /** Provable pre-broadcast attempts safely released. */
+  attemptsReleased: number;
+  /** Attempts converged to their execution identity. */
+  attemptsBound: number;
+  /** Execution rows created FROM the durable attempt identity. */
+  attemptsExecutionsCreated: number;
+  /** May-have-landed attempts still unresolved (aged obligations). */
+  attemptsStillUnknown: number;
+  /** Contradictory / unattributable attempts quarantined. */
+  attemptsQuarantined: number;
+  attemptsErrors: number;
 }
 
 export interface ReconciliationRunnerOptions {
@@ -47,6 +68,17 @@ export interface ReconciliationRunnerOptions {
    * bookingAuthorized — it writes only the append-only expense ledger.
    */
   failedTxExpenses?: FailedTxExpenseStore;
+  /**
+   * MB-00C: the durable pre-broadcast transaction-attempt ledger. When
+   * wired, runOnce opens with an ATTEMPT RECOVERY pass that safely releases
+   * provable pre-broadcast attempts, converges may-have-landed attempts to
+   * their execution identities (creating the missing execution rows through
+   * the SAME reconciler — never a second accounting implementation), and
+   * quarantines contradictions. Attempt lifecycle advancement is identity
+   * bookkeeping and is NOT gated by bookingAuthorized; canonical booking
+   * still goes exclusively through the gated passes below.
+   */
+  attempts?: TransactionAttemptStore;
 }
 
 /**
@@ -90,6 +122,7 @@ export function isReconciliationBookingAuthorized(
 export class ReconciliationRunner {
   private readonly bookingAuthorized: boolean;
   private readonly failedTxExpenses?: FailedTxExpenseStore;
+  private readonly attempts?: TransactionAttemptStore;
 
   constructor(
     private readonly executions: ExecutionStore,
@@ -100,6 +133,7 @@ export class ReconciliationRunner {
   ) {
     this.bookingAuthorized = isReconciliationBookingAuthorized(options);
     this.failedTxExpenses = options.failedTxExpenses;
+    this.attempts = options.attempts;
   }
 
   async runOnce(limit: number = 50): Promise<RunnerResult> {
@@ -111,7 +145,39 @@ export class ReconciliationRunner {
       booked: 0,
       bookingFailures: 0,
       bookingUnauthorized: 0,
+      attemptsScanned: 0,
+      attemptsReleased: 0,
+      attemptsBound: 0,
+      attemptsExecutionsCreated: 0,
+      attemptsStillUnknown: 0,
+      attemptsQuarantined: 0,
+      attemptsErrors: 0,
     };
+
+    // Pass 0 (MB-00C): broadcast-attempt recovery — heal every persisted
+    // attempt lifecycle state BEFORE the execution passes so rows created
+    // from a durable attempt identity are reconciled and booked in the SAME
+    // run. Idempotent: re-running converges nothing twice.
+    if (this.attempts) {
+      const attemptResult: AttemptRecoveryCounters = await recoverBroadcastAttempts(
+        {
+          attempts: this.attempts,
+          executions: this.executions,
+          proposals: this.proposals,
+          reconciler: this.reconciler,
+          ...(this.failedTxExpenses !== undefined ? { failedTxExpenses: this.failedTxExpenses } : {}),
+        },
+        limit,
+      );
+      result.scanned += attemptResult.attemptsScanned;
+      result.attemptsScanned = attemptResult.attemptsScanned;
+      result.attemptsReleased = attemptResult.attemptsReleased;
+      result.attemptsBound = attemptResult.attemptsBound;
+      result.attemptsExecutionsCreated = attemptResult.attemptsExecutionsCreated;
+      result.attemptsStillUnknown = attemptResult.attemptsStillUnknown;
+      result.attemptsQuarantined = attemptResult.attemptsQuarantined;
+      result.attemptsErrors = attemptResult.attemptsErrors;
+    }
 
     // Pass 1: repair-queue sweep — CONFIRMED-but-unbooked rows. These are
     // already final on-chain; they just need their fill booked (or, when
@@ -162,6 +228,9 @@ export class ReconciliationRunner {
         await this.executions.updateStatus(exec.id, 'FAILED', r.error);
         await this.proposals.updateStatus(exec.proposalId, 'FAILED');
         await this.recordReconciledFailedFee(exec, r);
+        // MB-00C: a bound attempt is advanced to its now-definitive outcome
+        // (identity bookkeeping — the obligation leaves the attempt gate).
+        await this.advanceBoundAttempt(exec.id, 'FAILED', r.error);
         result.resolved += 1;
         logger.info(
           { event: 'RECONCILED', tradeRequestId: exec.tradeRequestId, status: 'FAILED' },
@@ -349,6 +418,9 @@ export class ReconciliationRunner {
       // incremented for a booking (R5-02: never before durable success).
       if (freshBooking) result.booked += 1;
       result.resolved += 1;
+      // MB-00C: the execution is now CONFIRMED (booked) — a bound attempt
+      // leaves the unresolved-obligation gate with its definitive outcome.
+      await this.advanceBoundAttempt(exec.id, 'CONFIRMED');
       logger.info(
         {
           event: freshBooking ? 'RECONCILE_BOOKED' : 'RECONCILE_BOOKING_IDEMPOTENT_SKIP',
@@ -377,6 +449,39 @@ export class ReconciliationRunner {
       logger.error(
         { event: 'RECONCILE_ERROR', tradeRequestId: exec.tradeRequestId, err },
         'Reconciliation threw',
+      );
+    }
+  }
+
+  /**
+   * MB-00C: advances the attempt bound to this execution (if any) to the
+   * execution's now-definitive outcome. Identity bookkeeping — best-effort
+   * (logged, never thrown): a failure leaves the attempt non-terminal and
+   * the NEXT recovery pass converges it from the persisted rows.
+   */
+  private async advanceBoundAttempt(
+    executionId: string,
+    outcomeStatus: 'CONFIRMED' | 'FAILED',
+    outcomeError?: string,
+  ): Promise<void> {
+    if (!this.attempts) return;
+    try {
+      const attempt = await this.attempts.getByExecutionId(executionId);
+      if (!attempt) return;
+      await this.attempts.advanceToExecutionOutcome(
+        attempt.id,
+        { outcomeStatus: outcomeStatus as AttemptOutcomeStatus, ...(outcomeError !== undefined ? { outcomeError } : {}) },
+        Date.now(),
+      );
+    } catch (err) {
+      logger.error(
+        {
+          event: 'ATTEMPT_ADVANCE_FAILED',
+          executionId,
+          outcomeStatus,
+          err,
+        },
+        'Attempt outcome advancement failed — the attempt stays an unresolved obligation (idempotently retried by the next recovery pass)',
       );
     }
   }
