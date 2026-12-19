@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS transaction_attempts (
   -- sha256 hex of the UNSIGNED transaction message (identity binding only —
   -- signed material is never persisted anywhere).
   message_hash      TEXT CHECK (message_hash IS NULL OR message_hash ~ '^[0-9a-f]{64}$'),
-  signature         TEXT CHECK (signature IS NULL OR btrim(signature, E' \\t\\n\\r') <> ''),
+  signature         TEXT CHECK (signature IS NULL OR btrim(signature, E' \t\n\r') <> ''),
   phase             TEXT NOT NULL CHECK (phase IN (
                       'PREPARED','MESSAGE_BUILT','SIGNED','BROADCAST_STARTED',
                       'SIGNATURE_RETURNED','AMBIGUOUS',
@@ -71,13 +71,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS transaction_attempts_live_unique
 -- accounting-side backstop).
 CREATE UNIQUE INDEX IF NOT EXISTS transaction_attempts_signature_unique
   ON transaction_attempts (signature)
-  WHERE signature IS NOT NULL AND btrim(signature, E' \\t\\n\\r') <> '';
+  WHERE signature IS NOT NULL AND btrim(signature, E' \t\n\r') <> '';
 
 -- Lifecycle scans: unresolved (may-have-landed) attempts oldest-first.
 CREATE INDEX IF NOT EXISTS idx_transaction_attempts_phase
   ON transaction_attempts (phase, created_at);
 
--- ── Identity immutability ───────────────────────────────────────────────────
+-- ── Identity immutability ───────────────────────────────────────────────
 -- The identity a broadcast attempt is born with can never be rewritten —
 -- otherwise the durable identity could be silently re-pointed at another
 -- proposal / trade request / wallet after the fact.
@@ -106,7 +106,7 @@ CREATE TRIGGER transaction_attempts_identity_immutable
   BEFORE UPDATE ON transaction_attempts
   FOR EACH ROW EXECUTE FUNCTION enforce_transaction_attempts_identity();
 
--- ── Lifecycle enforcement ───────────────────────────────────────────────────
+-- ── Lifecycle enforcement ───────────────────────────────────────────────
 -- INSERTs may only create PREPARED rows (a terminal/ambiguous state can never
 -- be forged past the transition machine). UPDATEs enforce: set-once evidence,
 -- monotonic phase, definitive set-once outcomes, terminal freeze, and the
@@ -172,10 +172,10 @@ BEGIN
     IF NEW.phase = 'FAILED' AND NEW.outcome_status IS DISTINCT FROM 'FAILED' THEN
       RAISE EXCEPTION 'transaction_attempts_lifecycle: FAILED requires outcomeStatus FAILED (attempt %)', OLD.id;
     END IF;
-    IF NEW.phase = 'RELEASED' AND (NEW.release_proof IS NULL OR btrim(NEW.release_proof, E' \\t\\n\\r') = '') THEN
+    IF NEW.phase = 'RELEASED' AND (NEW.release_proof IS NULL OR btrim(NEW.release_proof, E' \t\n\r') = '') THEN
       RAISE EXCEPTION 'transaction_attempts_lifecycle: RELEASED requires the documented authoritative release proof (attempt %)', OLD.id;
     END IF;
-    IF NEW.phase = 'QUARANTINED' AND (NEW.quarantine_reason IS NULL OR btrim(NEW.quarantine_reason, E' \\t\\n\\r') = '') THEN
+    IF NEW.phase = 'QUARANTINED' AND (NEW.quarantine_reason IS NULL OR btrim(NEW.quarantine_reason, E' \t\n\r') = '') THEN
       RAISE EXCEPTION 'transaction_attempts_lifecycle: QUARANTINED requires a reason (attempt %)', OLD.id;
     END IF;
     IF NEW.phase = 'BROADCAST_STARTED' AND OLD.phase = 'PREPARED' THEN
@@ -198,7 +198,7 @@ CREATE TRIGGER transaction_attempts_lifecycle
   BEFORE INSERT OR UPDATE ON transaction_attempts
   FOR EACH ROW EXECUTE FUNCTION enforce_transaction_attempts_lifecycle();
 
--- ── Append-only (no DELETE) ─────────────────────────────────────────────────
+-- ── Append-only (no DELETE) ─────────────────────────────────────────────
 CREATE OR REPLACE FUNCTION prohibit_transaction_attempt_delete() RETURNS TRIGGER AS $fn$
 BEGIN
   RAISE EXCEPTION 'transaction_attempts_no_delete: broadcast-attempt identity is append-only — DELETE is prohibited (MB-00C)';
@@ -210,7 +210,7 @@ CREATE TRIGGER transaction_attempts_no_delete
   BEFORE DELETE ON transaction_attempts
   FOR EACH ROW EXECUTE FUNCTION prohibit_transaction_attempt_delete();
 
--- ── Ledger marker: deliberately NONE ────────────────────────────────────────
+-- ── Ledger marker: deliberately NONE ────────────────────────────────
 -- mb00a_migration_ledger is "narrowly scoped to one-time data classification —
 -- NOT a general schema-version tracker" (migration 016). Migration 025 is PURE
 -- idempotent schema (CREATE TABLE IF NOT EXISTS / OR REPLACE / constraint

@@ -249,21 +249,21 @@ async function resolveMayHaveLandedAttempt(
       typeof r.filledTokenAmount === 'number' &&
       r.filledTokenAmount > 0 &&
       typeof r.considerationLamports === 'string' &&
-      /^\\d+$/.test(r.considerationLamports) &&
+      /^\d+$/.test(r.considerationLamports) &&
       BigInt(r.considerationLamports) > 0n &&
       typeof r.walletDeltaLamports === 'string' &&
-      /^-?\\d+$/.test(r.walletDeltaLamports) &&
+      /^-?\d+$/.test(r.walletDeltaLamports) &&
       typeof r.otherAttributedNetFlowLamports === 'string' &&
-      /^-?\\d+$/.test(r.otherAttributedNetFlowLamports) &&
+      /^-?\d+$/.test(r.otherAttributedNetFlowLamports) &&
       typeof r.feeLamports === 'string' &&
-      /^\\d+$/.test(r.feeLamports) &&
+      /^\d+$/.test(r.feeLamports) &&
       typeof r.rentLamports === 'string' &&
-      /^-?\\d+$/.test(r.rentLamports) &&
+      /^-?\d+$/.test(r.rentLamports) &&
       typeof r.tokenQuantityRaw === 'string' &&
-      /^\\d+$/.test(r.tokenQuantityRaw) &&
+      /^\d+$/.test(r.tokenQuantityRaw) &&
       BigInt(r.tokenQuantityRaw) > 0n &&
       typeof r.tokenDeltaRaw === 'string' &&
-      /^-?\\d+$/.test(r.tokenDeltaRaw) &&
+      /^-?\d+$/.test(r.tokenDeltaRaw) &&
       Number.isInteger(r.tokenDecimals);
     if (!exactUsable) {
       const exec = await createExecutionFromAttempt(deps, attempt, {
