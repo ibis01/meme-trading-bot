@@ -35,7 +35,7 @@ const RUN = process.env.INTEGRATION === '1';
 const describeIf = RUN ? describe : describe.skip;
 
 const toIpv4Loopback = (url: string): string =>
-  url.replace(/(\\/\\/|@)localhost(?=:|\\/|$)/g, '$1127.0.0.1');
+  url.replace(/(\u005c/\u005c/|@)localhost(?=:|\u005c/|$)/g, '$1127.0.0.1');
 
 const TEST_DB_URL = toIpv4Loopback(
   process.env.TEST_DATABASE_URL ?? 'postgresql://user:pass@127.0.0.1:5432/meme_bot_test',
@@ -70,7 +70,7 @@ async function createScratchDatabase(suiteKey: string): Promise<{ pool: Pool; db
   } finally {
     await admin.end();
   }
-  const pool = new Pool({ connectionString: TEST_DB_URL.replace(/\\/[^/]+$/, `/${dbName}`) });
+  const pool = new Pool({ connectionString: TEST_DB_URL.replace(/\u005c/[^/]+$/, `/${dbName}`) });
   pool.on('error', () => undefined); // teardown noise only
   return { pool, dbName };
 }
