@@ -23,22 +23,36 @@ import {
   KillSwitchStore,
 } from '../state/killSwitch';
 import {
+  ExactPnlStore,
   InMemoryPnlStore,
   PostgresPnlStore,
   PnlStore,
 } from '../state/dailyPnl';
+import { assertCoherentAccountingCluster } from '../state/inMemoryAccountingGate';
 import { InMemoryPositionLedger } from '../state/positions/inMemoryLedger';
 import { PostgresPositionLedger } from '../state/positions/postgresLedger';
 import { PositionLedger } from '../state/positions/types';
+import {
+  InMemoryFillBookkeeper,
+  PostgresFillBookkeeper,
+  FillBookkeeper,
+} from '../execution/fillBookkeeper';
 import {
   InMemoryProposalStore,
   PostgresProposalStore,
   ProposalStore,
 } from '../state/proposals';
+import { inMemoryLegacyLedgerWitness } from '../state/legacyWitness';
 import {
   InMemoryExecutionStore,
   PostgresExecutionStore,
   ExecutionStore,
+  AccountingUnresolvedGate,
+  FailedTxExpenseStore,
+  InMemoryFailedTxExpenseStore,
+  PostgresFailedTxExpenseStore,
+  DayObligationProbe,
+  DayObligationCounts,
 } from '../state/executions';
 import {
   InMemorySignalStore,
@@ -78,6 +92,8 @@ export interface ProductionApp {
   orchestrator: ProposalOrchestrator;
   executor: TradeExecutor;
   storeBackend: 'postgres' | 'memory';
+  /** MB-00B-R7: the immutable failed-fee expense ledger (cluster member). */
+  failedTxExpenses: FailedTxExpenseStore;
   /** Phase 2 advisory debate layer. Undefined when DEBATE_MODE=off. */
   debateAdvisor?: DebateAdvisor;
 }
@@ -94,6 +110,21 @@ function selectSecurityProvider(): SecurityProvider {
     return new MockSecurityProvider();
   }
   return new RugCheckProvider(config.RUGCHECK_API_URL);
+}
+
+/**
+ * MB-00B-R3 (finding 7): non-transactional in-memory accounting is restricted
+ * to EXPLICITLY AUTHORIZED test environments. The flag must be set in the
+ * environment verbatim — it is never a default, and it can never authorize
+ * TRADING_MODE=live (live mode ALWAYS requires a durable database).
+ */
+const IN_MEMORY_ACCOUNTING_AUTHORIZED_ENV = 'MB00B_IN_MEMORY_ACCOUNTING_AUTHORIZED';
+
+function inMemoryAccountingAuthorized(): boolean {
+  if (config.TRADING_MODE === 'live' || process.env.TRADING_MODE === 'live') {
+    return false;
+  }
+  return process.env[IN_MEMORY_ACCOUNTING_AUTHORIZED_ENV] === 'true';
 }
 
 export function buildProductionApp(): ProductionApp {
@@ -128,7 +159,8 @@ export function buildProductionApp(): ProductionApp {
   let verdicts: StrategyVerdictStore;
   let rejectionStore: RejectionStore | undefined;
 
-  if (config.DATABASE_URL) {
+  const durableDatabaseUrl = process.env.DATABASE_URL;
+  if (durableDatabaseUrl) {
     const pool = getPool();
     storeBackend = 'postgres';
     pnl = new PostgresPnlStore(pool);
@@ -138,16 +170,38 @@ export function buildProductionApp(): ProductionApp {
     signals = new PostgresSignalStore(pool);
     verdicts = new PostgresStrategyVerdictStore(pool);
     rejectionStore = new PostgresRejectionStore(pool);
-  } else {
+  } else if (inMemoryAccountingAuthorized()) {
     storeBackend = 'memory';
-    logger.warn('DATABASE_URL not set — using in-memory stores.');
+    logger.warn(
+      {
+        event: 'IN_MEMORY_ACCOUNTING_AUTHORIZED',
+        env: IN_MEMORY_ACCOUNTING_AUTHORIZED_ENV,
+        tradingMode: config.TRADING_MODE,
+      },
+      'DATABASE_URL not set — in-memory stores authorized for this TEST environment.',
+    );
     pnl = new InMemoryPnlStore();
-    positions = new InMemoryPositionLedger();
-    proposals = new InMemoryProposalStore();
-    executions = new InMemoryExecutionStore();
+    const memoryPositions = new InMemoryPositionLedger();
+    const memoryProposals = new InMemoryProposalStore();
+    positions = memoryPositions;
+    proposals = memoryProposals;
+    // MB-00B-R4 (R4-06): the identity-aware legacy-ledger witness is WIRED —
+    // the same full migration-023/024 predicate the durable boundary
+    // verifies (positive bind + zero contradictions over the ledger's
+    // LEGACY fills). Without it the store refuses every legacy
+    // classification explicitly — the trusted-caller exception is gone.
+    executions = new InMemoryExecutionStore(
+      inMemoryLegacyLedgerWitness(memoryPositions, memoryProposals),
+    );
     signals = new InMemorySignalStore();
     verdicts = new InMemoryStrategyVerdictStore();
-    // rejectionStore remains undefined in memory mode
+  } else {
+    throw new Error(
+      `PRODUCTION_STARTUP_REFUSED_NO_DURABLE_DB(tradingMode=${config.TRADING_MODE}): ` +
+        'DATABASE_URL is not set and in-memory accounting is not authorized ' +
+        `(set ${IN_MEMORY_ACCOUNTING_AUTHORIZED_ENV}=true ONLY for test environments in paper mode) — ` +
+        'persistent paper execution and live mode require a durable database',
+    );
   }
 
   // Rule 17 / audit fix H1: gate enablement semantics live in
@@ -240,7 +294,14 @@ export function buildProductionApp(): ProductionApp {
         })
       : new PaperExecutionProvider(new StaticPriceOracle({}));
 
-  const riskEngine = new RiskEngine({ killSwitch, pnl, positions });
+  const riskEngine = new RiskEngine({
+    killSwitch,
+    pnl: pnl as PnlStore & ExactPnlStore,
+    positions,
+    // MB-00B-R1 (B-09): the executions store IS the authoritative persistent
+    // unresolved-accounting gate (Postgres and in-memory both implement it).
+    unresolvedGate: executions as ExecutionStore & AccountingUnresolvedGate,
+  });
 
   const orchestrator = new ProposalOrchestrator({
     riskEngine,
@@ -253,6 +314,56 @@ export function buildProductionApp(): ProductionApp {
     debateAdvisor,
   });
 
+  // MB-00B: one canonical bookkeeper per backend — the immediate confirm
+  // path and the reconciliation runner share the same accounting engine.
+  const bookkeeper: FillBookkeeper =
+    storeBackend === 'postgres'
+      ? new PostgresFillBookkeeper(getPool())
+      : new InMemoryFillBookkeeper(
+          positions as InMemoryPositionLedger,
+          pnl as InMemoryPnlStore,
+          executions,
+          proposals,
+        );
+
+  // MB-00B-R2 (B-14): the immutable failed-transaction expense ledger —
+  // wired per backend; the in-memory variant mirrors the day's expense
+  // aggregate into the PnL store.
+  const failedTxExpenses: FailedTxExpenseStore =
+    storeBackend === 'postgres'
+      ? new PostgresFailedTxExpenseStore(getPool())
+      : new InMemoryFailedTxExpenseStore(pnl as InMemoryPnlStore);
+
+  if (storeBackend === 'memory') {
+    const memPnl = pnl as InMemoryPnlStore;
+    const memExecutions = executions as InMemoryExecutionStore;
+    // MB-00B-R7: the in-memory accounting cluster is verified COHERENT at
+    // the composition root — ALL FIVE financial stores participate in ONE
+    // accounting transaction gate. A future explicit-gate construction that
+    // splits the cluster fails at STARTUP, before the first financial
+    // operation (the operation boundaries refuse too — this is the
+    // fail-fast layer).
+    assertCoherentAccountingCluster(
+      'production in-memory accounting cluster',
+      [
+        { label: 'positions', store: positions },
+        { label: 'pnl', store: pnl },
+        { label: 'executions', store: executions },
+        { label: 'proposals', store: proposals },
+        { label: 'failedTxExpenses', store: failedTxExpenses },
+      ],
+    );
+    const probe: DayObligationProbe = {
+      async countsForDay(accountingDate: string): Promise<DayObligationCounts> {
+        const recordedSignatures = new Set(
+          (await failedTxExpenses.listFailedTxExpenses(10_000)).map((e) => e.txSignature),
+        );
+        return memExecutions.countDayObligations(accountingDate, (sig) => recordedSignatures.has(sig));
+      },
+    };
+    memPnl.wireObligations(probe);
+  }
+
   const executor = new TradeExecutor({
     riskEngine,
     killSwitch,
@@ -262,6 +373,8 @@ export function buildProductionApp(): ProductionApp {
     idempotency,
     provider,
     pnl,
+    bookkeeper,
+    failedTxExpenses,
   });
 
   logger.info(
@@ -291,6 +404,8 @@ export function buildProductionApp(): ProductionApp {
     orchestrator,
     executor,
     storeBackend,
+    /** MB-00B-R7: the failed-fee expense store is part of the verified cluster. */
+    failedTxExpenses,
     debateAdvisor,
   };
 }

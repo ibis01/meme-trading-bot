@@ -1,6 +1,7 @@
 import { config } from '../config';
 import { RiskDecision, RiskSnapshot, TradeProposal } from './types';
 import { validateTradeSizing, requireBuyAmountSol } from './sizing';
+import { exactLamportsFromDisplay } from '../financial/exact';
 
 /**
  * Pure, deterministic. No I/O. No global state.
@@ -17,6 +18,15 @@ import { validateTradeSizing, requireBuyAmountSol } from './sizing';
  * sanity limits still applied) so a paused/emergency bot can still flatten.
  * The daily-loss limit switches the engine into FLATTEN mode: no new buys,
  * sells allowed.
+ *
+ * MB-00B-R2 (B-09-R) — corrected exit claim: the kill switch and the entry
+ * gates are side-aware so POLICY can never trap an open position, but
+ * "exits can never be blocked" is NOT absolute: exits still depend on
+ * authoritative state reads (kill-switch store, position ledger, risk
+ * snapshot) and on the provider. Any of those failing fails the exit — the
+ * correct statement is: policy gates never BLOCK an exit by decision,
+ * while infrastructure failures can still FAIL one (fail closed, retried
+ * by the operator/monitor).
  */
 export function evaluateRisk(
   proposal: TradeProposal,
@@ -88,9 +98,77 @@ export function evaluateRisk(
   // Rule 7 — daily loss limit. Entries blocked; exits allowed (FLATTEN mode):
   // when the day's loss limit trips, the safest action is to reduce exposure,
   // not to freeze the portfolio with positions still open.
-  const dailyLossTripped = snapshot.dailyPnLSol <= -config.MAX_DAILY_LOSS_SOL;
+  //
+  // MB-00B: the gate compares EXACT integer lamports against the limit (the
+  // limit itself is converted exact-or-reject from the config decimal). A
+  // limit that is not exactly representable in lamports — or a snapshot
+  // without the exact value — fails CLOSED (gate tripped, BUYs blocked):
+  // an unconvertible loss limit is never a pass.
+  const dailyLossLimitLamports = exactLamportsFromDisplay(config.MAX_DAILY_LOSS_SOL);
+  const dailyLossTripped =
+    dailyLossLimitLamports === null ||
+    snapshot.dailyNetRealizedLamports === undefined ||
+    BigInt(snapshot.dailyNetRealizedLamports) <= -dailyLossLimitLamports;
+  if (dailyLossLimitLamports === null || snapshot.dailyNetRealizedLamports === undefined) {
+    evidence.dailyLossGateDegraded = 'EXACT_LIMIT_UNCONVERTIBLE_OR_MISSING';
+  }
 
   if (isBuy) {
+    // MB-00B-R1 (B-09) — fail-closed entry gate on unresolved accounting:
+    // new BUYs are blocked while any execution's accounting is unresolved
+    // (SUBMITTED/UNKNOWN outcome or CONFIRMED-but-unbooked repair row).
+    // Risk-reducing EXITS are never blocked by this gate (flatten-mode
+    // parity with the daily-loss gate). Missing state fails CLOSED.
+    //
+    // MB-00B-R2 (B-09-R): an empty repair queue is NOT complete financial
+    // state — the two additional gates below (accounting completeness and
+    // uncertain timing) protect the exposures the repair queue cannot see.
+    if (snapshot.unresolvedAccountingCount === undefined) {
+      return { allowed: false, reason: 'ACCOUNTING_GATE_UNAVAILABLE', evidence };
+    }
+    if (snapshot.unresolvedAccountingCount > 0) {
+      return {
+        allowed: false,
+        reason: 'UNRESOLVED_ACCOUNTING_BLOCKED',
+        evidence: { ...evidence, unresolvedAccountingCount: snapshot.unresolvedAccountingCount },
+      };
+    }
+
+    // MB-00B-R2 (B-11) — accounting completeness protection: the day's PnL
+    // must be VERIFIED (zero or complete) before new exposure is added.
+    // A day record that disagrees with its booked fills, a day whose exact
+    // amounts are unverifiable (LEGACY), or an unavailable probe all block
+    // new BUYs — unknown PnL is never treated as safe PnL.
+    if (snapshot.dayAccountingStatus === undefined) {
+      return { allowed: false, reason: 'ACCOUNTING_STATE_UNAVAILABLE', evidence };
+    }
+    if (
+      snapshot.dayAccountingStatus.state === 'INCOMPLETE' ||
+      snapshot.dayAccountingStatus.state === 'UNKNOWN'
+    ) {
+      return {
+        allowed: false,
+        reason: 'ACCOUNTING_INCOMPLETE',
+        evidence: { ...evidence, dayAccountingState: snapshot.dayAccountingStatus.state },
+      };
+    }
+
+    // MB-00B-R2 (B-08-R) — uncertain accounting timing: a SELL booked
+    // without chain-verified execution time inside the applicable risk
+    // period (today/yesterday) could straddle UTC midnight and conceal its
+    // loss from the daily-loss gate. New exposure waits until the timing
+    // uncertainty leaves the window (or verified chain time arrives).
+    if (snapshot.uncertainTimingCount === undefined) {
+      return { allowed: false, reason: 'ACCOUNTING_GATE_UNAVAILABLE', evidence };
+    }
+    if (snapshot.uncertainTimingCount > 0) {
+      return {
+        allowed: false,
+        reason: 'ACCOUNTING_TIMING_UNCERTAIN',
+        evidence: { ...evidence, uncertainTimingCount: snapshot.uncertainTimingCount },
+      };
+    }
+
     // Rule 8 — token security gates (entry-only; exits bypass, see C2)
     if (!proposal.security.mintAuthorityDisabled) {
       return { allowed: false, reason: 'MINT_AUTHORITY_ACTIVE', evidence };

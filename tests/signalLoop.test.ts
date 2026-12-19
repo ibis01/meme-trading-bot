@@ -3,6 +3,8 @@ import { FixtureFeed, MarketFeed } from '../src/data/feed';
 import { RiskEngine } from '../src/risk/engine';
 import { ProposalOrchestrator } from '../src/orchestrator/orchestrator';
 import { TradeExecutor } from '../src/execution/executor';
+import { InMemoryFillBookkeeper } from '../src/execution/fillBookkeeper';
+
 import { PaperExecutionProvider, StaticPriceOracle } from '../src/execution/paper';
 import { MockSecurityProvider } from '../src/security';
 import { IdempotencyService, RedisLike } from '../src/infra/idempotency';
@@ -73,15 +75,16 @@ function buildLoop(batch: MarketSnapshot[], oneShot = false) {
   const killSwitch = new InMemoryKillSwitch();
   const pnl = new InMemoryPnlStore();
   const positions = new InMemoryPositionLedger();
-  const riskEngine = new RiskEngine({ killSwitch, pnl, positions });
+  const executions = new InMemoryExecutionStore();
+  const riskEngine = new RiskEngine({ killSwitch, pnl, positions, unresolvedGate: executions });
   const security = new MockSecurityProvider();
   const idempotency = new IdempotencyService(new MockRedis());
   const proposals = new InMemoryProposalStore();
-  const executions = new InMemoryExecutionStore();
   const signals = new InMemorySignalStore();
   const provider = new PaperExecutionProvider(new StaticPriceOracle({ mint: 0.001 }));
   const orchestrator = new ProposalOrchestrator({ riskEngine, security, idempotency, proposals, signals });
-  const executor = new TradeExecutor({ riskEngine, killSwitch, positions, proposals, executions, idempotency, provider, pnl });
+  const bookkeeper = new InMemoryFillBookkeeper(positions, pnl, executions, proposals);
+  const executor = new TradeExecutor({ riskEngine, killSwitch, positions, proposals, executions, idempotency, provider, pnl, bookkeeper });
 
   const feed = oneShot
     ? new OneShotFeed(batch)
@@ -158,7 +161,8 @@ describe('SignalLoop (Rules 22, 24, 34)', () => {
     const killSwitch = new InMemoryKillSwitch();
     const positions = new InMemoryPositionLedger();
     const pnl = new InMemoryPnlStore();
-    const riskEngine = new RiskEngine({ killSwitch, pnl, positions });
+    const gateExecutions = new InMemoryExecutionStore();
+    const riskEngine = new RiskEngine({ killSwitch, pnl, positions, unresolvedGate: gateExecutions });
     const orchestrator = new ProposalOrchestrator({
       riskEngine,
       security: new MockSecurityProvider(),
@@ -166,13 +170,18 @@ describe('SignalLoop (Rules 22, 24, 34)', () => {
       proposals: new InMemoryProposalStore(),
       signals: new InMemorySignalStore(),
     });
+    const slowProposals = new InMemoryProposalStore();
+    const slowExecutions = new InMemoryExecutionStore();
+    const slowPnl = new InMemoryPnlStore();
+    const slowBookkeeper = new InMemoryFillBookkeeper(positions, slowPnl, slowExecutions, slowProposals);
     const executor = new TradeExecutor({
       riskEngine, killSwitch, positions,
-      proposals: new InMemoryProposalStore(),
-      executions: new InMemoryExecutionStore(),
+      proposals: slowProposals,
+      executions: slowExecutions,
       idempotency: new IdempotencyService(new MockRedis()),
       provider: new PaperExecutionProvider(new StaticPriceOracle({ mint: 0.001 })),
-      pnl: new InMemoryPnlStore(),
+      pnl: slowPnl,
+      bookkeeper: slowBookkeeper,
     });
 
     const loop = new SignalLoop(

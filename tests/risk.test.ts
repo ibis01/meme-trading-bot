@@ -40,13 +40,31 @@ const proposal = (o: Partial<TradeProposal> = {}): TradeProposal => ({
   ...o,
 });
 
-const snapshot = (o: Partial<RiskSnapshot> = {}): RiskSnapshot => ({
-  killSwitchActive: false,
-  dailyPnLSol: -0.1,
-  currentOpenPositions: 1,
-  now: Date.now(),
-  ...o,
-});
+const snapshot = (o: Partial<RiskSnapshot> = {}): RiskSnapshot => {
+  const merged = {
+    killSwitchActive: false,
+    dailyPnLSol: -0.1,
+    currentOpenPositions: 1,
+    now: Date.now(),
+    // MB-00B-R1 (B-09): the pure evaluator requires the authoritative
+    // unresolved-accounting count; tests override it explicitly when
+    // exercising the fail-closed gate.
+    unresolvedAccountingCount: 0,
+    // MB-00B-R2 (B-11/B-08-R): the completeness and timing gates; tests
+    // override them explicitly when exercising the fail-closed behavior.
+    dayAccountingStatus: { state: 'VERIFIED_ZERO' as const, provenance: 'NO_RECORD' as const },
+    uncertainTimingCount: 0,
+    ...o,
+  };
+  return {
+    ...merged,
+    // MB-00B: the exact lamport view is the authoritative gate input; the
+    // float dailyPnLSol is its derived display value. Overrides keep both
+    // consistent unless the exact field itself is overridden.
+    dailyNetRealizedLamports:
+      o.dailyNetRealizedLamports ?? String(Math.round(merged.dailyPnLSol * 1e9)),
+  };
+};
 
 describe('evaluateRisk (Rules 6, 7, 8, 11, 14)', () => {
   it('ALLOWS a safe trade', () => {
@@ -114,7 +132,9 @@ describe('evaluateRisk (Rules 6, 7, 8, 11, 14)', () => {
   it('REJECTS holder concentration', () => {
     expect(
       evaluateRisk(
-        proposal({ security: { ...safeSecurity, top10HolderPercent: 80 } }),
+        proposal({
+          security: { ...safeSecurity, top10HolderPercent: 80 },
+        }),
         snapshot(),
       ).reason,
     ).toBe('HOLDER_CONCENTRATION_TOO_HIGH');
@@ -123,7 +143,9 @@ describe('evaluateRisk (Rules 6, 7, 8, 11, 14)', () => {
   it('REJECTS dev wallet concentration', () => {
     expect(
       evaluateRisk(
-        proposal({ security: { ...safeSecurity, devWalletPercent: 20 } }),
+        proposal({
+          security: { ...safeSecurity, devWalletPercent: 20 },
+        }),
         snapshot(),
       ).reason,
     ).toBe('DEV_WALLET_TOO_HIGH');
@@ -228,5 +250,30 @@ describe('evaluateRisk — side-aware gating (audit fix C2)', () => {
       snapshot({ now }),
     );
     expect(r.reason).toBe('STALE_QUOTE');
+  });
+});
+
+// ── MB-00B-R1 (B-09): fail-closed unresolved-accounting entry gate ────────
+describe('evaluateRisk B-09 — unresolved-accounting entry gate', () => {
+  it('blocks BUYs while unresolved accounting exists', () => {
+    const r = evaluateRisk(proposal(), snapshot({ unresolvedAccountingCount: 1 }));
+    expect(r.allowed).toBe(false);
+    expect(r.reason).toBe('UNRESOLVED_ACCOUNTING_BLOCKED');
+  });
+
+  it('blocks BUYs when the count cannot be established (missing state)', () => {
+    const s = snapshot();
+    delete (s as Partial<RiskSnapshot>).unresolvedAccountingCount;
+    const r = evaluateRisk(proposal(), s);
+    expect(r.allowed).toBe(false);
+    expect(r.reason).toBe('ACCOUNTING_GATE_UNAVAILABLE');
+  });
+
+  it('never blocks risk-reducing exits (flatten-mode parity)', () => {
+    const r = evaluateRisk(
+      proposal({ side: 'SELL', amountSol: undefined, sellPercentBps: 10_000 }),
+      snapshot({ unresolvedAccountingCount: 4 }),
+    );
+    expect(r.allowed).toBe(true);
   });
 });

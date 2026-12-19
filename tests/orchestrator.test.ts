@@ -67,7 +67,7 @@ function mkOrch(opts: {
   const killSwitch = opts.killSwitch ?? new InMemoryKillSwitch();
   const pnl = new InMemoryPnlStore();
   const positions = new InMemoryPositionStore();
-  const riskEngine = new RiskEngine({ killSwitch, pnl, positions });
+  const riskEngine = new RiskEngine({ killSwitch, pnl, positions, unresolvedGate: { countUnresolvedAccounting: async () => 0, countUncertainTiming: async () => 0 } });
   const security = opts.security ?? new MockSecurityProvider();
   const idempotency = new IdempotencyService(new MockRedis());
   const proposals = new InMemoryProposalStore();

@@ -1,4 +1,6 @@
 import { TradeExecutor } from '../src/execution/executor';
+import { InMemoryFillBookkeeper } from '../src/execution/fillBookkeeper';
+
 import {
   PaperExecutionProvider,
   StaticPriceOracle,
@@ -98,11 +100,13 @@ function mkExecutor(oracle: SolAwarePriceOracle) {
   const killSwitch = new InMemoryKillSwitch();
   const pnl = new InMemoryPnlStore();
   const positions = new InMemoryPositionLedger();
-  const riskEngine = new RiskEngine({ killSwitch, pnl, positions });
+    const executions = new InMemoryExecutionStore();
+const riskEngine = new RiskEngine({ killSwitch, pnl, positions, unresolvedGate: executions });
+
   const proposals = new InMemoryProposalStore();
-  const executions = new InMemoryExecutionStore();
   const idempotency = new IdempotencyService(new MockRedis());
   const provider = new PaperExecutionProvider(oracle);
+  const bookkeeper = new InMemoryFillBookkeeper(positions, pnl, executions, proposals);
   const executor = new TradeExecutor({
     riskEngine,
     killSwitch,
@@ -112,17 +116,22 @@ function mkExecutor(oracle: SolAwarePriceOracle) {
     idempotency,
     provider,
     pnl,
+    bookkeeper,
   });
-  return { executor, pnl, positions, provider };
+  const execute = async (p: StoredProposal) => {
+    await proposals.save(p);
+    return executor.execute(p);
+  };
+  return { executor, execute, pnl, positions, provider };
 }
 
 describe('TradeExecutor — token-unit ledger + realized PnL (audit fix C1)', () => {
   it('BUY books TOKEN quantity at SOL-per-token cost, not SOL notional', async () => {
     // 0.05 SOL at $0.01/token and $100/SOL → 0.01/100 = 0.0001 SOL per token → 500 tokens.
-    const { executor, positions } = mkExecutor(
+    const { executor: _executor, execute, positions } = mkExecutor(
       new StaticPriceOracle({ [MINT]: 0.01 }, SOL_USD),
     );
-    await executor.execute(proposal('BUY', 'buy1'));
+    await execute(proposal('BUY', 'buy1'));
     expect(await positions.getOpenCount()).toBe(1);
     const p = await positions.get(MINT);
     expect(p).not.toBeNull();
@@ -131,11 +140,11 @@ describe('TradeExecutor — token-unit ledger + realized PnL (audit fix C1)', ()
   });
 
   it('SELL closes the position and books REALIZED PnL at an unchanged price (0)', async () => {
-    const { executor, pnl, positions } = mkExecutor(
+    const { executor: _executor, execute, pnl, positions } = mkExecutor(
       new StaticPriceOracle({ [MINT]: 0.01 }, SOL_USD),
     );
-    await executor.execute(proposal('BUY', 'c1'));
-    const r = await executor.execute(proposal('SELL', 'c2'));
+    await execute(proposal('BUY', 'c1'));
+    const r = await execute(proposal('SELL', 'c2'));
     expect(r.kind).toBe('CONFIRMED');
     expect(await positions.getOpenCount()).toBe(0);
     // Same price in and out → proceeds 0.05, cost 0.05 → PnL 0.
@@ -144,11 +153,11 @@ describe('TradeExecutor — token-unit ledger + realized PnL (audit fix C1)', ()
 
   it('price doubling between entry and exit books a POSITIVE realized PnL', async () => {
     const oracle = new MutablePriceOracle({ [MINT]: 0.01 });
-    const { executor, pnl } = mkExecutor(oracle);
-    await executor.execute(proposal('BUY', 'up1'));
+    const { executor: _executor, execute, pnl } = mkExecutor(oracle);
+    await execute(proposal('BUY', 'up1'));
 
     oracle.prices[MINT] = 0.02; // 2x
-    const r = await executor.execute(proposal('SELL', 'up2'));
+    const r = await execute(proposal('SELL', 'up2'));
     expect(r.kind).toBe('CONFIRMED');
     // Proceeds = 0.10 SOL on 0.05 cost → +0.05 SOL realized.
     expect(await pnl.getToday()).toBeCloseTo(0.05, 8);
@@ -156,22 +165,22 @@ describe('TradeExecutor — token-unit ledger + realized PnL (audit fix C1)', ()
 
   it('price collapse between entry and exit books a NEGATIVE realized PnL', async () => {
     const oracle = new MutablePriceOracle({ [MINT]: 0.01 });
-    const { executor, pnl } = mkExecutor(oracle);
-    await executor.execute(proposal('BUY', 'down1'));
+    const { executor: _executor, execute, pnl } = mkExecutor(oracle);
+    await execute(proposal('BUY', 'down1'));
 
     oracle.prices[MINT] = 0.002; // −80%
-    const r = await executor.execute(proposal('SELL', 'down2'));
+    const r = await execute(proposal('SELL', 'down2'));
     expect(r.kind).toBe('CONFIRMED');
     // Proceeds = 0.01 SOL on 0.05 cost → −0.04 SOL realized.
     expect(await pnl.getToday()).toBeCloseTo(-0.04, 8);
   });
 
   it('partial sell (sellPercentBps) closes only the requested fraction', async () => {
-    const { executor, positions, pnl } = mkExecutor(
+    const { executor: _executor, execute, positions, pnl } = mkExecutor(
       new StaticPriceOracle({ [MINT]: 0.01 }, SOL_USD),
     );
-    await executor.execute(proposal('BUY', 'part1'));
-    const r = await executor.execute(proposal('SELL', 'part2', 5_000)); // 50%
+    await execute(proposal('BUY', 'part1'));
+    const r = await execute(proposal('SELL', 'part2', 5_000)); // 50%
     expect(r.kind).toBe('CONFIRMED');
     const p = await positions.get(MINT);
     expect(p!.quantity).toBeCloseTo(250, 6);
@@ -180,20 +189,20 @@ describe('TradeExecutor — token-unit ledger + realized PnL (audit fix C1)', ()
   });
 
   it('REJECTS a SELL with no open position before submission (pre-submit)', async () => {
-    const { executor, pnl } = mkExecutor(
+    const { executor: _executor, execute, pnl } = mkExecutor(
       new StaticPriceOracle({ [MINT]: 0.01 }, SOL_USD),
     );
-    const r = await executor.execute(proposal('SELL', 'sell_no_pos'));
+    const r = await execute(proposal('SELL', 'sell_no_pos'));
     expect(r.kind).toBe('REJECTED');
     expect(r.kind === 'REJECTED' && r.reason).toBe('NO_OPEN_POSITION');
     expect(await pnl.getToday()).toBe(0);
   });
 
   it('BUY does not touch daily PnL', async () => {
-    const { executor, pnl } = mkExecutor(
+    const { executor: _executor, execute, pnl } = mkExecutor(
       new StaticPriceOracle({ [MINT]: 0.01 }, SOL_USD),
     );
-    await executor.execute(proposal('BUY', 'buy_only'));
+    await execute(proposal('BUY', 'buy_only'));
     expect(await pnl.getToday()).toBe(0);
   });
 });

@@ -3,10 +3,18 @@ import { RiskEngine } from '../risk/engine';
 import { KillSwitchStore } from '../state/killSwitch';
 import { PositionLedger } from '../state/positions/types';
 import { ProposalStore, StoredProposal } from '../state/proposals';
-import { ExecutionStore, StoredExecution } from '../state/executions';
+import {
+  ExecutionStore,
+  StoredExecution,
+  FailedTxExpenseStore,
+  assertFailedExecutionBinding,
+  buildFailedTxExpenseRecord,
+} from '../state/executions';
 import { PnlStore } from '../state/dailyPnl';
 import { IdempotencyService } from '../infra/idempotency';
 import { ExecutionProvider } from './types';
+import { FillBookkeeper, FillBookingInput, buildExecutionEvidence } from './fillBookkeeper';
+import { synchronousProposalPromotion } from '../state/proposals';
 import { logger } from '../utils/logger';
 
 export interface TradeExecutorDeps {
@@ -18,6 +26,19 @@ export interface TradeExecutorDeps {
   idempotency: IdempotencyService;
   provider: ExecutionProvider;
   pnl: PnlStore;
+  /**
+   * MB-00B: THE canonical fill bookkeeper — the immediate confirm path
+   * books through the SAME accounting engine as the reconciliation runner
+   * (one atomic transaction, identity binding, exact integers).
+   */
+  bookkeeper: FillBookkeeper;
+  /**
+   * MB-00B-R2 (B-14): immutable exact expense ledger for VERIFIED
+   * failed-transaction fees (the fee a landed-but-failed tx still paid).
+   * Absent = expenses are not recorded (an error is logged when fee
+   * evidence exists) — wiring the store is part of production bootstrap.
+   */
+  failedTxExpenses?: FailedTxExpenseStore;
 }
 
 export type ExecuteResult =
@@ -145,9 +166,21 @@ export class TradeExecutor {
       // pre-submit rejection (safe to retry later, unlike a fill with no
       // position on record).
       let sellTokenAmount: number | undefined;
+      let sellTokenAmountRaw: string | undefined;
       if (proposal.proposal.side === 'SELL') {
-        const held = await this.deps.positions.get(proposal.proposal.tokenMint);
-        if (!held || held.quantity <= 0) {
+        // MB-00B: sizing is computed from the AUTHORITATIVE exact position
+        // (integer base units) by exact bps arithmetic — floor, never
+        // oversell. A position whose units cannot be established
+        // (LEGACY_AMBIGUOUS) refuses to trade rather than being sized from
+        // a float of unknown unit.
+        const exactPosition = await this.deps.positions.getExact(
+          proposal.proposal.tokenMint,
+        );
+        if (
+          !exactPosition ||
+          exactPosition.costBasisState !== 'EXACT' ||
+          BigInt(exactPosition.quantityRaw) <= 0n
+        ) {
           await this.deps.idempotency.release(
             this.execKey(proposal.tradeRequestId),
           );
@@ -156,10 +189,16 @@ export class TradeExecutor {
               event: 'SELL_NO_POSITION',
               tradeRequestId: proposal.tradeRequestId,
               tokenMint: proposal.proposal.tokenMint,
+              ambiguous: exactPosition ? exactPosition.costBasisState : null,
             },
-            'Sell rejected — no open position on record',
+            'Sell rejected — no open position on record (or units ambiguous)',
           );
-          return { kind: 'REJECTED', reason: 'NO_OPEN_POSITION' };
+          return {
+            kind: 'REJECTED',
+            reason: exactPosition && exactPosition.costBasisState !== 'EXACT'
+              ? 'POSITION_UNITS_AMBIGUOUS'
+              : 'NO_OPEN_POSITION',
+          };
         }
         // MB-00A (audit C4): fail closed. The sizing contract guarantees an
         // integer 1..10000 sellPercentBps on every SELL proposal; a missing
@@ -181,7 +220,14 @@ export class TradeExecutor {
           );
           return { kind: 'REJECTED', reason: 'INVALID_SELL_PERCENT_BPS' };
         }
-        sellTokenAmount = held.quantity * (pct / 10_000);
+        const heldRaw = BigInt(exactPosition.quantityRaw);
+        sellTokenAmountRaw = ((heldRaw * BigInt(pct)) / 10_000n).toString();
+        // Display float for the legacy provider interface (derived, exact
+        // raw remains authoritative via tokenAmountRaw).
+        sellTokenAmount =
+          Number(exactPosition.quantityRaw) > Number.MAX_SAFE_INTEGER
+            ? undefined
+            : Number(sellTokenAmountRaw) / 10 ** exactPosition.tokenDecimals;
       }
 
       // Stage 5: provider safety gate (Rule 34)
@@ -204,6 +250,9 @@ export class TradeExecutor {
             ? proposal.proposal.amountSol
             : undefined,
         tokenAmount: sellTokenAmount,
+        // MB-00B: EXACT integer base units when the position is EXACT —
+        // providers must prefer this over the float tokenAmount.
+        tokenAmountRaw: sellTokenAmountRaw,
         maxSlippageBps: proposal.proposal.expectedSlippageBps,
         maxPriceImpactBps: proposal.proposal.expectedPriceImpactBps,
         quoteFetchedAt: proposal.proposal.quoteFetchedAt,
@@ -241,9 +290,22 @@ export class TradeExecutor {
 
       await this.deps.executions.save(stored);
 
+      // MB-00B-R2 (B-14): a transaction that landed and FAILED on-chain
+      // still paid its network fee — the exact verified expense is recorded
+      // immutably (idempotent by signature). NO position is ever created
+      // for a failed trade: booking runs exclusively on CONFIRMED outcomes.
+      if (outcome.status === 'FAILED') {
+        await this.recordFailedTxExpense(proposal, stored, outcome);
+      }
+
       if (outcome.status === 'CONFIRMED') {
-        await this.deps.proposals.updateStatus(proposal.id, 'EXECUTED');
-        await this.bookConfirmedFill(proposal, outcome);
+        // MB-00B-R2 (B-15): network confirmation is NOT financial completion.
+        // The proposal is marked CONFIRMED (landed on-chain, fill not yet
+        // booked); EXECUTED is applied by the canonical bookkeeper ATOMICALLY
+        // with the financial mutation — a crash between confirmation and
+        // booking can never leave a proposal EXECUTED with unbooked money.
+        await this.deps.proposals.updateStatus(proposal.id, 'CONFIRMED');
+        await this.bookConfirmedFill(proposal, stored, outcome);
         logger.info(
           {
             event: 'EXECUTION_CONFIRMED',
@@ -346,61 +408,160 @@ export class TradeExecutor {
     }
   }
 
+  /**
+   * MB-00B: the confirm path books through THE canonical FillBookkeeper —
+   * the same atomic, identity-bound, exact-integer accounting engine the
+   * reconciliation runner uses. There is no competing ledger write anymore.
+   *
+   * Failure model: a booking failure (including a CONFIRMED outcome without
+   * exact amounts — never booked from floats) leaves the execution
+   * CONFIRMED-but-unbooked: the persistent repair queue. Nothing is
+   * clamped, nothing is fabricated.
+   */
   private async bookConfirmedFill(
     proposal: StoredProposal,
+    execution: StoredExecution,
     outcome: {
-      filledAmountSol: number;
-      filledTokenAmount: number;
       txSignature: string;
+      considerationLamports?: string;
+      feeLamports?: string;
+      rentLamports?: string;
+      walletDeltaLamports?: string;
+      otherAttributedNetFlowLamports?: string;
+      tokenQuantityRaw?: string;
+      tokenDeltaRaw?: string;
+      tokenDecimals?: number;
+      verifiedExecutedAtMs?: number;
+      status: string;
     },
   ): Promise<void> {
     try {
-      const tokens = outcome.filledTokenAmount;
-      const sol = outcome.filledAmountSol;
-      if (!(tokens > 0) || !(sol > 0)) {
+      if (
+        outcome.considerationLamports === undefined ||
+        outcome.feeLamports === undefined ||
+        outcome.rentLamports === undefined ||
+        outcome.walletDeltaLamports === undefined ||
+        outcome.otherAttributedNetFlowLamports === undefined ||
+        outcome.tokenDeltaRaw === undefined ||
+        outcome.tokenQuantityRaw === undefined ||
+        outcome.tokenDecimals === undefined ||
+        BigInt(outcome.considerationLamports) <= 0n ||
+        BigInt(outcome.tokenQuantityRaw) <= 0n
+      ) {
+        // Fail-closed: a CONFIRMED fill without the complete authoritative
+        // signed evidence cannot be booked — it stays in the repair queue
+        // instead of a fabricated position.
         throw new Error(
-          `UNUSABLE_FILL_AMOUNTS(tokens=${tokens}, sol=${sol}) — refusing to book a fabricated position`,
+          'UNUSABLE_FILL_AMOUNTS(signed fill evidence missing) — refusing to book a fabricated position',
         );
       }
 
-      if (proposal.proposal.side === 'BUY') {
-        await this.deps.positions.open({
-          tokenMint: proposal.proposal.tokenMint,
-          tradeRequestId: proposal.tradeRequestId,
-          quantity: tokens,
-          priceSol: sol / tokens,
-          signature: outcome.txSignature,
-        });
-      } else {
-        const held = await this.deps.positions.get(proposal.proposal.tokenMint);
-        if (!held || held.quantity <= 0) {
-          logger.warn(
-            {
-              event: 'SELL_WITHOUT_POSITION',
-              tradeRequestId: proposal.tradeRequestId,
-            },
-            'Sell filled but no position was on record',
-          );
-          return;
+      // MB-00B-R1 (B-02): the consideration-plus-fee reconstruction fallback
+      // is REMOVED. The authoritative SIGNED wallet delta comes from the
+      // provider (chain pre/post balances); the canonical bookkeeper
+      // validates the signed balance equation
+      //   walletDelta = tradeFlow − fees − signedRent + otherAttributedNetFlow
+      // before any financial mutation. Missing or inconsistent evidence
+      // never books.
+
+      const booking: FillBookingInput = {
+        executionId: execution.id,
+        proposalId: proposal.id,
+        tradeRequestId: proposal.tradeRequestId,
+        tokenMint: proposal.proposal.tokenMint,
+        side: proposal.proposal.side,
+        considerationLamports: outcome.considerationLamports,
+        feeLamports: outcome.feeLamports,
+        rentLamports: outcome.rentLamports,
+        walletDeltaLamports: outcome.walletDeltaLamports,
+        otherAttributedNetFlowLamports: outcome.otherAttributedNetFlowLamports,
+        tokenQuantityRaw: outcome.tokenQuantityRaw,
+        tokenDeltaRaw: outcome.tokenDeltaRaw,
+        tokenDecimals: outcome.tokenDecimals,
+        txSignature: outcome.txSignature || execution.txSignature,
+        executedAt: execution.executedAt,
+        ...(outcome.verifiedExecutedAtMs !== undefined
+          ? { verifiedExecutedAtMs: outcome.verifiedExecutedAtMs }
+          : {}),
+      };
+
+      const applied = await this.deps.bookkeeper.applyConfirmedFill(booking);
+      if (applied.alreadyBooked) {
+        // ── MB-00B-R5 (R5-01): the SAME ONE AUTHORITATIVE CONVERGENCE
+        // TRANSACTION the reconciliation runner uses — no separate
+        // classification-then-promotion operations. The convergence locks
+        // and validates the execution and the proposal rows plus the ledger
+        // evidence, applies or verifies the booking classification, promotes
+        // the proposal only after the financial convergence is established,
+        // verifies the affected rows and commits; any refusal rolls the
+        // whole convergence back (the execution stays unclassified in the
+        // persistent repair queue — never a false financial completion).
+        //   LEGACY    → converge the legacy classification.
+        //   CANONICAL → the CANONICAL LEDGER RECOVERY: converge the canonical
+        //               booking stamp; a pre-existing canonical fill is NEVER
+        //               mis-classified BOOKED_LEGACY.
+        //   NULL      → unresolved: the provenance cannot be established —
+        //               the execution stays unclassified (repair queue).
+        if (applied.evidence === 'LEDGER') {
+          let convergence;
+          if (applied.ledgerProvenance === 'LEGACY') {
+            convergence = await this.deps.executions.convergeReconciliation(
+              { mode: 'LEGACY', executionId: execution.id },
+              synchronousProposalPromotion(this.deps.proposals),
+            );
+          } else if (applied.ledgerProvenance === 'CANONICAL') {
+            convergence = await this.deps.executions.convergeReconciliation(
+              {
+                mode: 'CANONICAL',
+                executionId: execution.id,
+                evidence: buildExecutionEvidence(booking),
+                bookedAt: Date.now(),
+              },
+              synchronousProposalPromotion(this.deps.proposals),
+            );
+          } else {
+            logger.error(
+              {
+                event: 'BOOKING_LEDGER_PROVENANCE_UNKNOWN',
+                tradeRequestId: proposal.tradeRequestId,
+              },
+              'Ledger evidence provenance cannot be established — execution stays unclassified in the repair queue',
+            );
+            return;
+          }
+          if (convergence.kind !== 'CONVERGED') {
+            logger.error(
+              {
+                event: 'BOOKING_CONVERGENCE_REFUSED',
+                tradeRequestId: proposal.tradeRequestId,
+                convergence,
+              },
+              'Immediate-path convergence refused — execution stays unclassified in the repair queue, nothing counted',
+            );
+            return;
+          }
         }
-        const qty = Math.min(tokens, held.quantity);
-        const closeResult = await this.deps.positions.close({
-          tokenMint: proposal.proposal.tokenMint,
-          tradeRequestId: proposal.tradeRequestId,
-          quantity: qty,
-          priceSol: sol / qty,
-          signature: outcome.txSignature,
-        });
-        await this.deps.pnl.addSol(closeResult.realizedPnlSol);
         logger.info(
           {
-            event: 'PNL_RECORDED',
+            event: 'BOOKING_IDEMPOTENT_SKIP',
             tradeRequestId: proposal.tradeRequestId,
-            realizedSol: closeResult.realizedPnlSol,
+            evidence: applied.evidence,
+            ledgerProvenance: applied.ledgerProvenance ?? undefined,
           },
-          'Realized PnL recorded',
+          'Fill already booked — idempotent re-run, nothing double-counted',
         );
+        return;
       }
+      logger.info(
+        {
+          event: 'FILL_BOOKED',
+          tradeRequestId: proposal.tradeRequestId,
+          side: proposal.proposal.side,
+          considerationLamports: booking.considerationLamports,
+          tokenQuantityRaw: booking.tokenQuantityRaw,
+        },
+        'Confirmed fill booked via canonical bookkeeper (exact accounting)',
+      );
     } catch (err) {
       logger.error(
         {
@@ -408,7 +569,82 @@ export class TradeExecutor {
           tradeRequestId: proposal.tradeRequestId,
           err,
         },
-        'Failed to reconcile position/PnL — gate will be stale until corrected',
+        'Booking failed — execution stays CONFIRMED-but-unbooked (persistent repair queue; new BUYs blocked until drained)',
+      );
+    }
+  }
+
+  /**
+   * MB-00B-R2 (B-14): immutable exact expense accounting for VERIFIED
+   * failed-transaction fees. Only a landed-but-FAILED transaction with its
+   * on-chain meta.fee evidence qualifies; a pre-submit failure (never
+   * broadcast) or unavailable fee evidence records NOTHING — the expense is
+   * never estimated. Durable pre-broadcast identity (which execution owns a
+   * broadcast attempt before any outcome exists) remains the MB-00C
+   * dependency and is deliberately not simulated here.
+   */
+  private async recordFailedTxExpense(
+    proposal: StoredProposal,
+    execution: StoredExecution,
+    outcome: { txSignature: string; failedFeeLamports?: string; verifiedFailedAtMs?: number },
+  ): Promise<void> {
+    if (
+      !outcome.failedFeeLamports ||
+      !/^\d+$/.test(outcome.failedFeeLamports) ||
+      !outcome.txSignature ||
+      outcome.txSignature === ''
+    ) {
+      return; // no verified fee evidence — nothing is recorded, nothing invented
+    }
+    if (!this.deps.failedTxExpenses) {
+      logger.error(
+        {
+          event: 'FAILED_TX_EXPENSE_UNRECORDED',
+          tradeRequestId: proposal.tradeRequestId,
+          txSignature: outcome.txSignature,
+          feeLamports: outcome.failedFeeLamports,
+        },
+        'Verified failed-tx fee evidence present but no expense ledger is wired — manual accounting required',
+      );
+      return;
+    }
+    try {
+      // MB-00B-R3 (finding 5): the expense binds to a GENUINE FAILED
+      // execution identity — the persisted execution row must exist with
+      // status FAILED and carry the SAME transaction signature.
+      await assertFailedExecutionBinding(this.deps.executions, execution.id, outcome.txSignature);
+      // MB-00B-R3 (finding 3): the accounting date follows the authoritative
+      // B-08 policy — the chain-verified failure time when the RPC supplied
+      // the TOP-LEVEL blockTime, else the execution's persisted SUBMISSION
+      // time. Date.now() (observation time) is NEVER labeled chain-verified.
+      const record = buildFailedTxExpenseRecord({
+        executionId: execution.id,
+        proposalId: proposal.id,
+        tradeRequestId: proposal.tradeRequestId,
+        txSignature: outcome.txSignature,
+        feeLamports: outcome.failedFeeLamports,
+        ...(outcome.verifiedFailedAtMs !== undefined ? { verifiedFailedAtMs: outcome.verifiedFailedAtMs } : {}),
+        submissionTimeMs: execution.executedAt,
+      });
+      await this.deps.failedTxExpenses.recordFailedTxExpense(record);
+      logger.warn(
+        {
+          event: 'FAILED_TX_EXPENSE_RECORDED',
+          tradeRequestId: proposal.tradeRequestId,
+          txSignature: outcome.txSignature,
+          feeLamports: outcome.failedFeeLamports,
+          verifiedTime: record.verifiedAtMs !== undefined ? 'chain-verified' : 'uncertain(submission-date policy)',
+        },
+        'Verified failed-transaction fee recorded as an immutable expense (no position created)',
+      );
+    } catch (err) {
+      logger.error(
+        {
+          event: 'FAILED_TX_EXPENSE_RECORD_FAILED',
+          tradeRequestId: proposal.tradeRequestId,
+          err,
+        },
+        'Failed to persist the failed-transaction expense — the execution row still records the failure',
       );
     }
   }

@@ -2,13 +2,16 @@ import { RiskEngine } from '../risk/engine';
 import { ProposalOrchestrator } from '../orchestrator/orchestrator';
 import { TradeExecutor } from '../execution/executor';
 import { PaperExecutionProvider, StaticPriceOracle } from '../execution/paper';
+import { InMemoryFillBookkeeper } from '../execution/fillBookkeeper';
 import { MockSecurityProvider } from '../security';
 import { IdempotencyService, RedisLike } from '../infra/idempotency';
 import { InMemoryKillSwitch } from '../state/killSwitch';
+import { assertCoherentAccountingCluster } from '../state/inMemoryAccountingGate';
 import { InMemoryPnlStore } from '../state/dailyPnl';
 import { InMemoryPositionLedger } from '../state/positions/inMemoryLedger';
 import { InMemoryProposalStore } from '../state/proposals';
 import { InMemoryExecutionStore } from '../state/executions';
+import { inMemoryLegacyLedgerWitness } from '../state/legacyWitness';
 import { InMemorySignalStore } from '../state/signals';
 
 /** In-memory Redis for local paper runs. Real runs use ioredis. */
@@ -34,19 +37,43 @@ export function buildPaperApp(prices: Record<string, number> = {}) {
   const pnl = new InMemoryPnlStore();
   const positions = new InMemoryPositionLedger();
   const proposals = new InMemoryProposalStore();
-  const executions = new InMemoryExecutionStore();
+  const executions = new InMemoryExecutionStore(
+    inMemoryLegacyLedgerWitness(positions, proposals),
+  );
   const signals = new InMemorySignalStore();
   const idempotency = new IdempotencyService(new LocalRedis());
   const security = new MockSecurityProvider();
   const oracle = new StaticPriceOracle(prices);
   const provider = new PaperExecutionProvider(oracle);
 
-  const riskEngine = new RiskEngine({ killSwitch, pnl, positions });
+  const riskEngine = new RiskEngine({ killSwitch, pnl, positions, unresolvedGate: executions });
   const orchestrator = new ProposalOrchestrator({
     riskEngine, security, idempotency, proposals, signals,
   });
+  // MB-00B: the confirm path books through the canonical bookkeeper.
+  const bookkeeper = new InMemoryFillBookkeeper(
+    positions,
+    pnl,
+    executions,
+    proposals,
+  );
+  // MB-00B-R7: the paper cluster is verified COHERENT at the composition
+  // root — every financial store constructed here participates in ONE
+  // accounting transaction gate. A future explicit-gate construction that
+  // splits the cluster fails at STARTUP, before the first financial
+  // operation (the operation boundaries refuse too — this is the
+  // fail-fast layer). No failed-fee expense store exists in paper mode:
+  // simulation failures carry no on-chain fee obligation
+  // (PAPER_TX_SIGNATURE_PREFIX is excluded from completeness).
+  assertCoherentAccountingCluster('paper in-memory accounting cluster', [
+    { label: 'positions', store: positions },
+    { label: 'pnl', store: pnl },
+    { label: 'executions', store: executions },
+    { label: 'proposals', store: proposals },
+  ]);
   const executor = new TradeExecutor({
     riskEngine, killSwitch, positions, proposals, executions, idempotency, provider, pnl,
+    bookkeeper,
   });
 
   return {
