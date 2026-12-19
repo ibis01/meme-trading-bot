@@ -6,6 +6,7 @@ import {
   VersionedMessage,
 } from '@solana/web3.js';
 import bs58 from 'bs58';
+import { createHash } from 'crypto';
 import { config } from '../config';
 import { ExecutionProvider, ExecutionRequest, ExecutionOutcome } from './types';
 import { JupiterClient, SOL_MINT, JupiterError } from './jupiter';
@@ -17,6 +18,7 @@ import {
 import { deriveExactFillFromTransaction, DerivableTransaction } from './fillDerivation';
 import { exactLamportsFromDisplay } from '../financial/exact';
 import { logger } from '../utils/logger';
+import { TransactionAttemptStore } from '../state/txAttempts';
 
 /**
  * Rule 11 live execution pipeline:
@@ -52,6 +54,17 @@ export interface LiveExecutionProviderDeps {
   /** Injectable clock/sleep for deterministic tests. */
   now?: () => number;
   sleepImpl?: (ms: number) => Promise<void>;
+  /**
+   * MB-00C: the durable pre-broadcast attempt ledger. REQUIRED for live
+   * broadcast (assertEnabled refuses a live provider without it): the
+   * provider records MESSAGE_BUILT → SIGNED → BROADCAST_STARTED →
+   * SIGNATURE_RETURNED into it — BROADCAST_STARTED is persisted BEFORE the
+   * send call and a failed persistence REFUSES the send, so a lower phase
+   * provably never broadcast and a restart resumes with the same identity.
+   * Signed material is never persisted (Rule 12) — only the sha256 of the
+   * UNSIGNED message and the returned signature.
+   */
+  attempts?: TransactionAttemptStore;
 }
 
 export class LiveExecutionProvider implements ExecutionProvider {
@@ -72,6 +85,19 @@ export class LiveExecutionProvider implements ExecutionProvider {
     if (!config.WALLET_PRIVATE_KEY) {
       throw new Error('LIVE_PROVIDER_MISSING_WALLET_PRIVATE_KEY');
     }
+    // MB-00C (fail-closed): a live broadcast may NEVER run without the
+    // durable pre-broadcast attempt ledger — a broadcast without a durable
+    // identity is an unrecoverable blind spot after any crash. The
+    // composition roots always wire it; its absence is a misconfigured
+    // composition and refuses every broadcast.
+    if (!this.deps.attempts) {
+      throw new Error('LIVE_BROADCAST_ATTEMPT_LEDGER_REQUIRED');
+    }
+  }
+
+  /** MB-00C: the PUBLIC wallet identity for the attempt ledger (never a secret). */
+  publicIdentity(): string {
+    return this.deps.wallet.publicKey.toBase58();
   }
 
   async execute(req: ExecutionRequest): Promise<ExecutionOutcome> {
@@ -162,7 +188,7 @@ export class LiveExecutionProvider implements ExecutionProvider {
       return fail('FAILED', reason);
     }
 
-    // ── Stage 2: VALIDATE (price impact + freshness) ─────────────────────
+    // ── Stage 2: VALIDATE (price impact + freshness) ───────────────────
     // Audit fix #1 (CRITICAL, fail closed): missing or malformed price-impact
     // evidence can NEVER pass the gate. The old code coerced absent data to
     // 0 bps and let unparseable values (null) through — a corrupted or
@@ -183,7 +209,7 @@ export class LiveExecutionProvider implements ExecutionProvider {
       return fail('FAILED', `PRICE_IMPACT_EXCEEDED:${impactBps}bps`);
     }
 
-    // ── Stage 3: BUILD (Jupiter /swap) + SIGN ────────────────────────────
+    // ── Stage 3: BUILD (Jupiter /swap) + SIGN ──────────────────────────
     let swapTx;
     try {
       swapTx = await this.deps.jupiter.getSwap({
@@ -212,7 +238,29 @@ export class LiveExecutionProvider implements ExecutionProvider {
         return fail('FAILED', `TX_GUARD_REJECTED:${guard.reason}`);
       }
 
+      // ── MB-00C Stage 3.6: durable MESSAGE_BUILT identity — the sha256 of
+      // the UNSIGNED message binds the attempt to the exact payload before
+      // the key ever touches it. A failed persistence REFUSES to proceed
+      // (pre-broadcast: nothing was sent, the refusal is safe).
+      const builtReason = await this.recordAttemptProgression(req, 'MESSAGE_BUILT', {
+        messageHash: createHash('sha256')
+          .update(Buffer.from(tx.message.serialize()))
+          .digest('hex'),
+      });
+      if (builtReason !== null) {
+        return fail('FAILED', builtReason);
+      }
+
       tx.sign([this.deps.wallet]);
+
+      // ── MB-00C Stage 3.7: durable SIGNED progression — the fact of signing
+      // is recorded; the signed material itself is NEVER logged, serialized
+      // or persisted anywhere (Rule 12).
+      const signedReason = await this.recordAttemptProgression(req, 'SIGNED', undefined);
+      if (signedReason !== null) {
+        return fail('FAILED', signedReason);
+      }
+
       signedTxB64 = Buffer.from(tx.serialize()).toString('base64');
     } catch (err) {
       logger.error({ event: 'LIVE_EXECUTION_FAILED', tradeRequestId: req.tradeRequestId, reason: 'TX_DESERIALIZE_OR_SIGN_FAILED', err }, 'Failed to deserialize/sign the swap transaction');
@@ -225,7 +273,7 @@ export class LiveExecutionProvider implements ExecutionProvider {
       return fail('FAILED', 'QUOTE_STALE');
     }
 
-    // ── Stage 4: SIMULATE (mandatory, Rule 11) ───────────────────────────
+    // ── Stage 4: SIMULATE (mandatory, Rule 11) ───────────────────────
     const sim = await this.deps.rpc.simulateTransaction(signedTxB64);
     if (sim === null) {
       // RPC unreachable — we cannot prove the tx would fail, and we have not
@@ -251,7 +299,17 @@ export class LiveExecutionProvider implements ExecutionProvider {
       return fail('FAILED', 'QUOTE_STALE_AT_SUBMIT');
     }
 
-    // ── Stage 5: SUBMIT ──────────────────────────────────────────────────
+    // ── Stage 5: SUBMIT ──────────────────────────────────────────────
+    // MB-00C: BROADCAST_STARTED is persisted BEFORE the send call — a failed
+    // persistence REFUSES the send, so a persisted phase below this point
+    // provably never broadcast (the documented safe-release class), and an
+    // attempt at this phase is an unresolved obligation even when the
+    // process dies before the RPC responds.
+    const broadcastReason = await this.recordAttemptProgression(req, 'BROADCAST_STARTED', undefined);
+    if (broadcastReason !== null) {
+      return fail('FAILED', broadcastReason);
+    }
+
     let signature: string | null = null;
     try {
       signature = await this.deps.rpc.sendTransaction(signedTxB64, { skipPreflight: true, maxRetries: 0 });
@@ -270,7 +328,25 @@ export class LiveExecutionProvider implements ExecutionProvider {
       return fail('FAILED', 'SEND_REJECTED_BY_RPC');
     }
 
-    // ── Stage 6: CONFIRM (bounded polling) ───────────────────────────────
+    // MB-00C: the returned signature is persisted IMMEDIATELY (preserved
+    // even when later provider steps fail). Best-effort: the signature is
+    // already on the network — a persistence failure here cannot be refused,
+    // it is logged and healed by the executor's binding + the recovery pass
+    // (the execution row carries the signature; the attempt converges to it).
+    const signatureReason = await this.recordAttemptProgression(req, 'SIGNATURE_RETURNED', { signature });
+    if (signatureReason !== null) {
+      logger.error(
+        {
+          event: 'ATTEMPT_SIGNATURE_PERSIST_FAILED',
+          tradeRequestId: req.tradeRequestId,
+          signature,
+          reason: signatureReason,
+        },
+        'The returned signature could not be persisted on the attempt — the execution binding and the recovery pass converge the identity; nothing is lost',
+      );
+    }
+
+    // ── Stage 6: CONFIRM (bounded polling) ───────────────────────────
     const deadline = this.now() + this.deps.confirmTimeoutMs;
     const commitment = this.deps.commitment ?? 'confirmed';
     while (this.now() < deadline) {
@@ -320,7 +396,7 @@ export class LiveExecutionProvider implements ExecutionProvider {
       }
       const rank = statusRank(st.confirmationStatus);
       if (rank >= statusRank(commitment)) {
-        // ── Stage 7: VERIFY STATE (derive REAL fills from the chain) ─────
+        // ── Stage 7: VERIFY STATE (derive REAL fills from the chain) ───
         return await this.verifyFill(req, signature, isBuy, tokenDecimals, fail);
       }
       // processed but not confirmed yet — keep polling
@@ -394,7 +470,7 @@ export class LiveExecutionProvider implements ExecutionProvider {
       return fail('UNKNOWN', 'VERIFY_WALLET_NOT_IN_TX');
     }
 
-    // ── SOL/token fill accounting — MB-00B EXACT derivation ─────────
+    // ── SOL/token fill accounting — MB-00B EXACT derivation ─────
     // The canonical exact derivation (shared with the delayed
     // reconciliation path) produces integer lamports and integer base
     // units: consideration (trade-only SOL), fee, rent, token raw — no
@@ -448,6 +524,39 @@ export class LiveExecutionProvider implements ExecutionProvider {
         ? { verifiedExecutedAtMs: blockTime * 1000 }
         : {}),
     };
+  }
+
+  /**
+   * MB-00C: records one lifecycle progression on the trade request's durable
+   * attempt. Returns a fail-closed refusal reason, or null on success.
+   * Unwired ledger = the pre-MB-00C behavior (null) — but a WIRED ledger
+   * without the executor's PREPARED row is a contract violation and refuses
+   * the broadcast step (ATTEMPT_IDENTITY_MISSING).
+   */
+  private async recordAttemptProgression(
+    req: ExecutionRequest,
+    phase: 'MESSAGE_BUILT' | 'SIGNED' | 'BROADCAST_STARTED' | 'SIGNATURE_RETURNED',
+    payload?: { messageHash?: string; signature?: string },
+  ): Promise<string | null> {
+    if (!this.deps.attempts) return null;
+    try {
+      const attempt = await this.deps.attempts.getByRequestId(req.tradeRequestId);
+      if (!attempt) {
+        logger.error(
+          { event: 'ATTEMPT_IDENTITY_MISSING', tradeRequestId: req.tradeRequestId, phase },
+          'The attempt ledger is wired but no durable identity exists for this trade request — refusing the broadcast step (the executor must prepare the attempt first)',
+        );
+        return 'ATTEMPT_IDENTITY_MISSING';
+      }
+      await this.deps.attempts.recordProgression(attempt.id, phase, payload, Date.now());
+      return null;
+    } catch (err) {
+      logger.error(
+        { event: 'ATTEMPT_PROGRESSION_FAILED', tradeRequestId: req.tradeRequestId, phase, err },
+        'Attempt progression persistence failed — refusing to advance the broadcast (fail closed; the attempt identity stays resumable)',
+      );
+      return 'ATTEMPT_LEDGER_UNAVAILABLE';
+    }
   }
 
   /**
