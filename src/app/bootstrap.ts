@@ -6,6 +6,7 @@ import { InMemoryFillBookkeeper } from '../execution/fillBookkeeper';
 import { MockSecurityProvider } from '../security';
 import { IdempotencyService, RedisLike } from '../infra/idempotency';
 import { InMemoryKillSwitch } from '../state/killSwitch';
+import { assertCoherentAccountingCluster } from '../state/inMemoryAccountingGate';
 import { InMemoryPnlStore } from '../state/dailyPnl';
 import { InMemoryPositionLedger } from '../state/positions/inMemoryLedger';
 import { InMemoryProposalStore } from '../state/proposals';
@@ -56,6 +57,20 @@ export function buildPaperApp(prices: Record<string, number> = {}) {
     executions,
     proposals,
   );
+  // MB-00B-R7: the paper cluster is verified COHERENT at the composition
+  // root — every financial store constructed here participates in ONE
+  // accounting transaction gate. A future explicit-gate construction that
+  // splits the cluster fails at STARTUP, before the first financial
+  // operation (the operation boundaries refuse too — this is the
+  // fail-fast layer). No failed-fee expense store exists in paper mode:
+  // simulation failures carry no on-chain fee obligation
+  // (PAPER_TX_SIGNATURE_PREFIX is excluded from completeness).
+  assertCoherentAccountingCluster('paper in-memory accounting cluster', [
+    { label: 'positions', store: positions },
+    { label: 'pnl', store: pnl },
+    { label: 'executions', store: executions },
+    { label: 'proposals', store: proposals },
+  ]);
   const executor = new TradeExecutor({
     riskEngine, killSwitch, positions, proposals, executions, idempotency, provider, pnl,
     bookkeeper,

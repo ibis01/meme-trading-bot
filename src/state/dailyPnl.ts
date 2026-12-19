@@ -3,8 +3,10 @@ import { lamports, Lamports, shiftUtcDate } from '../financial/exact';
 import { DayObligationCounts, DayObligationProbe } from './executions';
 import {
   AccountingGate,
+  accountingGateOf,
   applyAccountingGate,
   GateParticipatingStore,
+  gateCoherenceRefusal,
   sharedInMemoryAccountingGate,
 } from './inMemoryAccountingGate';
 
@@ -190,6 +192,29 @@ export class InMemoryPnlStore implements PnlStore, ExactPnlStore, GateParticipat
   }
 
   wireObligations(probe: DayObligationProbe): void {
+    // MB-00B-R7: the day-completeness probe reads OTHER financial stores
+    // (the execution obligation counts + the expense ledger) from INSIDE
+    // this store's gated day-check methods. A gate-participating probe
+    // store in a DIFFERENT gate would let the synchronous obligation read
+    // observe a mid-transaction state — refused fail closed (typed
+    // configuration error, consistent with every other coherence boundary).
+    // A probe that participates in NO gate (a test closure / a composition-
+    // root adapter over gated stores) cannot be verified here; the
+    // production composition roots assert the WHOLE cluster coherence at
+    // startup (assertCoherentAccountingCluster, MB-00B-R7).
+    const probeGate = accountingGateOf(probe);
+    if (probeGate !== null && probeGate !== this.accountingGate) {
+      throw new Error(
+        gateCoherenceRefusal(
+          'the day-completeness probe reads other financial stores inside this store\'s gated day checks and must participate in the SAME accounting transaction gate as the PnL store it feeds',
+          {
+            coherent: false,
+            kind: 'MIXED_GATES',
+            detail: `the participating stores must share ONE accounting gate (got probe=${probeGate.name}, pnl=${this.accountingGate.name})`,
+          },
+        ),
+      );
+    }
     this.obligations = probe;
   }
 

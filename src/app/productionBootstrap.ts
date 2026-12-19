@@ -28,6 +28,7 @@ import {
   PostgresPnlStore,
   PnlStore,
 } from '../state/dailyPnl';
+import { assertCoherentAccountingCluster } from '../state/inMemoryAccountingGate';
 import { InMemoryPositionLedger } from '../state/positions/inMemoryLedger';
 import { PostgresPositionLedger } from '../state/positions/postgresLedger';
 import { PositionLedger } from '../state/positions/types';
@@ -91,6 +92,8 @@ export interface ProductionApp {
   orchestrator: ProposalOrchestrator;
   executor: TradeExecutor;
   storeBackend: 'postgres' | 'memory';
+  /** MB-00B-R7: the immutable failed-fee expense ledger (cluster member). */
+  failedTxExpenses: FailedTxExpenseStore;
   /** Phase 2 advisory debate layer. Undefined when DEBATE_MODE=off. */
   debateAdvisor?: DebateAdvisor;
 }
@@ -334,6 +337,22 @@ export function buildProductionApp(): ProductionApp {
   if (storeBackend === 'memory') {
     const memPnl = pnl as InMemoryPnlStore;
     const memExecutions = executions as InMemoryExecutionStore;
+    // MB-00B-R7: the in-memory accounting cluster is verified COHERENT at
+    // the composition root — ALL FIVE financial stores participate in ONE
+    // accounting transaction gate. A future explicit-gate construction that
+    // splits the cluster fails at STARTUP, before the first financial
+    // operation (the operation boundaries refuse too — this is the
+    // fail-fast layer).
+    assertCoherentAccountingCluster(
+      'production in-memory accounting cluster',
+      [
+        { label: 'positions', store: positions },
+        { label: 'pnl', store: pnl },
+        { label: 'executions', store: executions },
+        { label: 'proposals', store: proposals },
+        { label: 'failedTxExpenses', store: failedTxExpenses },
+      ],
+    );
     const probe: DayObligationProbe = {
       async countsForDay(accountingDate: string): Promise<DayObligationCounts> {
         const recordedSignatures = new Set(
@@ -385,6 +404,8 @@ export function buildProductionApp(): ProductionApp {
     orchestrator,
     executor,
     storeBackend,
+    /** MB-00B-R7: the failed-fee expense store is part of the verified cluster. */
+    failedTxExpenses,
     debateAdvisor,
   };
 }

@@ -1928,6 +1928,189 @@ never printed).
   gate makes their shared-store operations safe, it does not serialize the
   BUSINESS flows themselves.
 
+## 13-R7. MB-00B-R7 — Verify and Close In-Memory Gate Coherence
+
+Status: **IMPLEMENTATION COMPLETE — AWAITING INDEPENDENT ACCEPTANCE** (not
+self-certified; the acceptance verdict belongs to the independent re-audit).
+
+The independent review of the R6 delivery established that the shared
+accounting-gate guarantee depends on ALL FIVE in-memory financial stores
+(positions, daily PnL, executions, proposals, failed-fee expenses)
+participating in ONE accounting transaction gate — while every store
+constructor accepts a CUSTOM gate. This revision audits every construction
+path, proves the coherence invariant with deterministic adversarial tests,
+and closes every path that could combine stores across different gates or
+accept a gate-less participant. NO migration was needed; migrations 001–024
+are UNCHANGED; the PostgreSQL backend is UNCHANGED (its transaction
+isolation is the SQL transaction itself — see the parity statement below).
+
+### Baseline
+
+- Authoritative audited HEAD: `0f50a79997a65cafe690a230feecb4bc85e5e53d`
+  (the R6 delivery — verified live against PR #2 on GitHub: head ref
+  `fix/mb-00b-exact-financial-accounting`, PR open, UNMERGED,
+  mergeable_state clean).
+- Verified GitHub CI run for that exact baseline SHA:
+  https://github.com/ibis01/meme-trading-bot/actions/runs/50402894840 —
+  both jobs GREEN (`Typecheck · Lint · Unit tests`,
+  `Integration tests (Postgres + Redis)`).
+- Baseline behavior reproduced locally before the fix: typecheck + ESLint
+  clean; the R5/R6 concurrency suites (35 tests) green; the NEW R7
+  adversarial suite ran FAILING-FIRST — exactly the six tests that pin the
+  missing enforcement were RED (24 of 30 green) before any implementation
+  change, then GREEN after it, with nothing else weakened.
+
+### Phase A — the audited gate-coherence surface (every construction path)
+
+Every call site that constructs or configures a gate, and every store
+constructor, was traced (`grep` over `src/`, `scripts/`, `tests/`):
+
+| Path | Location | Gate |
+| --- | --- | --- |
+| `createAccountingGate` in production code | `src/state/inMemoryAccountingGate.ts:109` (factory) and the ONE module-level call for `sharedInMemoryAccountingGate` | the shared cluster gate |
+| `InMemoryPositionLedger` constructor | `src/state/positions/inMemoryLedger.ts` | custom gate allowed; default shared |
+| `InMemoryPnlStore` constructor | `src/state/dailyPnl.ts` | custom gate allowed; default shared |
+| `InMemoryProposalStore` constructor | `src/state/proposals.ts` | custom gate allowed; default shared |
+| `InMemoryExecutionStore` constructor | `src/state/executions.ts` | custom gate allowed; default shared |
+| `InMemoryFailedTxExpenseStore` constructor | `src/state/executions.ts` | custom gate allowed; default shared |
+| Paper composition root (`buildPaperApp`) | `src/app/bootstrap.ts` | four financial stores, ALL default shared (no expense store: simulation failures carry no on-chain fee obligation) |
+| Production composition root, memory mode (`buildProductionApp`) | `src/app/productionBootstrap.ts` | five financial stores, ALL default shared; the day-completeness probe closure reads expenses + obligations |
+| Production composition root, durable mode | `src/app/productionBootstrap.ts` | PostgreSQL stores — no gate concept (parity statement below) |
+| Tests and helpers (35 files constructing stores) | `tests/` | ALL default shared (no test constructed an explicit gate before R7) |
+
+**Confirmed gaps before the fix (all fail-open):**
+
+1. **Convergence null-gate hole** (`InMemoryExecutionStore.convergeReconciliation`):
+   the R6 check refused only a promotion target whose gate DIFFERED
+   (`promoGate !== null && promoGate !== this.accountingGate`) — a target
+   WITHOUT a gate was accepted and then crashed with an untyped TypeError
+   on the duck-typed promotion capability, mid-envelope.
+2. **The failed-fee record+mirror was unchecked** (`InMemoryFailedTxExpenseStore.
+   recordFailedTxExpense`): the immutable ledger write and the PnL day
+   aggregate are ONE cross-store transaction, but the wired PnL store's
+   gate was never verified — a custom-gate construction split the record
+   and its mirror across two isolation domains (the ledger write visible
+   while the mirror is still pending: partial transaction state observable
+   by read paths).
+3. **The day-completeness probe wiring was unchecked** (`InMemoryPnlStore.
+   wireObligations`): the probe reads the execution obligations (synchronous)
+   and the expense ledger from INSIDE the PnL store's gated day checks — a
+   foreign-gate executions store as the probe store would let the
+   synchronous read observe a mid-booking state.
+4. **No composition-root verification**: cluster coherence relied entirely
+   on every constructor defaulting to the shared gate — exactly the
+   "default constructor behavior only" the R7 review flagged.
+
+### The fix — one invariant, one canonical resolver, five enforcement points
+
+The invariant is documented at the shared gate boundary
+(`src/state/inMemoryAccountingGate.ts`): EVERY cross-store in-memory
+accounting operation verifies the gate identity of every participating
+store BEFORE it snapshots or mutates state, and refuses fail closed with a
+typed `BOOKING_GATE_MISCONFIGURED` error when a participant lacks a gate or
+participates in a different gate. ONE canonical resolver
+(`gateCoherence` + `gateCoherenceRefusal`) traverses the participants once
+— the refusal semantics cannot diverge between boundaries. Enforcement:
+
+1. **Booking envelope** (`InMemoryFillBookkeeper.requireSharedGate`): the
+   four stores it snapshots and mutates (positions, PnL, executions,
+   proposals) — refuse missing gate AND mixed gates before the envelope
+   (R6 behavior, now through the canonical resolver). The FIFTH store is
+   not a booking participant (never snapshotted, mutated or restored by a
+   booking); its coherence is enforced at the operation that actually
+   participates it (below) — a mixed-cluster booking cannot run unsoundly
+   because every operation that would touch the foreign store refuses.
+2. **Convergence envelope** (`convergeReconciliation`): the execution store
+   and the synchronous promotion target must share the SAME gate — a
+   target WITHOUT a gate is now refused too
+   (`{ kind: 'REJECTED', reason: 'GATE_MISCONFIGURED' }`) BEFORE the
+   snapshot/write block (fail closed, never a duck-typed crash).
+3. **The failed-fee record+mirror** (`recordFailedTxExpense`): the wired
+   PnL mirror target must participate in the SAME gate as the expense
+   ledger — refused BEFORE the immutable ledger write, so the expense is
+   never recorded without its mirror's isolation domain.
+4. **The day-completeness probe wiring** (`wireObligations`): a
+   gate-participating probe store on a foreign gate is refused (typed
+   configuration error). A probe that participates in NO gate (the
+   production closure / test stubs) cannot be verified at this boundary —
+   its coherence is enforced at the composition root (below).
+5. **The composition roots** (`assertCoherentAccountingCluster`): BOTH
+   bootstraps verify the whole constructed cluster at startup — paper
+   (four stores) and production memory mode (five stores) — so a
+   misconfigured construction fails BEFORE the first financial operation.
+   `buildProductionApp` now also exposes `failedTxExpenses` on
+   `ProductionApp` (observability of the verified cluster member).
+
+PostgreSQL parity statement: the durable backend has NO gate concept — its
+transaction isolation is the SQL transaction (`BEGIN … COMMIT`, `SELECT …
+FOR UPDATE`), so a mixed-isolation cluster cannot even be constructed
+there and the `BOOKING_GATE_MISCONFIGURED` refusal is in-memory-specific BY
+DESIGN. The parity contract is asserted in the R7 suite: the durable
+bookkeeper, execution store and expense store expose NO gate capability
+(`accountingGateOf` → null); the durable convergence IGNORES the promotion
+capability parameter (R5 contract, unchanged) and is immune to the
+misconfiguration class by construction.
+
+### Adversarial tests (deterministic — no sleeps; `tests/financial/mb00bR7GateCoherence.test.ts`, 30 tests)
+
+Every refusal case compares COMPLETE cluster snapshots (positions + fills,
+PnL days, executions, proposals via the four rollback-capture capabilities,
+plus the expense ledger) before and after, asserting zero partial writes.
+
+| # | Adversarial scenario | Result after the fix |
+| --- | --- | --- |
+| R7-1 | All five stores share ONE explicit gate | BUY and full-position SELL bookings succeed; every store's `accountingGate` is the same instance |
+| R7-2 | ONE participating store (each of positions/PnL/executions/proposals) on a foreign gate | `BOOKING_GATE_MISCONFIGURED` BEFORE any mutation: no `captureRollbackState` call, five-store snapshot byte-identical, a repeat attempt refuses identically (a configuration refusal is never a compromised-state latch) |
+| R7-3 | A required participant WITHOUT a gate (each of the four) | `BOOKING_GATE_MISCONFIGURED` BEFORE any mutation; snapshot byte-identical |
+| R7-4 | A mismatched-gate store during a booking snapshot/rollback window | There IS no window: the booking refuses before capturing any snapshot or restoring; the foreign-gate execution write is intact and un-erased; capture/restore spies prove zero envelope activity |
+| R7-5 | A failed booking with coherent gates | Fault injection at every in-memory mutation stage (BUY: position-lock/position-mutation/evidence/status; SELL: pnl/evidence/status) restores the COMPLETE five-store state byte-identically; a retry on a fresh bookkeeper then succeeds |
+| R7-6 | A rollback failure | The ORIGINAL booking fault surfaces; the latch (`BOOKING_ROLLBACK_COMPROMISED`) stays active and every further booking is refused BEFORE any snapshot or mutation |
+| R7-7 | Reconciliation with mismatched gates | The convergence returns `{ kind: 'REJECTED', reason: 'GATE_MISCONFIGURED' }` (both CANONICAL and LEGACY modes, and for a gate-LESS promotion target); a full `ReconciliationRunner` pass over a mixed cluster reports `resolved=0, booked=0` with `bookingFailures=1` and the execution/proposal state unchanged |
+| R7-8 | Both composition roots | `buildPaperApp` (four stores) and `buildProductionApp` memory mode (five stores incl. the now-exposed `failedTxExpenses`) construct a one-gate cluster — enforced by the startup assertion, which also refuses a mixed cluster and a gate-less participant directly |
+| R7-9 | The fifth store's cross-store operation + durable parity | A foreign-gate PnL mirror target (either side) refuses the record BEFORE the ledger write (ledger AND day aggregate empty); the coherent control writes both; the PostgreSQL stores expose NO gate capability; the probe wiring refuses a foreign-gate probe store |
+
+### Verification (exact counts)
+
+- TypeScript typecheck + full ESLint: clean.
+- Unit: **103 suites / 905 tests** green (102 + the new R7 suite;
+  875 + 30).
+- Integration on a FRESH database (dropped/recreated `meme_bot_test`,
+  real PostgreSQL 16.4 + Redis 8.0.2, CI-shaped env):
+  **9 suites / 327 tests** green.
+- Determinism: the R7 suite ran **10 consecutive times** — 30/30 green on
+  every run; the R5/R6 concurrency suites (35 tests) ran 5 consecutive
+  times — green on every run. No sleeps, no probabilistic stress: explicit
+  ordering, deferred promises and jest spies only.
+- Migrations 001–024: UNTOUCHED by this revision (the durable backend is
+  unchanged; the R5 integration battery still covers fresh/upgrade/replay
+  on the same schema).
+
+### Security and protected boundaries
+
+PR #2 remains OPEN and UNMERGED; MB-00C has not started; production
+automatic reconciliation remains prohibited (the A-03 boundary untouched);
+live trading remains unauthorized; migrations 001–024 are UNCHANGED; no
+risk control was relaxed (every coherence refusal ADDS a fail-closed
+boundary); no credentials or secrets were introduced or committed; the
+previously exposed credential remains flagged for rotation through the
+owner's secure channel; all publication uses the configured authentication.
+
+### Remaining limitations
+
+- The coherence enforcement is BY OPERATION (each cross-store operation
+  verifies its own participants) plus BY COMPOSITION ROOT (the bootstraps
+  verify the whole cluster). Stores constructed with explicit gates into
+  coherent ISOLATED clusters remain supported (the documented R6 design);
+  any cross-store operation that would bridge two clusters refuses.
+- A probe that participates in NO gate (a plain closure) cannot be
+  gate-verified at `wireObligations`; the production composition roots
+  assert the full cluster coherence at startup, and the production probe
+  closure reads ONLY gate-participating stores through gated (or
+  event-loop-atomic) methods.
+- The durable backend intentionally has no gate-identity refusal (parity
+  statement above); if a future durable-side construction gained gate-like
+  isolation domains, that backend would need its own coherence contract.
+
 ## 13. Four-line conclusion
 
 ```text

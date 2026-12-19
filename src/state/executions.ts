@@ -3,9 +3,10 @@ import { utcAccountingDate } from '../financial/exact';
 import { PROMOTABLE_PROPOSAL_STATES, SynchronousProposalPromotion } from './proposals';
 import {
   AccountingGate,
-  accountingGateOf,
   applyAccountingGate,
   GateParticipatingStore,
+  gateCoherence,
+  gateCoherenceRefusal,
   sharedInMemoryAccountingGate,
 } from './inMemoryAccountingGate';
 
@@ -1090,14 +1091,20 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
       if (input.faultAt === stage) throw new Error(`FAULT_INJECTED:${stage}`);
     };
     fault('lock');
-    // MB-00B-R6: the promotion target must participate in the SAME accounting
-    // transaction gate — the convergence's execution write and the proposal
-    // promotion are one transaction, isolated from unrelated writers. A
-    // mixed-gate cluster is refused before any write (fail closed).
+    // MB-00B-R6/R7: the promotion target is a PARTICIPATING store of the
+    // convergence envelope (its synchronous promotion and rollback snapshot
+    // run inside the execution store's transaction). THE canonical coherence
+    // resolver verifies that it participates in the SAME accounting gate —
+    // a target WITHOUT a gate or with a DIFFERENT gate is a typed refusal
+    // BEFORE any snapshot or write (fail closed, never a duck-typed crash
+    // mid-envelope; MB-00B-R7).
     const promo = promotion ?? null;
     if (promo) {
-      const promoGate = accountingGateOf(promo);
-      if (promoGate !== null && promoGate !== this.accountingGate) {
+      const coherence = gateCoherence([
+        { label: 'executions', store: this },
+        { label: 'promotion target', store: promo },
+      ]);
+      if (!coherence.coherent) {
         return { kind: 'REJECTED', reason: 'GATE_MISCONFIGURED' };
       }
     }
@@ -2280,6 +2287,29 @@ export class InMemoryFailedTxExpenseStore implements FailedTxExpenseStore, GateP
   }
 
   async recordFailedTxExpense(rec: FailedTxExpenseRecord): Promise<void> {
+    // MB-00B-R7: the record and its day mirror are ONE cross-store
+    // transaction (the immutable ledger write + the PnL day aggregate).
+    // The mirror target must participate in the SAME accounting gate —
+    // a misconfigured wiring is refused fail closed BEFORE the ledger
+    // write, so the expense is never recorded without its mirror's
+    // isolation domain (a mixed-domain record would split the transaction
+    // and let readers observe the ledger write while the mirror is still
+    // pending). THE canonical coherence resolver — one semantics with the
+    // booking/convergence boundaries.
+    if (this.pnl) {
+      const coherence = gateCoherence([
+        { label: 'expense ledger', store: this },
+        { label: 'pnl mirror target', store: this.pnl },
+      ]);
+      if (!coherence.coherent) {
+        throw new Error(
+          gateCoherenceRefusal(
+            'the failed-fee record and its PnL day mirror are one cross-store transaction and must share ONE accounting transaction gate',
+            coherence,
+          ),
+        );
+      }
+    }
     const existing = this.bySignature.get(rec.txSignature);
     if (existing) {
       // MB-00B-R3 (finding 5): identical replay → idempotent no-op;

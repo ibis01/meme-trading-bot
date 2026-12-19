@@ -33,7 +33,8 @@ import {
 import { PositionFill } from '../state/positions/types';
 import {
   AccountingGate,
-  accountingGateOf,
+  gateCoherence,
+  gateCoherenceRefusal,
 } from '../state/inMemoryAccountingGate';
 import { logger } from '../utils/logger';
 
@@ -1198,25 +1199,28 @@ export class InMemoryFillBookkeeper implements FillBookkeeper {
   }
 
   /**
-   * MB-00B-R6: the four participating stores must share ONE accounting
-   * gate (transaction isolation is a property of the CLUSTER, not of the
-   * bookkeeper instance). Refused fail closed before any mutation.
+   * MB-00B-R6/R7: the participating stores must share ONE accounting gate
+   * (transaction isolation is a property of the CLUSTER, not of the
+   * bookkeeper instance). Refused fail closed before any snapshot or
+   * mutation through THE canonical coherence resolver — one semantics with
+   * every other gate-coherence boundary (MB-00B-R7).
    */
   private requireSharedGate(): AccountingGate {
-    const stores = [this.positions, this.pnl, this.executions, this.proposals];
-    const gates = stores.map((s) => accountingGateOf(s));
-    if (gates.some((g) => g === null)) {
+    const report = gateCoherence([
+      { label: 'positions', store: this.positions },
+      { label: 'pnl', store: this.pnl },
+      { label: 'executions', store: this.executions },
+      { label: 'proposals', store: this.proposals },
+    ]);
+    if (!report.coherent) {
       throw new Error(
-        'BOOKING_GATE_MISCONFIGURED — the in-memory accounting cluster requires gate-participating stores (shared accounting transaction gate, MB-00B-R6): refusing to book without transaction isolation',
+        gateCoherenceRefusal(
+          'the in-memory booking envelope requires every participating store (positions, PnL, executions, proposals) to share ONE accounting transaction gate before it snapshots or mutates state (shared accounting transaction gate, MB-00B-R6)',
+          report,
+        ),
       );
     }
-    const first = gates[0]!;
-    if (gates.some((g) => g !== first)) {
-      throw new Error(
-        `BOOKING_GATE_MISCONFIGURED — the participating stores must share ONE accounting gate (got ${gates.map((g) => (g as AccountingGate).name).join(', ')}): refusing to book with mixed isolation domains (MB-00B-R6)`,
-      );
-    }
-    return first;
+    return report.gate;
   }
 
   private async applyConfirmedFillLocked(

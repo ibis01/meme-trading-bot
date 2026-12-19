@@ -37,6 +37,43 @@ import { AsyncLocalStorage } from 'node:async_hooks';
  * store can be constructed with an explicit gate to form an isolated
  * cluster; the bookkeeper and the convergence REFUSE (fail closed) a store
  * set whose gates do not all agree.
+ *
+ * ─── THE GATE-COHERENCE INVARIANT (MB-00B-R7) ────────────────────────────
+ *
+ * The isolation guarantee of every cross-store in-memory accounting
+ * operation depends on ALL of its participating stores sharing ONE gate
+ * instance. A store constructed with a custom gate silently leaves the
+ * shared domain; mixing domains breaks the transaction boundary. Therefore
+ * EVERY such operation verifies the gate identity of every participating
+ * store BEFORE it snapshots or mutates state, and refuses fail closed with
+ * a typed `BOOKING_GATE_MISCONFIGURED` error when a participant lacks a
+ * gate or participates in a different gate:
+ *
+ *   • the booking envelope (`InMemoryFillBookkeeper.requireSharedGate`) —
+ *     the four stores it snapshots and mutates (positions, PnL, executions,
+ *     proposals);
+ *   • the convergence envelope (`InMemoryExecutionStore.convergeReconcili-
+ *     ation`) — the execution store itself and the synchronous promotion
+ *     target, which must share the SAME gate (a target without a gate is
+ *     refused too — fail closed, never a duck-typed crash);
+ *   • the failed-fee record+mirror (`InMemoryFailedTxExpenseStore.record-
+ *     FailedTxExpense`) — the expense ledger and the PnL mirror target are
+ *     ONE cross-store transaction: a foreign-gate target is refused BEFORE
+ *     the immutable ledger write (the ledger is never recorded without its
+ *     day mirror's isolation domain);
+ *   • the day-completeness probe wiring (`InMemoryPnlStore.wireObligations`)
+ *     — a gate-participating probe store on a foreign gate is refused (the
+ *     synchronous obligation read runs inside the PnL store's gated day
+ *     checks and must observe only committed boundaries);
+ *   • the composition roots (`buildPaperApp`, `buildProductionApp`) —
+ *     `assertCoherentAccountingCluster` verifies the WHOLE constructed
+ *     cluster at startup, so a misconfigured construction fails before the
+ *     first financial operation, not only at the first refused operation.
+ *
+ * The verification is deliberately NOT limited to the default constructor
+ * behavior: custom and misconfigured construction is made SAFE by the
+ * operation-boundary refusals above (they never rely on how the stores
+ * happened to be wired).
  */
 export interface AccountingGate {
   /** Diagnostic name (logs / typed refusals). */
@@ -168,6 +205,93 @@ const SYNC_METHOD_SKIP = new Set<string>([
 
 export interface GateParticipatingStore {
   readonly accountingGate: AccountingGate;
+}
+
+/**
+ * The typed configuration error for an incoherent accounting cluster
+ * (MB-00B-R7). Refused BEFORE any snapshot or financial mutation — the
+ * operation never runs under partial protection.
+ */
+export const BOOKING_GATE_MISCONFIGURED = 'BOOKING_GATE_MISCONFIGURED';
+
+/** One participant of a cross-store accounting operation, with a diagnostic label. */
+export interface GateCoherenceParticipant {
+  readonly label: string;
+  readonly store: unknown;
+}
+
+export type GateCoherenceReport =
+  | { coherent: true; gate: AccountingGate }
+  | {
+      coherent: false;
+      kind: 'PARTICIPANT_WITHOUT_GATE' | 'MIXED_GATES';
+      detail: string;
+    };
+
+/**
+ * THE canonical gate-coherence resolver (MB-00B-R7): one traversal, one
+ * semantics, used by every operation boundary so the refusal semantics can
+ * never diverge. Resolves the ONE common gate of all participants, or
+ * reports exactly why the participant set is incoherent (a participant
+ * without a gate, or two participants in different gates).
+ */
+export function gateCoherence(
+  participants: readonly GateCoherenceParticipant[],
+): GateCoherenceReport {
+  const gates = participants.map((p) => ({
+    label: p.label,
+    gate: accountingGateOf(p.store),
+  }));
+  const missing = gates.filter((g) => g.gate === null).map((g) => g.label);
+  if (missing.length > 0) {
+    return {
+      coherent: false,
+      kind: 'PARTICIPANT_WITHOUT_GATE',
+      detail: `participant(s) without an accounting gate: ${missing.join(', ')}`,
+    };
+  }
+  const first = gates[0]!.gate!;
+  const mixed = gates.filter((g) => g.gate !== first);
+  if (mixed.length > 0) {
+    return {
+      coherent: false,
+      kind: 'MIXED_GATES',
+      detail: `the participating stores must share ONE accounting gate (got ${gates
+        .map((g) => `${g.label}=${g.gate!.name}`)
+        .join(', ')})`,
+    };
+  }
+  return { coherent: true, gate: first };
+}
+
+/**
+ * The canonical typed refusal message for an incoherent participant set.
+ * One formatter, used by every boundary — the refusal semantics stay
+ * identical everywhere.
+ */
+export function gateCoherenceRefusal(
+  scope: string,
+  report: Extract<GateCoherenceReport, { coherent: false }>,
+): string {
+  return `${BOOKING_GATE_MISCONFIGURED} — ${scope}: ${report.detail} (MB-00B-R7 gate coherence; refusing to mutate financial state under partial protection)`;
+}
+
+/**
+ * THE composition-root cluster assertion (MB-00B-R7): verifies that every
+ * financial store of a constructed in-memory cluster participates in ONE
+ * gate. Throws the typed `BOOKING_GATE_MISCONFIGURED` error at startup —
+ * a misconfigured construction fails before the FIRST financial operation.
+ * Returns the common gate on success.
+ */
+export function assertCoherentAccountingCluster(
+  scope: string,
+  participants: readonly GateCoherenceParticipant[],
+): AccountingGate {
+  const report = gateCoherence(participants);
+  if (!report.coherent) {
+    throw new Error(gateCoherenceRefusal(scope, report));
+  }
+  return report.gate;
 }
 
 /**
