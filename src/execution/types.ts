@@ -118,4 +118,11 @@ export interface ExecutionProvider {
   /** Throw if not safe to run in the current config. */
   assertEnabled(): void;
   execute(req: ExecutionRequest): Promise<ExecutionOutcome>;
+  /**
+   * MB-00C: the PUBLIC wallet/provider identity bound into the durable
+   * pre-broadcast attempt ledger (e.g. the wallet's base58 public key).
+   * NEVER a secret, never signed material (Rule 12). Optional: a provider
+   * without a public identity records a NULL wallet binding.
+   */
+  publicIdentity?(): string;
 }

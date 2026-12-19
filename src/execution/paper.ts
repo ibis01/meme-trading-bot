@@ -75,6 +75,11 @@ export class PaperExecutionProvider implements ExecutionProvider {
     // Paper is always allowed.
   }
 
+  /** MB-00C: the PUBLIC provider identity for the attempt ledger (no wallet exists in simulation). */
+  publicIdentity(): string {
+    return 'paper-oracle';
+  }
+
   /** Display-only wallet balance (legacy float interface). */
   paperBalance(tokenMint: string): number {
     const d = this.resolveDecimals(tokenMint);
