@@ -281,10 +281,7 @@ export interface ExecutionStore {
    * caller MUST verify the kind before promoting a proposal or counting a
    * resolution (a zero-row write is never assumed to be success).
    * Throws:
-   *   BookingEvidenceConflictError — contradictory immutable evidence
-   *                                  (CANONICAL mode, thrown before any write).
-   *   BookingStateMachineViolationError — a canonical stamp on a classified
-   *                                  BOOKED_LEGACY row (never writable).
+   *   BookingEvidenceConflictError — contradictory immutable booking evidence.
    */
   markBooked(id: string, evidence: ExecutionFillEvidence, bookedAt: number): Promise<BookingConvergenceResult>;
   /**
