@@ -11,7 +11,7 @@ import { InMemoryProposalStore, StoredProposal } from '../../src/state/proposals
 import { InMemoryPnlStore } from '../../src/state/dailyPnl';
 import { InMemoryPositionLedger } from '../../src/state/positions/inMemoryLedger';
 import { InMemoryKillSwitch } from '../../src/state/killSwitch';
-import { InMemoryTransactionAttemptStore } from '../../src/state/txAttempts';
+import { InMemoryTransactionAttemptStore, StoredTransactionAttempt } from '../../src/state/txAttempts';
 import { RiskEngine } from '../../src/risk/engine';
 import { evaluateRisk } from '../../src/risk/evaluate';
 import { RiskSnapshot } from '../../src/risk/types';
@@ -25,7 +25,7 @@ const NOW = 1_700_000_000_000;
 
 type ProgressionStep = [
   'MESSAGE_BUILT' | 'SIGNED' | 'BROADCAST_STARTED' | 'SIGNATURE_RETURNED',
-  { messageHash?: string; signature?: string } | undefined,
+  { messageHash?: string; signature?: string; recentBlockhash?: string } | undefined,
 ];
 
 const CONFIRMED_EXACT: ReconciliationResult = {
@@ -116,6 +116,25 @@ async function seedAttempt(
   return a.id;
 }
 
+
+/**
+ * MB-00C-R1: the signature-less BROADCAST_STARTED shape is UNCONSTRUCTIBLE
+ * through the corrected API (a broadcast grant requires the durable local
+ * signature evidence) — this helper stands in for a corrupted/historical
+ * writer so recovery's handling of the residual historical shape stays
+ * tested.
+ */
+async function forceLegacyBroadcastStarted(
+  attempts: InMemoryTransactionAttemptStore,
+  id: string,
+): Promise<void> {
+  const row = (await attempts.getById(id))!;
+  (attempts as unknown as { byId: Map<string, StoredTransactionAttempt> }).byId.set(
+    id,
+    { ...row, phase: 'BROADCAST_STARTED' as const },
+  );
+}
+
 describe('MB-00C recovery — provable pre-broadcast phases are safely released', () => {
   it.each([
     ['PREPARED', [] as ProgressionStep[]],
@@ -130,7 +149,10 @@ describe('MB-00C recovery — provable pre-broadcast phases are safely released'
     expect(rec.attemptsReleased).toBe(1);
     const a = await s.attempts.getById(id);
     expect(a?.phase).toBe('RELEASED');
-    expect(a?.releaseProof).toBe(`PROVABLY_NOT_BROADCAST:${phase}`);
+    expect(a?.releaseReason).toBe('PROVABLY_NOT_BROADCAST');
+    expect(a?.releaseEvidenceSource).toBe(`ATTEMPT_PHASE:${phase}`);
+    expect(a?.releaseObservedAtMs).toBe(NOW + 10);
+    expect(a?.releaseProof).toContain('PROVABLY_NOT_BROADCAST');
     expect(await s.attempts.countUnresolvedAttempts()).toBe(0);
     expect((await s.executions.listPendingBookings(10)).length).toBe(0);
   });
@@ -340,7 +362,8 @@ describe('MB-00C recovery — execution rows created FROM the durable identity',
   it('BROADCAST_STARTED without a signature stays an aged unresolved obligation (never released)', async () => {
     const s = mkStores();
     await s.proposals.save(mkProposal('sig:r1'));
-    const id = await seedAttempt(s.attempts, 'sig:r1', [['MESSAGE_BUILT', { messageHash: 'ef'.repeat(32) }], ['BROADCAST_STARTED', undefined]]);
+    const id = await seedAttempt(s.attempts, 'sig:r1', [['MESSAGE_BUILT', { messageHash: 'ef'.repeat(32) }]]);
+    await forceLegacyBroadcastStarted(s.attempts, id); // historical signature-less shape
     const deps = { attempts: s.attempts, executions: s.executions, proposals: s.proposals, reconciler: stubReconciler(CONFIRMED_EXACT) };
     const rec = await recoverBroadcastAttempts(deps, 50, NOW + 10);
     expect(rec.attemptsStillUnknown).toBe(1);
@@ -366,8 +389,9 @@ describe('MB-00C recovery — restart from EVERY persisted lifecycle state', () 
 
     const pre = await seedAttempt(s.attempts, 'sig:pre', []);
     const signed = await seedAttempt(s.attempts, 'sig:signed', [['MESSAGE_BUILT', { messageHash: 'ab'.repeat(32) }], ['SIGNED', undefined]]);
-    const started = await seedAttempt(s.attempts, 'sig:started', [['MESSAGE_BUILT', { messageHash: 'ef'.repeat(32) }], ['BROADCAST_STARTED', undefined]]);
-    const sigret = await seedAttempt(s.attempts, 'sig:sigret', [['MESSAGE_BUILT', { messageHash: 'ab'.repeat(32) }], ['BROADCAST_STARTED', undefined], ['SIGNATURE_RETURNED', { signature: 'sig-from-sigret' }]]);
+    const started = await seedAttempt(s.attempts, 'sig:started', [['MESSAGE_BUILT', { messageHash: 'ef'.repeat(32) }]]);
+    await forceLegacyBroadcastStarted(s.attempts, started); // historical signature-less shape
+    const sigret = await seedAttempt(s.attempts, 'sig:sigret', [['MESSAGE_BUILT', { messageHash: 'ab'.repeat(32) }], ['SIGNATURE_RETURNED', { signature: 'sig-from-sigret' }]]);
     await s.proposals.save(mkProposal('sig:sigret')); // context present
     const amb = await seedAttempt(s.attempts, 'sig:amb', [['SIGNATURE_RETURNED', { signature: 'sig-from-amb' }]]);
 
@@ -389,7 +413,7 @@ describe('MB-00C recovery — restart from EVERY persisted lifecycle state', () 
   it('terminal rows are never re-processed', async () => {
     const s = mkStores();
     const id = await seedAttempt(s.attempts, 'sig:r1', []);
-    await s.attempts.releaseAttempt(id, 'PROVABLY_NOT_BROADCAST:PREPARED', NOW + 1);
+    await s.attempts.releaseAttempt(id, { reason: 'PROVABLY_NOT_BROADCAST', evidenceSource: 'ATTEMPT_PHASE:PREPARED', observedAtMs: NOW + 1, chainEvidence: null }, NOW + 1);
     const rec = await recoverBroadcastAttempts({
       attempts: s.attempts, executions: s.executions, proposals: s.proposals,
       reconciler: noOutcomeReconciler,
@@ -416,7 +440,11 @@ describe('MB-00C — the fail-closed unresolved-attempt risk gate', () => {
 
   it('a may-have-landed attempt blocks the BUY with the typed reason and the count in evidence', async () => {
     const attempts = new InMemoryTransactionAttemptStore();
-    await seedAttempt(attempts, 'sig:r1', [['MESSAGE_BUILT', { messageHash: 'ef'.repeat(32) }], ['BROADCAST_STARTED', undefined]]);
+    await seedAttempt(attempts, 'sig:r1', [
+      ['MESSAGE_BUILT', { messageHash: 'ef'.repeat(32) }],
+      ['SIGNED', { signature: 'sig-gate', recentBlockhash: '11111111111111111111111111111111' }],
+      ['BROADCAST_STARTED', undefined],
+    ]);
     const engine = mkEngine(attempts);
     const d = await engine.evaluate(cleanProposal);
     expect(d.allowed).toBe(false);
@@ -426,7 +454,11 @@ describe('MB-00C — the fail-closed unresolved-attempt risk gate', () => {
 
   it('a QUARANTINED attempt keeps blocking (the ambiguity is unresolved)', async () => {
     const attempts = new InMemoryTransactionAttemptStore();
-    const id = await seedAttempt(attempts, 'sig:r1', [['MESSAGE_BUILT', { messageHash: 'ef'.repeat(32) }], ['BROADCAST_STARTED', undefined]]);
+    const id = await seedAttempt(attempts, 'sig:r1', [
+      ['MESSAGE_BUILT', { messageHash: 'ef'.repeat(32) }],
+      ['SIGNED', { signature: 'sig-gate', recentBlockhash: '11111111111111111111111111111111' }],
+      ['BROADCAST_STARTED', undefined],
+    ]);
     await attempts.quarantineAttempt(id, 'PROPOSAL_CONTEXT_MISSING', NOW + 1);
     const engine = mkEngine(attempts);
     const d = await engine.evaluate(cleanProposal);
@@ -441,7 +473,7 @@ describe('MB-00C — the fail-closed unresolved-attempt risk gate', () => {
   ])('%s state does NOT block (provably no exposure — release-eligible diagnostics only)', async (_phase, steps) => {
     const attempts = new InMemoryTransactionAttemptStore();
     const id = await seedAttempt(attempts, 'sig:r1', steps as never);
-    if (_phase === 'RELEASED') await attempts.releaseAttempt(id, 'PROVABLY_NOT_BROADCAST:PREPARED', NOW + 1);
+    if (_phase === 'RELEASED') await attempts.releaseAttempt(id, { reason: 'PROVABLY_NOT_BROADCAST', evidenceSource: 'ATTEMPT_PHASE:PREPARED', observedAtMs: NOW + 1, chainEvidence: null }, NOW + 1);
     const engine = mkEngine(attempts);
     const d = await engine.evaluate(cleanProposal);
     expect(d.allowed).toBe(true);
