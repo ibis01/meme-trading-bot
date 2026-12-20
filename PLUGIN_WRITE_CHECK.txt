@@ -1,0 +1,1 @@
+plugin write smoke test — this branch is a temporary transport check and can be deleted (MB-00C delivery verification)
