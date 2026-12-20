@@ -357,16 +357,22 @@ export interface TransactionAttemptStore extends AttemptUnresolvedGate {
   getByExecutionId(executionId: string): Promise<StoredTransactionAttempt | null>;
   listByRequestId(tradeRequestId: string): Promise<StoredTransactionAttempt[]>;
   /**
-   * Attempts whose transaction MAY have landed and are not definitively
-   * resolved (BROADCAST_STARTED / SIGNATURE_RETURNED / AMBIGUOUS), oldest
-   * first — the reconciliation input.
+   * Attempts whose transaction MAY have landed and whose lifecycle is not
+   * definitively resolved (BROADCAST_STARTED / SIGNATURE_RETURNED / AMBIGUOUS),
+   * oldest first — the reconciliation input.
+   *
+   * MB-00C-R2 (R2-03): `excludeIds` removes attempts from the scan window so
+   * the recovery pass can re-scan PAST rows it deliberately skipped (e.g. an
+   * actively executing attempt whose idempotency lock is held) instead of
+   * letting them consume the whole window and starve everything behind them.
    */
-  listUnresolvedAttempts(limit: number): Promise<StoredTransactionAttempt[]>;
+  listUnresolvedAttempts(limit: number, excludeIds?: readonly string[]): Promise<StoredTransactionAttempt[]>;
   /**
    * Provable pre-broadcast attempts (PREPARED / MESSAGE_BUILT / SIGNED) —
-   * release-eligible diagnostics, oldest first.
+   * release-eligible diagnostics, oldest first. MB-00C-R2 (R2-03):
+   * `excludeIds` mirrors the unresolved scan's exclusion contract.
    */
-  listReleasablePreBroadcastAttempts(limit: number): Promise<StoredTransactionAttempt[]>;
+  listReleasablePreBroadcastAttempts(limit: number, excludeIds?: readonly string[]): Promise<StoredTransactionAttempt[]>;
 }
 
 export interface AttemptDiagnostics {
@@ -420,6 +426,7 @@ export class TransactionAttemptRefusalError extends Error {
       | 'ATTEMPT_OUTCOME_CONFLICT'
       | 'ATTEMPT_INVALID_TRANSITION'
       | 'ATTEMPT_RELEASE_PROOF_REQUIRED'
+      | 'ATTEMPT_OUTCOME_REQUIRES_BROADCAST'
       | 'ATTEMPT_NUMBER_RACE'
       | 'ATTEMPT_INPUT_INVALID'
       | 'ATTEMPT_LIMIT_EXCEEDED'
@@ -545,6 +552,36 @@ export function validateAttemptTransition(
     // durable identity is the MB-00C gap re-opened.
     if (next.phase === 'BROADCAST_STARTED' && merged.signature === null) {
       throw refusal('ATTEMPT_INVALID_TRANSITION', `ATTEMPT_INVALID_TRANSITION(${current.id}): BROADCAST_STARTED requires the durable local signature evidence (MB-00C-R1 C-04)`);
+    }
+    // MB-00C-R2 (R2-01): OUTCOME AUTHORITY (LIVE MODE) — a definitive on-chain
+    // outcome or any may-have-landed claim can never be bound to an attempt
+    // whose persisted phase proves the broadcast call was never started. With
+    // the C-04 durable local signature, "FAILED + signature" means "landed and
+    // failed (its fee is accounted)" — a fact the lifecycle can substantiate
+    // ONLY after the broadcast authorization was granted (phase
+    // BROADCAST_STARTED or later). Binding it earlier forges that fact:
+    // bounded retries would be permanently refused (ATTEMPT_FAILED_ONCHAIN)
+    // for a transaction that provably never broadcast. The one legal
+    // pre-broadcast FAILED shape is the pre-submit failure (NO signature,
+    // provably never sent). The correct terminal for a pre-broadcast refusal
+    // is the RELEASE path (structured evidence, phase-proven).
+    // The rule is LIVE-SCOPED by design (the same scoping as R1 C-05 item 6's
+    // wallet-identity rule): simulation modes (paper/manual) carry NO real
+    // chain facts — their synthetic outcome signatures are simulation
+    // artifacts, not chain identifiers, so there is no landing/fee fact to
+    // forge and the simulation lifecycle keeps its terminal bindings.
+    if (
+      (next.phase === 'AMBIGUOUS' || next.phase === 'CONFIRMED' || next.phase === 'FAILED') &&
+      current.tradingMode === 'live' &&
+      PRE_BROADCAST_PHASES.includes(current.phase)
+    ) {
+      const preSubmitFailedShape = next.phase === 'FAILED' && merged.signature === null;
+      if (!preSubmitFailedShape) {
+        throw refusal(
+          'ATTEMPT_OUTCOME_REQUIRES_BROADCAST',
+          `ATTEMPT_OUTCOME_REQUIRES_BROADCAST(${current.id}): an outcome phase (${next.phase}) can never be bound while the persisted phase (${current.phase}) proves the broadcast call was never started — use the structured RELEASE path (MB-00C-R2 R2-01)`,
+        );
+      }
     }
     if (next.phase === 'RELEASED') {
       // MB-00C-R1 (C-03): the release authorization is STRUCTURED evidence —
@@ -973,15 +1010,20 @@ export class InMemoryTransactionAttemptStore implements TransactionAttemptStore 
     return this.listByRequestIdSync(tradeRequestId).map(deepCloneAttempt);
   }
 
-  async listUnresolvedAttempts(limit: number): Promise<StoredTransactionAttempt[]> {
+  async listUnresolvedAttempts(limit: number, excludeIds?: readonly string[]): Promise<StoredTransactionAttempt[]> {
     // MB-00C-R1 (C-05 item 8): the recovery scan covers exactly the live
     // may-have-landed phases (QUARANTINED is terminal — frozen rows are
     // never re-scanned — parity with the durable backend), and
     // SIGNATURE-BEARING rows surface FIRST (oldest-first within each group)
     // so an aged signature-less obligation can never starve resolvable ones.
+    // MB-00C-R2 (R2-03): explicit exclusions let the recovery pass re-scan
+    // PAST rows it skipped (active executions) instead of starving behind
+    // them.
+    const excluded = excludeIds && excludeIds.length > 0 ? new Set<string>(excludeIds) : null;
     return this.order
       .map((id) => this.byId.get(id))
       .filter((a): a is StoredTransactionAttempt => !!a && MAY_HAVE_LANDED_LIVE_PHASES.includes(a.phase))
+      .filter((a) => excluded === null || !excluded.has(a.id))
       .sort((a, b) => {
         const sa = a.signature !== null ? 1 : 0;
         const sb = b.signature !== null ? 1 : 0;
@@ -992,10 +1034,12 @@ export class InMemoryTransactionAttemptStore implements TransactionAttemptStore 
       .map(deepCloneAttempt);
   }
 
-  async listReleasablePreBroadcastAttempts(limit: number): Promise<StoredTransactionAttempt[]> {
+  async listReleasablePreBroadcastAttempts(limit: number, excludeIds?: readonly string[]): Promise<StoredTransactionAttempt[]> {
+    const excluded = excludeIds && excludeIds.length > 0 ? new Set<string>(excludeIds) : null;
     return this.order
       .map((id) => this.byId.get(id))
       .filter((a): a is StoredTransactionAttempt => !!a && isPreBroadcastAttemptPhase(a.phase))
+      .filter((a) => excluded === null || !excluded.has(a.id))
       .sort((a, b) => a.createdAt - b.createdAt)
       .slice(0, Math.max(0, limit))
       .map(deepCloneAttempt);
@@ -1598,25 +1642,40 @@ export class PostgresTransactionAttemptStore implements TransactionAttemptStore 
     return r.rows.map(rowToAttempt);
   }
 
-  async listUnresolvedAttempts(limit: number): Promise<StoredTransactionAttempt[]> {
+  async listUnresolvedAttempts(limit: number, excludeIds?: readonly string[]): Promise<StoredTransactionAttempt[]> {
     // MB-00C-R1 (C-05 item 8): live may-have-landed phases only (QUARANTINED
     // is terminal and never re-scanned), SIGNATURE-BEARING rows FIRST so an
     // aged signature-less obligation cannot starve resolvable ones.
+    // MB-00C-R2 (R2-03): the exclusion contract mirrors the in-memory
+    // backend — the recovery pass re-scans PAST skipped rows on BOTH
+    // backends (parity).
+    const params: unknown[] = [Math.max(0, limit)];
+    let exclusionClause = '';
+    if (excludeIds && excludeIds.length > 0) {
+      params.push(excludeIds);
+      exclusionClause = ' AND id <> ALL($2)';
+    }
     const r = await this.pool.query<AttemptRow>(
       `SELECT ${ATTEMPT_COLUMNS} FROM transaction_attempts
-        WHERE phase IN ('BROADCAST_STARTED','SIGNATURE_RETURNED','AMBIGUOUS')
+        WHERE phase IN ('BROADCAST_STARTED','SIGNATURE_RETURNED','AMBIGUOUS')${exclusionClause}
         ORDER BY (signature IS NOT NULL) DESC, created_at ASC LIMIT $1`,
-      [Math.max(0, limit)],
+      params,
     );
     return r.rows.map(rowToAttempt);
   }
 
-  async listReleasablePreBroadcastAttempts(limit: number): Promise<StoredTransactionAttempt[]> {
+  async listReleasablePreBroadcastAttempts(limit: number, excludeIds?: readonly string[]): Promise<StoredTransactionAttempt[]> {
+    const params: unknown[] = [Math.max(0, limit)];
+    let exclusionClause = '';
+    if (excludeIds && excludeIds.length > 0) {
+      params.push(excludeIds);
+      exclusionClause = ' AND id <> ALL($2)';
+    }
     const r = await this.pool.query<AttemptRow>(
       `SELECT ${ATTEMPT_COLUMNS} FROM transaction_attempts
-        WHERE phase IN ('PREPARED','MESSAGE_BUILT','SIGNED')
+        WHERE phase IN ('PREPARED','MESSAGE_BUILT','SIGNED')${exclusionClause}
         ORDER BY created_at ASC LIMIT $1`,
-      [Math.max(0, limit)],
+      params,
     );
     return r.rows.map(rowToAttempt);
   }
