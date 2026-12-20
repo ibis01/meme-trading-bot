@@ -78,7 +78,7 @@
 import { Pool } from 'pg';
 import { logger } from '../utils/logger';
 
-// ── Types ───────────────────────────────────────────────────────────────────────────────────
+// ── Types ───────────────────────────────────────────────────────────────────
 
 export type TransactionAttemptPhase =
   | 'PREPARED'
@@ -398,7 +398,7 @@ export interface ReleaseIfPhaseResult {
   refusalReason?: 'ATTEMPT_NOT_FOUND' | 'ATTEMPT_TERMINAL' | 'RELEASE_PREDECESSOR_MISMATCH';
 }
 
-// ── Typed refusals ───────────────────────────────────────────────────────────────────────────────────
+// ── Typed refusals ──────────────────────────────────────────────────────────
 
 /**
  * A typed contract refusal of the attempt ledger. Every refusal leaves the
@@ -659,7 +659,7 @@ export function buildAttemptDiagnostics(
   };
 }
 
-// ── In-memory backend ─────────────────────────────────────────────────────────────────────────────────
+// ── In-memory backend ───────────────────────────────────────────────────────
 
 export class InMemoryTransactionAttemptStore implements TransactionAttemptStore {
   /** MB-00C-R1 (C-05 item 10): the in-memory backend is NOT durable. */
@@ -1018,7 +1018,7 @@ export class InMemoryTransactionAttemptStore implements TransactionAttemptStore 
   }
 }
 
-// ── Postgres backend ──────────────────────────────────────────────────────────────────────────────────
+// ── Postgres backend ────────────────────────────────────────────────────────
 
 /** Test-only fault injection points (MB-00B faultAt pattern). */
 export type AttemptStoreFaultStage = 'before-write' | 'after-write' | 'commit';
