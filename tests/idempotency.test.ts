@@ -20,6 +20,12 @@ class MockRedis implements RedisLike {
   async del(key: string): Promise<number> {
     return this.store.delete(key) ? 1 : 0;
   }
+
+  async exists(key: string) {
+    // MB-00C-R1 (C-05 item 4): the non-mutating active-execution probe.
+    const cur = this.store.get(key);
+    return cur && cur.expiresAt > Date.now() ? 1 : 0;
+  }
 }
 
 describe('Idempotency (Rules 24, 25)', () => {
