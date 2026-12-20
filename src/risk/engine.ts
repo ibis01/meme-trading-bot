@@ -1,6 +1,7 @@
 import { KillSwitchStore } from '../state/killSwitch';
 import { PnlStore, DayAccountingStatus } from '../state/dailyPnl';
 import { AccountingUnresolvedGate } from '../state/executions';
+import { AttemptUnresolvedGate } from '../state/txAttempts';
 /** Rule 6: the RiskEngine only needs the open-position count. */
 export interface OpenPositionCounter {
   getOpenCount(): Promise<number>;
@@ -32,6 +33,21 @@ export interface RiskEngineStores {
    * is not chain-verified inside the applicable risk period.
    */
   unresolvedGate: AccountingUnresolvedGate;
+  /**
+   * MB-00C: the authoritative persistent unresolved-BROADCAST-ATTEMPT gate
+   * — attempts whose transaction MAY have landed and whose lifecycle is not
+   * definitively resolved (BROADCAST_STARTED / SIGNATURE_RETURNED /
+   * AMBIGUOUS / QUARANTINED). Provable pre-broadcast phases are NOT counted
+   * (they are release-eligible diagnostics, not exposure). WIRED semantics
+   * are fully fail-closed: a probe failure degrades to undefined and every
+   * BUY is refused with ATTEMPT_GATE_UNAVAILABLE. An UNWIRED gate is
+   * fail-closed in every real runtime (paper and live) and lenient ONLY in
+   * the jest test environment (NODE_ENV=test), where historical engines
+   * predate the ledger — the composition roots always wire it, mirroring
+   * the NODE_ENV precedent of isReconciliationBookingAuthorized (MB-00A
+   * A-03).
+   */
+  attemptGate?: AttemptUnresolvedGate;
 }
 
 /**
@@ -50,7 +66,7 @@ export class RiskEngine {
   private async buildSnapshot(): Promise<RiskSnapshot> {
     const today = new Date().toISOString().slice(0, 10);
     const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-    const [ks, pnl, openPositions, unresolvedCount, dayStatus, uncertainTiming] = await Promise.all([
+    const [ks, pnl, openPositions, unresolvedCount, dayStatus, uncertainTiming, unresolvedAttemptCount] = await Promise.all([
       this.stores.killSwitch.get(),
       this.stores.pnl.getExact(today),
       this.stores.positions.getOpenCount(),
@@ -81,6 +97,22 @@ export class RiskEngine {
       )
         .then((g) => (g ? g.countUncertainTiming(yesterday) : undefined))
         .catch(() => undefined),
+      // MB-00C: unresolved broadcast attempts (may have landed, not
+      // definitively resolved). A missing gate or a probe failure degrades
+      // to undefined → BUYs blocked with ATTEMPT_GATE_UNAVAILABLE (fail
+      // closed, never fail open).
+      Promise.resolve(
+        (this.stores as { attemptGate?: AttemptUnresolvedGate }).attemptGate,
+      )
+        .then((g) => {
+          if (g) return g.countUnresolvedAttempts();
+          // MB-00C: an UNWIRED attempt ledger is fail-closed in every real
+          // runtime (paper and live — the composition roots always wire it)
+          // and lenient ONLY in the jest test environment, where historical
+          // engines predate the ledger and no broadcast can exist.
+          return process.env.NODE_ENV === 'test' ? 0 : undefined;
+        })
+        .catch(() => undefined),
     ]);
     // MB-00B: the gate input is the EXACT OPERATIONAL LOSS of the UTC
     // accounting day (signed): net realized PnL MINUS the day's verified
@@ -103,6 +135,9 @@ export class RiskEngine {
         ? { state: dayStatus.state, provenance: dayStatus.provenance }
         : undefined,
       uncertainTimingCount: uncertainTiming,
+      // MB-00C: unresolved broadcast-attempt count for the fail-closed
+      // entry gate (UNRESOLVED_BROADCAST_ATTEMPT_BLOCKED).
+      unresolvedAttemptCount,
     };
   }
 }

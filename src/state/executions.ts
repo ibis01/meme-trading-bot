@@ -255,6 +255,16 @@ export interface ExecutionStore {
    */
   listPendingBookings(limit: number): Promise<StoredExecution[]>;
   /**
+   * MB-00C-R1 (C-05 items 1–3): the failed-fee EXPENSE COMPLETENESS sweep's
+   * scan — FAILED executions carrying a chain signature. A crash between the
+   * FAILED persist and the expense write used to leave the fee obligation
+   * invisible forever (listUnresolved excludes FAILED rows; the repair queue
+   * is CONFIRMED-only). Signature-less FAILED rows (the documented
+   * pre-broadcast exemption) are NEVER returned. Deterministic executed_at
+   * ASC, bounded retrieval — contract parity with listUnresolved.
+   */
+  listFailedWithSignature(limit: number): Promise<StoredExecution[]>;
+  /**
    * MB-00A: record canonical booking finalization with fill evidence.
    * Evidence is written verbatim (never transformed); existing booking
    * evidence (booked_at / fill columns) is preserved via COALESCE semantics
@@ -873,6 +883,26 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
       .map((e) => this.clone(e)!);
   }
 
+  async listFailedWithSignature(limit: number): Promise<StoredExecution[]> {
+    // MB-00C-R1 (C-05 items 1–3): FAILED rows carrying a chain signature —
+    // the expense-completeness sweep's scan. A whitespace-only signature is
+    // treated as absent (the documented pre-broadcast exemption class).
+    // Deterministic executed_at ASC — identical semantics to the Postgres
+    // store (MB-00A contract parity). JS sort is stable, so insertion order
+    // breaks exact ties.
+    return this.byIdOrder
+      .map((id) => this.byId.get(id)!)
+      .filter(
+        (e) =>
+          e.status === 'FAILED' &&
+          !!e.txSignature &&
+          e.txSignature.trim() !== '',
+      )
+      .sort((a, b) => a.executedAt - b.executedAt)
+      .slice(0, limit)
+      .map((e) => this.clone(e)!);
+  }
+
   async markBooked(id: string, evidence: ExecutionFillEvidence, bookedAt: number): Promise<BookingConvergenceResult> {
     const e = this.byId.get(id);
     // MB-00B-R4 (R4-03): a missing target is UNRESOLVED — never a false
@@ -1471,6 +1501,25 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
     return res.rows.map((r) => this.row(r));
   }
 
+  async listFailedWithSignature(limit: number): Promise<StoredExecution[]> {
+    // MB-00C-R1 (C-05 items 1–3): FAILED rows carrying a chain signature —
+    // the expense-completeness sweep's scan. Signature emptiness uses
+    // migration 022's full whitespace set (space, tab, LF, CR — spelled as
+    // chr() concatenation, semantically identical to the btrim binding the
+    // boundary uses) — the signature-less pre-broadcast exemption class is
+    // never returned. Deterministic executed_at ASC — identical semantics
+    // to the in-memory store (MB-00A contract parity).
+    const res = await this.pool.query<ExecutionRow>(
+      `SELECT * FROM executions
+       WHERE status = 'FAILED'
+             AND tx_signature IS NOT NULL
+             AND btrim(tx_signature, chr(32) || chr(9) || chr(10) || chr(13)) <> ''
+       ORDER BY executed_at ASC LIMIT $1`,
+      [limit],
+    );
+    return res.rows.map((r) => this.row(r));
+  }
+
   /**
    * MB-00A (acceptance item A-02): canonical booking finalization with
    * evidence-conflict detection, race-safe by construction.
@@ -1712,13 +1761,13 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
                 AND (
                       (f.execution_id IS NOT NULL AND f.execution_id = executions.id)
                       OR
-                      (f.signature IS NOT NULL AND btrim(f.signature, E' \\t\\n\\r') <> ''
-                       AND executions.tx_signature IS NOT NULL AND btrim(executions.tx_signature, E' \\t\\n\\r') <> ''
+                      (f.signature IS NOT NULL AND btrim(f.signature, chr(32) || chr(9) || chr(10) || chr(13)) <> ''
+                       AND executions.tx_signature IS NOT NULL AND btrim(executions.tx_signature, chr(32) || chr(9) || chr(10) || chr(13)) <> ''
                        AND f.signature = executions.tx_signature)
                     )
                 AND (f.execution_id IS NULL OR f.execution_id = executions.id)
-                AND (f.signature IS NULL OR btrim(f.signature, E' \\t\\n\\r') = ''
-                     OR executions.tx_signature IS NULL OR btrim(executions.tx_signature, E' \\t\\n\\r') = ''
+                AND (f.signature IS NULL OR btrim(f.signature, chr(32) || chr(9) || chr(10) || chr(13)) = ''
+                     OR executions.tx_signature IS NULL OR btrim(executions.tx_signature, chr(32) || chr(9) || chr(10) || chr(13)) = ''
                      OR f.signature = executions.tx_signature)
                 AND (f.token_mint IS NULL OR f.token_mint = tp.token_mint)
                 AND f.side = tp.side
@@ -1736,13 +1785,13 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
                 AND (
                       (f.execution_id IS NOT NULL AND f.execution_id = executions.id)
                       OR
-                      (f.signature IS NOT NULL AND btrim(f.signature, E' \\t\\n\\r') <> ''
-                       AND executions.tx_signature IS NOT NULL AND btrim(executions.tx_signature, E' \\t\\n\\r') <> ''
+                      (f.signature IS NOT NULL AND btrim(f.signature, chr(32) || chr(9) || chr(10) || chr(13)) <> ''
+                       AND executions.tx_signature IS NOT NULL AND btrim(executions.tx_signature, chr(32) || chr(9) || chr(10) || chr(13)) <> ''
                        AND f.signature = executions.tx_signature)
                     )
                 AND (f.execution_id IS NULL OR f.execution_id = executions.id)
-                AND (f.signature IS NULL OR btrim(f.signature, E' \\t\\n\\r') = ''
-                     OR executions.tx_signature IS NULL OR btrim(executions.tx_signature, E' \\t\\n\\r') = ''
+                AND (f.signature IS NULL OR btrim(f.signature, chr(32) || chr(9) || chr(10) || chr(13)) = ''
+                     OR executions.tx_signature IS NULL OR btrim(executions.tx_signature, chr(32) || chr(9) || chr(10) || chr(13)) = ''
                      OR f.signature = executions.tx_signature)
                 AND (f.token_mint IS NULL OR f.token_mint = tp.token_mint)
                 AND f.side = tp.side
@@ -1897,13 +1946,13 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
                      AND (
                            (f.execution_id IS NOT NULL AND f.execution_id = executions.id)
                            OR
-                           (f.signature IS NOT NULL AND btrim(f.signature, E' \\t\\n\\r') <> ''
-                            AND executions.tx_signature IS NOT NULL AND btrim(executions.tx_signature, E' \\t\\n\\r') <> ''
+                           (f.signature IS NOT NULL AND btrim(f.signature, chr(32) || chr(9) || chr(10) || chr(13)) <> ''
+                            AND executions.tx_signature IS NOT NULL AND btrim(executions.tx_signature, chr(32) || chr(9) || chr(10) || chr(13)) <> ''
                             AND f.signature = executions.tx_signature)
                          )
                      AND (f.execution_id IS NULL OR f.execution_id = executions.id)
-                     AND (f.signature IS NULL OR btrim(f.signature, E' \\t\\n\\r') = ''
-                          OR executions.tx_signature IS NULL OR btrim(executions.tx_signature, E' \\t\\n\\r') = ''
+                     AND (f.signature IS NULL OR btrim(f.signature, chr(32) || chr(9) || chr(10) || chr(13)) = ''
+                          OR executions.tx_signature IS NULL OR btrim(executions.tx_signature, chr(32) || chr(9) || chr(10) || chr(13)) = ''
                           OR f.signature = executions.tx_signature)
                      AND (f.token_mint IS NULL OR f.token_mint = tp.token_mint)
                      AND f.side = tp.side
@@ -2199,6 +2248,13 @@ export interface FailedTxExpenseStore {
   /** Idempotent by tx signature — a re-observed failure never double-counts. */
   recordFailedTxExpense(rec: FailedTxExpenseRecord): Promise<void>;
   listFailedTxExpenses(limit: number): Promise<FailedTxExpenseRecord[]>;
+  /**
+   * MB-00C-R1 (C-05 item 1): the expense-completeness sweep's NON-MUTATING
+   * idempotency probe — whether an expense record already exists for the
+   * signature. Strictly read-only: the probe never writes, so a scan pass
+   * can never create an expense record as a side effect of checking one.
+   */
+  hasFailedTxExpense(txSignature: string): Promise<boolean>;
 }
 
 /**
@@ -2339,6 +2395,13 @@ export class InMemoryFailedTxExpenseStore implements FailedTxExpenseStore, GateP
       .reverse()
       .map((sig) => ({ ...this.bySignature.get(sig)! }));
   }
+
+  async hasFailedTxExpense(txSignature: string): Promise<boolean> {
+    // MB-00C-R1 (C-05 item 1): the non-mutating idempotency probe — the Map
+    // key IS the expense identity (the signature), so this is an exact,
+    // strictly read-only existence check.
+    return this.bySignature.has(txSignature);
+  }
 }
 
 // ── MB-00B-R3 (finding 5): FAILED-identity binding + expense construction ─
@@ -2368,7 +2431,7 @@ export function buildFailedTxExpenseRecord(params: {
   /** The execution row's persisted submission time (epoch ms). */
   submissionTimeMs: number;
 }): FailedTxExpenseRecord {
-  if (!/^\d+$/.test(params.feeLamports)) {
+  if (!/^[0-9]+$/.test(params.feeLamports)) {
     throw new Error(`FAILED_TX_EXPENSE_INVALID_FEE(${params.feeLamports})`);
   }
   const accountingTimeMs = params.verifiedFailedAtMs ?? params.submissionTimeMs;
@@ -2546,5 +2609,16 @@ export class PostgresFailedTxExpenseStore implements FailedTxExpenseStore {
           ? r.accounting_date.toISOString().slice(0, 10)
           : String(r.accounting_date).slice(0, 10),
     }));
+  }
+
+  async hasFailedTxExpense(txSignature: string): Promise<boolean> {
+    // MB-00C-R1 (C-05 item 1): the non-mutating idempotency probe — a
+    // strictly read-only existence check on the immutable ledger's key
+    // (the signature); the probe never writes.
+    const res = await this.pool.query(
+      'SELECT 1 FROM failed_transaction_expenses WHERE tx_signature = $1 LIMIT 1',
+      [txSignature],
+    );
+    return res.rows.length > 0;
   }
 }

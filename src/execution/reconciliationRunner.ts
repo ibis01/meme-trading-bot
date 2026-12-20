@@ -3,6 +3,15 @@ import { ProposalStore, synchronousProposalPromotion } from '../state/proposals'
 import { Reconciler } from './reconciliation';
 import { FillBookkeeper, FillBookingInput, buildExecutionEvidence } from './fillBookkeeper';
 import { logger } from '../utils/logger';
+import {
+  TransactionAttemptStore,
+  AttemptOutcomeStatus,
+} from '../state/txAttempts';
+import {
+  recoverBroadcastAttempts,
+  AttemptRecoveryCounters,
+  RecoveryActiveExecutionProbe,
+} from './attemptRecovery';
 
 export interface RunnerResult {
   scanned: number;
@@ -20,6 +29,27 @@ export interface RunnerResult {
    * that reconciliation is running in reconcile-only mode.
    */
   bookingUnauthorized: number;
+  // ── MB-00C: broadcast-attempt recovery counters (0 when no ledger wired).
+  attemptsScanned: number;
+  /** Provable pre-broadcast attempts safely released. */
+  attemptsReleased: number;
+  /** Attempts converged to their execution identity. */
+  attemptsBound: number;
+  /** Execution rows created FROM the durable attempt identity. */
+  attemptsExecutionsCreated: number;
+  /** May-have-landed attempts still unresolved (aged obligations). */
+  attemptsStillUnknown: number;
+  /** Contradictory / unattributable attempts quarantined. */
+  attemptsQuarantined: number;
+  attemptsErrors: number;
+  /** MB-00C-R1 (C-05 item 4): attempts left untouched (actively executing). */
+  attemptsSkippedActive: number;
+  /** MB-00C-R1 (C-05 items 1–3): FAILED-with-signature rows swept for a missing expense record. */
+  failedExpenseScanned: number;
+  /** Missing expense records healed this pass (verified fee evidence). */
+  failedExpenseRecorded: number;
+  /** FAILED rows whose expense could not yet be established — still visible. */
+  failedExpenseUnresolved: number;
 }
 
 export interface ReconciliationRunnerOptions {
@@ -47,6 +77,24 @@ export interface ReconciliationRunnerOptions {
    * bookingAuthorized — it writes only the append-only expense ledger.
    */
   failedTxExpenses?: FailedTxExpenseStore;
+  /**
+   * MB-00C: the durable pre-broadcast transaction-attempt ledger. When
+   * wired, runOnce opens with an ATTEMPT RECOVERY pass that safely releases
+   * provable pre-broadcast attempts, converges may-have-landed attempts to
+   * their execution identities (creating the missing execution rows through
+   * the SAME reconciler — never a second accounting implementation), and
+   * quarantines contradictions. Attempt lifecycle advancement is identity
+   * bookkeeping and is NOT gated by bookingAuthorized; canonical booking
+   * still goes exclusively through the gated passes below.
+   */
+  attempts?: TransactionAttemptStore;
+  /**
+   * MB-00C-R1 (C-05 item 4): the NON-MUTATING active-execution probe. When
+   * wired, the attempt-recovery pass SKIPS attempts whose idempotency lock
+   * is still held (an execution is actively in flight) — recovery never
+   * races the live worker.
+   */
+  idempotency?: RecoveryActiveExecutionProbe;
 }
 
 /**
@@ -90,6 +138,8 @@ export function isReconciliationBookingAuthorized(
 export class ReconciliationRunner {
   private readonly bookingAuthorized: boolean;
   private readonly failedTxExpenses?: FailedTxExpenseStore;
+  private readonly attempts?: TransactionAttemptStore;
+  private readonly idempotency?: RecoveryActiveExecutionProbe;
 
   constructor(
     private readonly executions: ExecutionStore,
@@ -100,6 +150,8 @@ export class ReconciliationRunner {
   ) {
     this.bookingAuthorized = isReconciliationBookingAuthorized(options);
     this.failedTxExpenses = options.failedTxExpenses;
+    this.attempts = options.attempts;
+    this.idempotency = options.idempotency;
   }
 
   async runOnce(limit: number = 50): Promise<RunnerResult> {
@@ -111,7 +163,45 @@ export class ReconciliationRunner {
       booked: 0,
       bookingFailures: 0,
       bookingUnauthorized: 0,
+      attemptsScanned: 0,
+      attemptsReleased: 0,
+      attemptsBound: 0,
+      attemptsExecutionsCreated: 0,
+      attemptsStillUnknown: 0,
+      attemptsQuarantined: 0,
+      attemptsErrors: 0,
+      attemptsSkippedActive: 0,
+      failedExpenseScanned: 0,
+      failedExpenseRecorded: 0,
+      failedExpenseUnresolved: 0,
     };
+
+    // Pass 0 (MB-00C): broadcast-attempt recovery — heal every persisted
+    // attempt lifecycle state BEFORE the execution passes so rows created
+    // from a durable attempt identity are reconciled and booked in the SAME
+    // run. Idempotent: re-running converges nothing twice.
+    if (this.attempts) {
+      const attemptResult: AttemptRecoveryCounters = await recoverBroadcastAttempts(
+        {
+          attempts: this.attempts,
+          executions: this.executions,
+          proposals: this.proposals,
+          reconciler: this.reconciler,
+          ...(this.failedTxExpenses !== undefined ? { failedTxExpenses: this.failedTxExpenses } : {}),
+          ...(this.idempotency !== undefined ? { idempotency: this.idempotency } : {}),
+        },
+        limit,
+      );
+      result.scanned += attemptResult.attemptsScanned;
+      result.attemptsScanned = attemptResult.attemptsScanned;
+      result.attemptsReleased = attemptResult.attemptsReleased;
+      result.attemptsBound = attemptResult.attemptsBound;
+      result.attemptsExecutionsCreated = attemptResult.attemptsExecutionsCreated;
+      result.attemptsStillUnknown = attemptResult.attemptsStillUnknown;
+      result.attemptsQuarantined = attemptResult.attemptsQuarantined;
+      result.attemptsErrors = attemptResult.attemptsErrors;
+      result.attemptsSkippedActive = attemptResult.attemptsSkippedActive;
+    }
 
     // Pass 1: repair-queue sweep — CONFIRMED-but-unbooked rows. These are
     // already final on-chain; they just need their fill booked (or, when
@@ -127,6 +217,71 @@ export class ReconciliationRunner {
     for (const exec of pending) {
       result.scanned += 1;
       await this.resolveOne(exec, result, { alreadyConfirmed: false });
+    }
+
+    // Pass 3 (MB-00C-R1, C-05 items 1–3): the failed-fee EXPENSE COMPLETENESS
+    // sweep. A crash between the FAILED execution persist and the expense
+    // write used to leave a landed-and-failed transaction's fee obligation
+    // INVISIBLE forever (listUnresolved excludes FAILED rows and the repair
+    // queue is CONFIRMED-only). The sweep revisits every FAILED row carrying
+    // a chain signature that has no expense record, re-derives the verified
+    // fee through THE existing reconciler, and records it through THE
+    // existing immutable expense store (identity-bound, idempotent) — never
+    // a second accounting implementation, never an estimated fee. Rows whose
+    // fee cannot (yet) be authoritatively established stay visible and
+    // unresolved — nothing is invented.
+    if (this.failedTxExpenses) {
+      const failedRows = await this.executions.listFailedWithSignature(limit);
+      for (const exec of failedRows) {
+        result.failedExpenseScanned += 1;
+        if (!exec.txSignature) continue;
+        try {
+          if (await this.failedTxExpenses.hasFailedTxExpense(exec.txSignature)) {
+            continue; // obligation already recorded — idempotent no-op
+          }
+          const proposal = await this.proposals.getById(exec.proposalId);
+          const context = proposal
+            ? { tokenMint: proposal.proposal.tokenMint, side: proposal.proposal.side }
+            : null;
+          const r = await this.reconciler.reconcile(exec, context);
+          if (r.status === 'FAILED' && r.failedFeeLamports && exec.txSignature) {
+            await this.recordReconciledFailedFee(exec, r);
+            result.failedExpenseRecorded += 1;
+            continue;
+          }
+          if (r.status === 'CONFIRMED') {
+            // A FAILED-labeled row whose chain evidence says CONFIRMED is a
+            // classification anomaly — the sweep never books (booking stays
+            // with the gated passes); the anomaly stays visible.
+            logger.error(
+              {
+                event: 'FAILED_EXPENSE_SWEEP_STATUS_ANOMALY',
+                tradeRequestId: exec.tradeRequestId,
+                txSignature: exec.txSignature,
+              },
+              'The failed-expense sweep found chain evidence contradicting the FAILED status — left untouched for the canonical passes (never booked here)',
+            );
+            result.failedExpenseUnresolved += 1;
+            continue;
+          }
+          result.failedExpenseUnresolved += 1;
+          logger.warn(
+            {
+              event: 'FAILED_EXPENSE_STILL_UNVERIFIABLE',
+              tradeRequestId: exec.tradeRequestId,
+              txSignature: exec.txSignature,
+            },
+            'The failed-fee expense could not (yet) be authoritatively established — the obligation stays visible and unresolved (never estimated)',
+          );
+        } catch (err) {
+          result.failedExpenseUnresolved += 1;
+          result.errors += 1;
+          logger.error(
+            { event: 'FAILED_EXPENSE_SWEEP_ERROR', tradeRequestId: exec.tradeRequestId, err },
+            'The failed-fee expense sweep threw for one row — the obligation stays visible (retried by the next pass)',
+          );
+        }
+      }
     }
 
     return result;
@@ -162,6 +317,9 @@ export class ReconciliationRunner {
         await this.executions.updateStatus(exec.id, 'FAILED', r.error);
         await this.proposals.updateStatus(exec.proposalId, 'FAILED');
         await this.recordReconciledFailedFee(exec, r);
+        // MB-00C: a bound attempt is advanced to its now-definitive outcome
+        // (identity bookkeeping — the obligation leaves the attempt gate).
+        await this.advanceBoundAttempt(exec.id, 'FAILED', r.error);
         result.resolved += 1;
         logger.info(
           { event: 'RECONCILED', tradeRequestId: exec.tradeRequestId, status: 'FAILED' },
@@ -349,6 +507,9 @@ export class ReconciliationRunner {
       // incremented for a booking (R5-02: never before durable success).
       if (freshBooking) result.booked += 1;
       result.resolved += 1;
+      // MB-00C: the execution is now CONFIRMED (booked) — a bound attempt
+      // leaves the unresolved-obligation gate with its definitive outcome.
+      await this.advanceBoundAttempt(exec.id, 'CONFIRMED');
       logger.info(
         {
           event: freshBooking ? 'RECONCILE_BOOKED' : 'RECONCILE_BOOKING_IDEMPOTENT_SKIP',
@@ -377,6 +538,39 @@ export class ReconciliationRunner {
       logger.error(
         { event: 'RECONCILE_ERROR', tradeRequestId: exec.tradeRequestId, err },
         'Reconciliation threw',
+      );
+    }
+  }
+
+  /**
+   * MB-00C: advances the attempt bound to this execution (if any) to the
+   * execution's now-definitive outcome. Identity bookkeeping — best-effort
+   * (logged, never thrown): a failure leaves the attempt non-terminal and
+   * the NEXT recovery pass converges it from the persisted rows.
+   */
+  private async advanceBoundAttempt(
+    executionId: string,
+    outcomeStatus: 'CONFIRMED' | 'FAILED',
+    outcomeError?: string,
+  ): Promise<void> {
+    if (!this.attempts) return;
+    try {
+      const attempt = await this.attempts.getByExecutionId(executionId);
+      if (!attempt) return;
+      await this.attempts.advanceToExecutionOutcome(
+        attempt.id,
+        { outcomeStatus: outcomeStatus as AttemptOutcomeStatus, ...(outcomeError !== undefined ? { outcomeError } : {}) },
+        Date.now(),
+      );
+    } catch (err) {
+      logger.error(
+        {
+          event: 'ATTEMPT_ADVANCE_FAILED',
+          executionId,
+          outcomeStatus,
+          err,
+        },
+        'Attempt outcome advancement failed — the attempt stays an unresolved obligation (idempotently retried by the next recovery pass)',
       );
     }
   }

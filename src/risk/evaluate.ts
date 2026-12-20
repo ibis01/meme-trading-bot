@@ -169,6 +169,26 @@ export function evaluateRisk(
       };
     }
 
+    // MB-00C — fail-closed entry gate on unresolved BROADCAST ATTEMPTS:
+    // a transaction whose broadcast may have landed and whose identity is
+    // not definitively resolved is an open financial obligation — a new BUY
+    // while it stands could double the exposure of the same capital.
+    // Timeout, crash, lost response and absent signature are never treated
+    // as "not landed": only a definitive outcome (CONFIRMED / FAILED), a
+    // proof-backed RELEASE, or a provable pre-broadcast phase (which is not
+    // counted at all) clears the gate. Risk-reducing EXITS are never blocked
+    // (flatten-mode parity with the B-09 gate). Missing state fails CLOSED.
+    if (snapshot.unresolvedAttemptCount === undefined) {
+      return { allowed: false, reason: 'ATTEMPT_GATE_UNAVAILABLE', evidence };
+    }
+    if (snapshot.unresolvedAttemptCount > 0) {
+      return {
+        allowed: false,
+        reason: 'UNRESOLVED_BROADCAST_ATTEMPT_BLOCKED',
+        evidence: { ...evidence, unresolvedAttemptCount: snapshot.unresolvedAttemptCount },
+      };
+    }
+
     // Rule 8 — token security gates (entry-only; exits bypass, see C2)
     if (!proposal.security.mintAuthorityDisabled) {
       return { allowed: false, reason: 'MINT_AUTHORITY_ACTIVE', evidence };

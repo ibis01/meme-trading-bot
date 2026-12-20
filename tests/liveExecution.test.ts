@@ -143,8 +143,50 @@ function rpcFetch(handlers: Record<string, RpcHandler>) {
     }
     const result = handler(body.params);
     if (result === 'HTTP_500') return new Response('boom', { status: 500 });
+    if (
+      result &&
+      typeof result === 'object' &&
+      '__rpcError' in result &&
+      typeof (result as { __rpcError: unknown }).__rpcError === 'object'
+    ) {
+      // A JSON-RPC ERROR response (200 OK + error object) — lets a test
+      // simulate a node-level send rejection (e.g. -32002) precisely.
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, error: (result as { __rpcError: unknown }).__rpcError }),
+        { status: 200 },
+      );
+    }
     return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result }), { status: 200 });
   }) as unknown as typeof fetch;
+}
+
+/**
+ * MB-00C-R1 (C-04): the provider REFUSES a broadcast whose RPC-returned
+ * signature differs from the locally derived one (two identities claiming
+ * one transaction → UNKNOWN + quarantine). A real node answers with the
+ * signature OF the transaction it accepted — this handler derives it from
+ * the submitted signed bytes (params[0] is the base64 signed tx), so the
+ * mock answers exactly what a node answers and the provider's equality
+ * check passes for the honest path.
+ */
+function sentSignatureHandler(params: unknown[]): string {
+  const tx = VersionedTransaction.deserialize(Buffer.from(params[0] as string, 'base64'));
+  const sigBytes = tx.signatures[0];
+  if (!sigBytes || sigBytes.length === 0 || sigBytes.every((b: number) => b === 0)) {
+    throw new Error('mock sent tx carries no fee-payer signature');
+  }
+  return bs58.encode(sigBytes);
+}
+
+/**
+ * The LOCAL fee-payer signature of a swap tx — the exact value the provider
+ * derives at Stage 3.7 (Ed25519 signing is deterministic, so re-signing the
+ * same message bytes with the same wallet yields the identical signature).
+ */
+function localSignatureOf(swapB64: string): string {
+  const tx = VersionedTransaction.deserialize(Buffer.from(swapB64, 'base64'));
+  tx.sign([wallet]);
+  return bs58.encode(tx.signatures[0]);
 }
 
 function jupiterFetch(handlers: {
@@ -174,7 +216,7 @@ const goodQuoteBody = {
   routePlan: [],
 };
 
-function goodSwapBody(ixs?: TransactionInstruction[]): Record<string, unknown> {
+function goodSwapBody(ixs?: TransactionInstruction[]): { swapTransaction: string; lastValidBlockHeight: number } {
   return { swapTransaction: buildSwapTxB64(ixs), lastValidBlockHeight: 12345 };
 }
 
@@ -265,7 +307,10 @@ function makeProvider(
 const baseRpc = {
   getTokenSupply: () => ({ value: { decimals: TOKEN_DECIMALS } }),
   simulateTransaction: () => ({ value: { err: null, logs: [] } }),
-  sendTransaction: () => SIG,
+  // MB-00C-R1 (C-04): the node answers with the signature OF the submitted
+  // transaction — never an unrelated constant (the provider enforces local
+  // vs RPC signature equality and would quarantine the mismatch).
+  sendTransaction: (params: unknown[]) => sentSignatureHandler(params),
   getSignatureStatuses: () => ({ value: [{ confirmationStatus: 'confirmed', err: null }] }),
   getTransaction: () => confirmedBuyTx(),
 };
@@ -335,14 +380,18 @@ function makeAlt(): AddressLookupTableAccount {
 
 describe('LiveExecutionProvider (Rule 11 pipeline)', () => {
   it('happy-path BUY: canonical Jupiter tx passes the guard, confirms with REAL on-chain fill amounts', async () => {
+    const swap = goodSwapBody();
     const provider = makeProvider(baseRpc, {
       quote: () => ({ status: 200, body: goodQuoteBody }),
-      swap: () => ({ status: 200, body: goodSwapBody() }),
+      swap: () => ({ status: 200, body: swap }),
     });
     const out = await provider.execute(makeReq());
 
     expect(out.status).toBe('CONFIRMED');
-    expect(out.txSignature).toBe(SIG);
+    // MB-00C-R1 (C-04): the RPC-returned signature IS the locally derived
+    // one — assert the exact value the provider derives from the submitted
+    // signed bytes (deterministic Ed25519 over the fixed fixture bytes).
+    expect(out.txSignature).toBe(localSignatureOf(swap.swapTransaction));
     // adjusted delta = (949_995_000 − 1_000_000_000) + 5_000 fee = −50_000_000.
     expect(out.filledAmountSol).toBeCloseTo(0.05, 9);
     expect(out.filledTokenAmount).toBeCloseTo(1_500_000, 4);
@@ -544,7 +593,7 @@ describe('LiveExecutionProvider (Rule 11 pipeline)', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it('sendTransaction rejected by RPC → FAILED (definitive)', async () => {
+  it('sendTransaction HTTP 500 gateway failure → UNKNOWN (ambiguous — the submission may have landed upstream)', async () => {
     const provider = makeProvider(
       { ...baseRpc, sendTransaction: () => 'HTTP_500' },
       {
@@ -553,8 +602,28 @@ describe('LiveExecutionProvider (Rule 11 pipeline)', () => {
       },
     );
     const out = await provider.execute(makeReq());
+    expect(out.status).toBe('UNKNOWN');
+    // MB-00C-R1 (C-02): a gateway failure is NEVER authoritative evidence
+    // that the node rejected the transaction — the submission may have been
+    // forwarded and accepted upstream, so the outcome is AMBIGUOUS: the
+    // attempt identity survives, exposure protection stays, no replacement.
+    expect(out.error).toBe('SEND_OUTCOME_AMBIGUOUS:SEND_HTTP_GATEWAY_FAILURE:500');
+    expect(out.txSignature).toBe('');
+  });
+
+  it('sendTransaction documented blockhash rejection (-32002) → FAILED (definitive, evidence carried)', async () => {
+    const provider = makeProvider(
+      { ...baseRpc, sendTransaction: () => ({ __rpcError: { code: -32002, message: 'Blockhash not found' } }) },
+      {
+        quote: () => ({ status: 200, body: goodQuoteBody }),
+        swap: () => ({ status: 200, body: goodSwapBody() }),
+      },
+    );
+    const out = await provider.execute(makeReq());
     expect(out.status).toBe('FAILED');
-    expect(out.error).toBe('SEND_REJECTED_BY_RPC');
+    // MB-00C-R1 (C-02): the ONLY documented authoritative node rejection —
+    // a dead blockhash is a chain property and can never land anywhere.
+    expect(out.error).toBe('SEND_REJECTED_BY_RPC:BLOCKHASH_NOT_FOUND');
     expect(out.txSignature).toBe('');
   });
 
@@ -568,21 +637,24 @@ describe('LiveExecutionProvider (Rule 11 pipeline)', () => {
     );
     const out = await provider.execute(makeReq());
     expect(out.status).toBe('UNKNOWN');
-    expect(out.error).toContain('SEND_NETWORK_ERROR');
+    // MB-00C-R1 (C-02): a disconnect is AMBIGUOUS — the submission may have
+    // reached the network; never a fabricated FAILED, never a retry.
+    expect(out.error).toBe('SEND_OUTCOME_AMBIGUOUS:SEND_DISCONNECT_OR_TIMEOUT');
   });
 
   it('confirm window elapses without seeing the signature → SUBMITTED with signature', async () => {
+    const swap = goodSwapBody();
     const provider = makeProvider(
       { ...baseRpc, getSignatureStatuses: () => ({ value: [null] }) },
       {
         quote: () => ({ status: 200, body: goodQuoteBody }),
-        swap: () => ({ status: 200, body: goodSwapBody() }),
+        swap: () => ({ status: 200, body: swap }),
       },
       { confirmTimeoutMs: 4_000, confirmPollMs: 1_000 },
     );
     const out = await provider.execute(makeReq());
     expect(out.status).toBe('SUBMITTED');
-    expect(out.txSignature).toBe(SIG);
+    expect(out.txSignature).toBe(localSignatureOf(swap.swapTransaction));
     expect(out.filledTokenAmount).toBe(0);
   });
 
@@ -717,7 +789,15 @@ describe('LiveExecutionProvider (Rule 11 pipeline)', () => {
       };
     } as never);
 
-    const out = await provider.execute(makeReq({ side: 'SELL', tokenAmount: 1500 }));
+    let out: Awaited<ReturnType<LiveExecutionProvider['execute']>>;
+    try {
+      out = await provider.execute(makeReq({ side: 'SELL', tokenAmount: 1500 }));
+    } finally {
+      // Mock hygiene: the prototype spy is restored even when the execution
+      // above fails — an unrestored JupiterClient.prototype spy would answer
+      // EVERY later provider in this file and poison the whole suite.
+      jupQuoteSpy.mockRestore();
+    }
 
     expect(out.status).toBe('CONFIRMED');
     expect(supplyCalls).toHaveLength(1);
@@ -725,7 +805,6 @@ describe('LiveExecutionProvider (Rule 11 pipeline)', () => {
     expect(soldRaw).toBe('1500000000');
     expect(out.filledAmountSol).toBeCloseTo(0.03, 9);
     expect(out.filledTokenAmount).toBeCloseTo(1500, 6);
-    jupQuoteSpy.mockRestore();
   });
 
   it('SELL without tokenAmount → FAILED pre-submit', async () => {

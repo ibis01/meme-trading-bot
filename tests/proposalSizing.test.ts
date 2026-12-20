@@ -54,6 +54,7 @@ const snapshot = (o: Partial<RiskSnapshot> = {}): RiskSnapshot => ({
   // in these fixtures; fail-closed behavior is exercised in riskEngine.test.ts.
   dayAccountingStatus: { state: 'VERIFIED_ZERO' as const, provenance: 'NO_RECORD' as const },
   uncertainTimingCount: 0,
+  unresolvedAttemptCount: 0,
   currentOpenPositions: 1,
   now: Date.now(),
   ...o,
@@ -209,6 +210,7 @@ describe('Orchestrator admission of the sizing contract (MB-00A §4)', () => {
       // MB-00B-R1 (B-09): the risk engine requires the persistent
       // unresolved-accounting gate; this fixture has no open accounting.
       unresolvedGate: { countUnresolvedAccounting: async () => 0, countUncertainTiming: async () => 0 },
+      attemptGate: { countUnresolvedAttempts: async () => 0 },
     });
     const proposals = new proposalsMod.InMemoryProposalStore();
     const signals = new signalsMod.InMemorySignalStore();

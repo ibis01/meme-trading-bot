@@ -13,6 +13,7 @@ import { InMemoryProposalStore } from '../state/proposals';
 import { InMemoryExecutionStore } from '../state/executions';
 import { inMemoryLegacyLedgerWitness } from '../state/legacyWitness';
 import { InMemorySignalStore } from '../state/signals';
+import { InMemoryTransactionAttemptStore } from '../state/txAttempts';
 
 /** In-memory Redis for local paper runs. Real runs use ioredis. */
 class LocalRedis implements RedisLike {
@@ -25,6 +26,11 @@ class LocalRedis implements RedisLike {
     return 'OK' as const;
   }
   async del(key: string) { return this.store.delete(key) ? 1 : 0; }
+  async exists(key: string) {
+    // MB-00C-R1 (C-05 item 4): the non-mutating active-execution probe.
+    const cur = this.store.get(key);
+    return cur && cur.exp > Date.now() ? 1 : 0;
+  }
 }
 
 /**
@@ -41,12 +47,16 @@ export function buildPaperApp(prices: Record<string, number> = {}) {
     inMemoryLegacyLedgerWitness(positions, proposals),
   );
   const signals = new InMemorySignalStore();
+  // MB-00C: the durable pre-broadcast attempt ledger — every paper execution
+  // carries an immutable attempt identity (prepared → bound) so the paper
+  // path exercises the SAME lifecycle contract as live.
+  const attempts = new InMemoryTransactionAttemptStore();
   const idempotency = new IdempotencyService(new LocalRedis());
   const security = new MockSecurityProvider();
   const oracle = new StaticPriceOracle(prices);
   const provider = new PaperExecutionProvider(oracle);
 
-  const riskEngine = new RiskEngine({ killSwitch, pnl, positions, unresolvedGate: executions });
+  const riskEngine = new RiskEngine({ killSwitch, pnl, positions, unresolvedGate: executions, attemptGate: attempts });
   const orchestrator = new ProposalOrchestrator({
     riskEngine, security, idempotency, proposals, signals,
   });
@@ -74,10 +84,13 @@ export function buildPaperApp(prices: Record<string, number> = {}) {
   const executor = new TradeExecutor({
     riskEngine, killSwitch, positions, proposals, executions, idempotency, provider, pnl,
     bookkeeper,
+    attempts,
   });
 
   return {
     killSwitch, pnl, positions, proposals, executions, signals,
     security, orchestrator, executor,
+    /** MB-00C: the pre-broadcast attempt ledger (identity chain). */
+    attempts,
   };
 }

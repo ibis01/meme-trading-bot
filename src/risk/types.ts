@@ -74,4 +74,12 @@ export interface RiskSnapshot {
    * count could not be established — the entry gate fails CLOSED.
    */
   uncertainTimingCount?: number;
+  /**
+   * MB-00C: the count of broadcast attempts whose transaction MAY have
+   * landed and whose lifecycle is not definitively resolved
+   * (BROADCAST_STARTED / SIGNATURE_RETURNED / AMBIGUOUS / QUARANTINED).
+   * UNDEFINED = the count could not be established — the entry gate fails
+   * CLOSED (new BUYs blocked with ATTEMPT_GATE_UNAVAILABLE).
+   */
+  unresolvedAttemptCount?: number;
 }

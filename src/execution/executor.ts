@@ -12,10 +12,15 @@ import {
 } from '../state/executions';
 import { PnlStore } from '../state/dailyPnl';
 import { IdempotencyService } from '../infra/idempotency';
-import { ExecutionProvider } from './types';
+import { config } from '../config';
+import { ExecutionProvider, ExecutionStatus } from './types';
 import { FillBookkeeper, FillBookingInput, buildExecutionEvidence } from './fillBookkeeper';
 import { synchronousProposalPromotion } from '../state/proposals';
 import { logger } from '../utils/logger';
+import {
+  TransactionAttemptStore,
+  StoredTransactionAttempt,
+} from '../state/txAttempts';
 
 export interface TradeExecutorDeps {
   riskEngine: RiskEngine;
@@ -39,6 +44,17 @@ export interface TradeExecutorDeps {
    * evidence exists) — wiring the store is part of production bootstrap.
    */
   failedTxExpenses?: FailedTxExpenseStore;
+  /**
+   * MB-00C: the durable pre-broadcast transaction-attempt ledger. When
+   * wired, the executor persists an immutable attempt identity BEFORE the
+   * broadcast call (Stage 5.5), binds it to the persisted execution row and
+   * records the observed outcome — a crash between submit-start and the
+   * provider response can no longer leave an invisible obligation. The
+   * composition roots ALWAYS wire it; a live provider refuses to broadcast
+   * without it (assertEnabled). Unwired (legacy/test constructions) = the
+   * pre-MB-00C behavior, unchanged.
+   */
+  attempts?: TransactionAttemptStore;
 }
 
 export type ExecuteResult =
@@ -121,6 +137,8 @@ export class TradeExecutor {
     // to release the lock on rejection. After that, the lock is NEVER released
     // automatically — a retry could double-submit.
     let submitStarted = false;
+    /** MB-00C: the durable pre-broadcast attempt identity (null when unwired). */
+    let attempt: StoredTransactionAttempt | null = null;
 
     try {
       // Stage 3: kill switch recheck (Rule 14) — side-aware (audit fix C2):
@@ -233,14 +251,79 @@ export class TradeExecutor {
       // Stage 5: provider safety gate (Rule 34)
       this.deps.provider.assertEnabled();
 
+      // ── Stage 5.5 (MB-00C): durable pre-broadcast identity. ────────────
+      // The attempt row is persisted BEFORE the provider is invoked, so a
+      // crash at ANY later point (mid-build, mid-sign, mid-send, before the
+      // provider response) leaves a durable identity that names the
+      // proposal, trade request, wallet/provider, idempotency key and
+      // attempt number. A refusal here is PRE-broadcast (nothing was ever
+      // sent): the idempotency lock is released and the rejection is safe
+      // to retry — never a fabricated financial event.
+      if (this.deps.attempts) {
+        // MB-00C-R1 (C-05 item 10, defense in depth): a LIVE broadcast can
+        // never run on a NON-DURABLE attempt ledger — an in-memory identity
+        // would evaporate on restart and re-open the MB-00C blind spot.
+        if (config.TRADING_MODE === 'live' && this.deps.attempts.durable !== true) {
+          await this.deps.idempotency.release(
+            this.execKey(proposal.tradeRequestId),
+          );
+          logger.error(
+            {
+              event: 'ATTEMPT_STORE_NOT_DURABLE',
+              tradeRequestId: proposal.tradeRequestId,
+            },
+            'Live mode requires the DURABLE attempt ledger — refusing to prepare an identity that would not survive a restart',
+          );
+          return { kind: 'REJECTED', reason: 'ATTEMPT_STORE_NOT_DURABLE' };
+        }
+        try {
+          attempt = await this.deps.attempts.prepareAttempt({
+            proposalId: proposal.id,
+            tradeRequestId: proposal.tradeRequestId,
+            providerName: this.deps.provider.name,
+            tradingMode: config.TRADING_MODE,
+            walletPubkey: this.deps.provider.publicIdentity?.() ?? null,
+            idempotencyKey: this.execKey(proposal.tradeRequestId),
+            now: Date.now(),
+          });
+        } catch (err) {
+          await this.deps.idempotency.release(
+            this.execKey(proposal.tradeRequestId),
+          );
+          logger.error(
+            {
+              event: 'ATTEMPT_PREPARE_REFUSED',
+              tradeRequestId: proposal.tradeRequestId,
+              err,
+            },
+            'Durable attempt identity refused (a live attempt may already exist, the retry cap may be exhausted, or a live-mode attempt lacked its wallet identity) — no broadcast was started, the rejection is safe',
+          );
+          return { kind: 'REJECTED', reason: 'ATTEMPT_IDENTITY_REFUSED' };
+        }
+        logger.info(
+          {
+            event: 'ATTEMPT_PREPARED',
+            attemptId: attempt.id,
+            tradeRequestId: proposal.tradeRequestId,
+            attemptNumber: attempt.attemptNumber,
+            provider: attempt.providerName,
+          },
+          'Durable pre-broadcast attempt identity created (MB-00C)',
+        );
+      }
+
       // === POINT OF NO RETURN ===
       // From this line onward we DO NOT release the idempotency lock, even on
       // rejection, because a submission attempt may have reached the network.
       submitStarted = true;
 
-      // Stage 6: SUBMIT
+      // Stage 6: SUBMIT — the ExecutionRequest carries the EXACT immutable
+      // attempt id (MB-00C-R1 C-01): the provider claims the broadcast on
+      // THIS attempt and every progression writes THIS row; the authority is
+      // never resolved through a tradeRequestId lookup.
       const outcome = await this.deps.provider.execute({
         tradeRequestId: proposal.tradeRequestId,
+        ...(attempt ? { attemptId: attempt.id } : {}),
         tokenMint: proposal.proposal.tokenMint,
         side: proposal.proposal.side,
         // MB-00A: amountSol is BUY sizing only — SELL requests carry no SOL
@@ -258,7 +341,12 @@ export class TradeExecutor {
         quoteFetchedAt: proposal.proposal.quoteFetchedAt,
       });
 
-      // Stage 7: Persist execution record
+      // Stage 7: Persist execution record. MB-00C-R1 (C-05 item 9): the
+      // accounting date is the DURABLE SUBMISSION BASIS (the attempt's
+      // creation time — the same basis the crash-recovery path uses), so a
+      // transaction that lands carries the SAME accounting date whether or
+      // not the process crashed: submission, preparation and verified chain
+      // execution can never disagree across the two paths.
       const stored: StoredExecution = {
         id: randomUUID(),
         proposalId: proposal.id,
@@ -266,7 +354,7 @@ export class TradeExecutor {
         txSignature: outcome.txSignature || null,
         status: outcome.status,
         error: outcome.error,
-        executedAt: Date.now(),
+        executedAt: attempt ? attempt.createdAt : Date.now(),
       };
 
       // Duplicate signature guard (Rule 24)
@@ -283,12 +371,42 @@ export class TradeExecutor {
             },
             'Duplicate tx signature — refusing to persist',
           );
+          // MB-00C: the signature already belongs to ANOTHER execution — two
+          // identities claim one transaction. The attempt is quarantined
+          // (best-effort, never silent): the contradiction stays visible and
+          // the risk gate stays unresolved.
+          if (attempt && this.deps.attempts) {
+            try {
+              await this.deps.attempts.quarantineAttempt(
+                attempt.id,
+                'SIGNATURE_IDENTITY_CONFLICT',
+                Date.now(),
+              );
+            } catch (qErr) {
+              logger.error(
+                {
+                  event: 'ATTEMPT_QUARANTINE_FAILED',
+                  attemptId: attempt.id,
+                  err: qErr,
+                },
+                'Failed to quarantine the duplicate-signature attempt — the contradiction stays an unresolved obligation (recovery retried)',
+              );
+            }
+          }
           // Keep the lock: this submission reached the network and produced a signature.
           return { kind: 'FAILED', reason: 'DUPLICATE_TX_SIGNATURE' };
         }
       }
 
       await this.deps.executions.save(stored);
+
+      // MB-00C: bind the durable attempt identity to its persisted execution
+      // row and record the observed outcome. CONFIRMED/FAILED are terminal;
+      // SUBMITTED/UNKNOWN stay ambiguous obligations (the recovery pass and
+      // the reconciliation runner converge them from persisted state).
+      if (attempt) {
+        await this.bindAttemptToExecution(attempt, stored, outcome);
+      }
 
       // MB-00B-R2 (B-14): a transaction that landed and FAILED on-chain
       // still paid its network fee — the exact verified expense is recorded
@@ -389,7 +507,7 @@ export class TradeExecutor {
         txSignature: null,
         status: 'UNKNOWN',
         error: reason,
-        executedAt: Date.now(),
+        executedAt: attempt ? attempt.createdAt : Date.now(),
       };
       try {
         await this.deps.executions.save(unknownStored);
@@ -404,7 +522,56 @@ export class TradeExecutor {
           'Failed to persist UNKNOWN execution — this is severe, manual reconciliation needed',
         );
       }
+      // MB-00C: the attempt (created before the broadcast) is bound to the
+      // UNKNOWN row and marked ambiguous — a crash or lost response is never
+      // proof that the transaction did not land; the identity survives the
+      // restart and the recovery pass resumes investigation with it.
+      if (attempt) {
+        await this.bindAttemptToExecution(attempt, unknownStored, {
+          txSignature: '',
+          status: 'UNKNOWN',
+          error: reason,
+        });
+      }
       return { kind: 'UNKNOWN', execution: unknownStored };
+    }
+  }
+
+  /**
+   * MB-00C: binds the durable attempt identity to its persisted execution
+   * row. Best-effort by design (Rule 23: logged, never swallowed, never
+   * re-thrown): the execution row is already persisted with its accounting
+   * obligations visible; a binding failure leaves the attempt non-terminal
+   * and the idempotent recovery pass converges it from the persisted rows.
+   */
+  private async bindAttemptToExecution(
+    attempt: StoredTransactionAttempt,
+    execution: StoredExecution,
+    outcome: { txSignature: string; status: ExecutionStatus; error?: string },
+  ): Promise<void> {
+    if (!this.deps.attempts) return;
+    try {
+      await this.deps.attempts.bindExecution(
+        attempt.id,
+        {
+          executionId: execution.id,
+          signature: outcome.txSignature || null,
+          outcomeStatus: outcome.status,
+          ...(outcome.error !== undefined ? { outcomeError: outcome.error } : {}),
+        },
+        Date.now(),
+      );
+    } catch (err) {
+      logger.error(
+        {
+          event: 'ATTEMPT_BIND_FAILED',
+          attemptId: attempt.id,
+          tradeRequestId: execution.tradeRequestId,
+          executionId: execution.id,
+          err,
+        },
+        'Attempt binding failed — the execution row is persisted and visible; the attempt stays an unresolved obligation and the recovery pass converges it',
+      );
     }
   }
 
@@ -579,9 +746,9 @@ export class TradeExecutor {
    * failed-transaction fees. Only a landed-but-FAILED transaction with its
    * on-chain meta.fee evidence qualifies; a pre-submit failure (never
    * broadcast) or unavailable fee evidence records NOTHING — the expense is
-   * never estimated. Durable pre-broadcast identity (which execution owns a
-   * broadcast attempt before any outcome exists) remains the MB-00C
-   * dependency and is deliberately not simulated here.
+   * never estimated. MB-00C: the durable pre-broadcast identity now exists
+   * (Stage 5.5) — a crash between submit-start and the provider response
+   * leaves a resumable attempt identity instead of an invisible obligation.
    */
   private async recordFailedTxExpense(
     proposal: StoredProposal,

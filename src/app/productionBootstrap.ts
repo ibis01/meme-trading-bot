@@ -60,6 +60,11 @@ import {
   SignalStore,
 } from '../state/signals';
 import {
+  InMemoryTransactionAttemptStore,
+  PostgresTransactionAttemptStore,
+  TransactionAttemptStore,
+} from '../state/txAttempts';
+import {
   PostgresStrategyVerdictStore,
   InMemoryStrategyVerdictStore,
   StrategyVerdictStore,
@@ -94,6 +99,8 @@ export interface ProductionApp {
   storeBackend: 'postgres' | 'memory';
   /** MB-00B-R7: the immutable failed-fee expense ledger (cluster member). */
   failedTxExpenses: FailedTxExpenseStore;
+  /** MB-00C: the durable pre-broadcast attempt ledger (identity chain). */
+  attempts: TransactionAttemptStore;
   /** Phase 2 advisory debate layer. Undefined when DEBATE_MODE=off. */
   debateAdvisor?: DebateAdvisor;
 }
@@ -204,6 +211,16 @@ export function buildProductionApp(): ProductionApp {
     );
   }
 
+  // MB-00C: the durable pre-broadcast attempt ledger — one store per
+  // backend. Every broadcast attempt carries an immutable identity persisted
+  // BEFORE the broadcast call; a live provider additionally REFUSES to
+  // broadcast without it (assertEnabled), so a live execution can never
+  // leave an invisible in-flight obligation behind after a crash.
+  const attempts: TransactionAttemptStore =
+    storeBackend === 'postgres'
+      ? new PostgresTransactionAttemptStore(getPool())
+      : new InMemoryTransactionAttemptStore();
+
   // Rule 17 / audit fix H1: gate enablement semantics live in
   // src/risk/gatePolicy.ts (tested in tests/strategyGatePolicy.test.ts):
   // live → always on (fail-closed); paper/manual → off unless the operator
@@ -291,6 +308,10 @@ export function buildProductionApp(): ProductionApp {
           maxQuoteAgeMs: config.MAX_QUOTE_AGE_MS,
           confirmTimeoutMs: config.LIVE_CONFIRM_TIMEOUT_MS,
           confirmPollMs: config.LIVE_CONFIRM_POLL_MS,
+          // MB-00C (fail-closed): the live broadcast progression is recorded
+          // durably — BROADCAST_STARTED is persisted BEFORE the send call and
+          // a failed persistence refuses the send.
+          attempts,
         })
       : new PaperExecutionProvider(new StaticPriceOracle({}));
 
@@ -301,6 +322,9 @@ export function buildProductionApp(): ProductionApp {
     // MB-00B-R1 (B-09): the executions store IS the authoritative persistent
     // unresolved-accounting gate (Postgres and in-memory both implement it).
     unresolvedGate: executions as ExecutionStore & AccountingUnresolvedGate,
+    // MB-00C: the attempt ledger IS the authoritative unresolved-broadcast
+    // gate — a transaction that may have landed blocks new exposure.
+    attemptGate: attempts,
   });
 
   const orchestrator = new ProposalOrchestrator({
@@ -375,6 +399,7 @@ export function buildProductionApp(): ProductionApp {
     pnl,
     bookkeeper,
     failedTxExpenses,
+    attempts,
   });
 
   logger.info(
@@ -406,6 +431,8 @@ export function buildProductionApp(): ProductionApp {
     storeBackend,
     /** MB-00B-R7: the failed-fee expense store is part of the verified cluster. */
     failedTxExpenses,
+    /** MB-00C: the durable pre-broadcast attempt ledger (identity chain). */
+    attempts,
     debateAdvisor,
   };
 }
