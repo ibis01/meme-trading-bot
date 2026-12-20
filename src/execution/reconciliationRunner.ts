@@ -10,6 +10,7 @@ import {
 import {
   recoverBroadcastAttempts,
   AttemptRecoveryCounters,
+  RecoveryActiveExecutionProbe,
 } from './attemptRecovery';
 
 export interface RunnerResult {
@@ -41,6 +42,14 @@ export interface RunnerResult {
   /** Contradictory / unattributable attempts quarantined. */
   attemptsQuarantined: number;
   attemptsErrors: number;
+  /** MB-00C-R1 (C-05 item 4): attempts left untouched (actively executing). */
+  attemptsSkippedActive: number;
+  /** MB-00C-R1 (C-05 items 1–3): FAILED-with-signature rows swept for a missing expense record. */
+  failedExpenseScanned: number;
+  /** Missing expense records healed this pass (verified fee evidence). */
+  failedExpenseRecorded: number;
+  /** FAILED rows whose expense could not yet be established — still visible. */
+  failedExpenseUnresolved: number;
 }
 
 export interface ReconciliationRunnerOptions {
@@ -79,6 +88,13 @@ export interface ReconciliationRunnerOptions {
    * still goes exclusively through the gated passes below.
    */
   attempts?: TransactionAttemptStore;
+  /**
+   * MB-00C-R1 (C-05 item 4): the NON-MUTATING active-execution probe. When
+   * wired, the attempt-recovery pass SKIPS attempts whose idempotency lock
+   * is still held (an execution is actively in flight) — recovery never
+   * races the live worker.
+   */
+  idempotency?: RecoveryActiveExecutionProbe;
 }
 
 /**
@@ -123,6 +139,7 @@ export class ReconciliationRunner {
   private readonly bookingAuthorized: boolean;
   private readonly failedTxExpenses?: FailedTxExpenseStore;
   private readonly attempts?: TransactionAttemptStore;
+  private readonly idempotency?: RecoveryActiveExecutionProbe;
 
   constructor(
     private readonly executions: ExecutionStore,
@@ -134,6 +151,7 @@ export class ReconciliationRunner {
     this.bookingAuthorized = isReconciliationBookingAuthorized(options);
     this.failedTxExpenses = options.failedTxExpenses;
     this.attempts = options.attempts;
+    this.idempotency = options.idempotency;
   }
 
   async runOnce(limit: number = 50): Promise<RunnerResult> {
@@ -152,6 +170,10 @@ export class ReconciliationRunner {
       attemptsStillUnknown: 0,
       attemptsQuarantined: 0,
       attemptsErrors: 0,
+      attemptsSkippedActive: 0,
+      failedExpenseScanned: 0,
+      failedExpenseRecorded: 0,
+      failedExpenseUnresolved: 0,
     };
 
     // Pass 0 (MB-00C): broadcast-attempt recovery — heal every persisted
@@ -166,6 +188,7 @@ export class ReconciliationRunner {
           proposals: this.proposals,
           reconciler: this.reconciler,
           ...(this.failedTxExpenses !== undefined ? { failedTxExpenses: this.failedTxExpenses } : {}),
+          ...(this.idempotency !== undefined ? { idempotency: this.idempotency } : {}),
         },
         limit,
       );
@@ -177,6 +200,7 @@ export class ReconciliationRunner {
       result.attemptsStillUnknown = attemptResult.attemptsStillUnknown;
       result.attemptsQuarantined = attemptResult.attemptsQuarantined;
       result.attemptsErrors = attemptResult.attemptsErrors;
+      result.attemptsSkippedActive = attemptResult.attemptsSkippedActive;
     }
 
     // Pass 1: repair-queue sweep — CONFIRMED-but-unbooked rows. These are
@@ -193,6 +217,71 @@ export class ReconciliationRunner {
     for (const exec of pending) {
       result.scanned += 1;
       await this.resolveOne(exec, result, { alreadyConfirmed: false });
+    }
+
+    // Pass 3 (MB-00C-R1, C-05 items 1–3): the failed-fee EXPENSE COMPLETENESS
+    // sweep. A crash between the FAILED execution persist and the expense
+    // write used to leave a landed-and-failed transaction's fee obligation
+    // INVISIBLE forever (listUnresolved excludes FAILED rows and the repair
+    // queue is CONFIRMED-only). The sweep revisits every FAILED row carrying
+    // a chain signature that has no expense record, re-derives the verified
+    // fee through THE existing reconciler, and records it through THE
+    // existing immutable expense store (identity-bound, idempotent) — never
+    // a second accounting implementation, never an estimated fee. Rows whose
+    // fee cannot (yet) be authoritatively established stay visible and
+    // unresolved — nothing is invented.
+    if (this.failedTxExpenses) {
+      const failedRows = await this.executions.listFailedWithSignature(limit);
+      for (const exec of failedRows) {
+        result.failedExpenseScanned += 1;
+        if (!exec.txSignature) continue;
+        try {
+          if (await this.failedTxExpenses.hasFailedTxExpense(exec.txSignature)) {
+            continue; // obligation already recorded — idempotent no-op
+          }
+          const proposal = await this.proposals.getById(exec.proposalId);
+          const context = proposal
+            ? { tokenMint: proposal.proposal.tokenMint, side: proposal.proposal.side }
+            : null;
+          const r = await this.reconciler.reconcile(exec, context);
+          if (r.status === 'FAILED' && r.failedFeeLamports && exec.txSignature) {
+            await this.recordReconciledFailedFee(exec, r);
+            result.failedExpenseRecorded += 1;
+            continue;
+          }
+          if (r.status === 'CONFIRMED') {
+            // A FAILED-labeled row whose chain evidence says CONFIRMED is a
+            // classification anomaly — the sweep never books (booking stays
+            // with the gated passes); the anomaly stays visible.
+            logger.error(
+              {
+                event: 'FAILED_EXPENSE_SWEEP_STATUS_ANOMALY',
+                tradeRequestId: exec.tradeRequestId,
+                txSignature: exec.txSignature,
+              },
+              'The failed-expense sweep found chain evidence contradicting the FAILED status — left untouched for the canonical passes (never booked here)',
+            );
+            result.failedExpenseUnresolved += 1;
+            continue;
+          }
+          result.failedExpenseUnresolved += 1;
+          logger.warn(
+            {
+              event: 'FAILED_EXPENSE_STILL_UNVERIFIABLE',
+              tradeRequestId: exec.tradeRequestId,
+              txSignature: exec.txSignature,
+            },
+            'The failed-fee expense could not (yet) be authoritatively established — the obligation stays visible and unresolved (never estimated)',
+          );
+        } catch (err) {
+          result.failedExpenseUnresolved += 1;
+          result.errors += 1;
+          logger.error(
+            { event: 'FAILED_EXPENSE_SWEEP_ERROR', tradeRequestId: exec.tradeRequestId, err },
+            'The failed-fee expense sweep threw for one row — the obligation stays visible (retried by the next pass)',
+          );
+        }
+      }
     }
 
     return result;
