@@ -80,7 +80,7 @@ async function refuseReasonAsync(fn: () => Promise<unknown>): Promise<string> {
   throw new Error('expected an async refusal — none thrown');
 }
 
-// ── C-01 ────────────────────────────────────────────────────────────────────────────
+// ── C-01 ────────────────────────────────────────────────────────────────────
 
 describe('MB-00C-R1 C-01 — atomic broadcast authorization (claimBroadcast)', () => {
   it('grants the broadcast authorization exactly once, bound to the exact attempt id and local signature', async () => {
@@ -196,7 +196,7 @@ describe('MB-00C-R1 C-01 — atomic broadcast authorization (claimBroadcast)', (
   });
 });
 
-// ── C-02 ────────────────────────────────────────────────────────────────────────────
+// ── C-02 ────────────────────────────────────────────────────────────────────
 
 describe('MB-00C-R1 C-02 — the RPC send outcome contract', () => {
   function rpcWith(fetchImpl: unknown): SolanaRpcClient {
@@ -260,7 +260,7 @@ describe('MB-00C-R1 C-02 — the RPC send outcome contract', () => {
   });
 });
 
-// ── C-03 ────────────────────────────────────────────────────────────────────────────
+// ── C-03 ────────────────────────────────────────────────────────────────────
 
 describe('MB-00C-R1 C-03 — structured safe release (no arbitrary text authorization)', () => {
   it('refuses a release whose authorization is a bare descriptive string', async () => {
@@ -342,7 +342,7 @@ describe('MB-00C-R1 C-03 — structured safe release (no arbitrary text authoriz
   });
 });
 
-// ── C-04 ────────────────────────────────────────────────────────────────────────────
+// ── C-04 ────────────────────────────────────────────────────────────────────
 
 describe('MB-00C-R1 C-04 — durable local transaction signature', () => {
   it('binds the LOCAL signature and the recent blockhash at SIGNED, before any broadcast grant', async () => {
@@ -389,7 +389,7 @@ describe('MB-00C-R1 C-04 — durable local transaction signature', () => {
   });
 });
 
-// ── C-05 ────────────────────────────────────────────────────────────────────────────
+// ── C-05 ────────────────────────────────────────────────────────────────────
 
 describe('MB-00C-R1 C-05 — extended financial recovery audit fixes', () => {
   it('bounds retries: preparing beyond MAX_ATTEMPTS_PER_REQUEST refuses — ATTEMPT_LIMIT_EXCEEDED', async () => {
