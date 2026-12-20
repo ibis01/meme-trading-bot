@@ -260,6 +260,22 @@ export class TradeExecutor {
       // sent): the idempotency lock is released and the rejection is safe
       // to retry — never a fabricated financial event.
       if (this.deps.attempts) {
+        // MB-00C-R1 (C-05 item 10, defense in depth): a LIVE broadcast can
+        // never run on a NON-DURABLE attempt ledger — an in-memory identity
+        // would evaporate on restart and re-open the MB-00C blind spot.
+        if (config.TRADING_MODE === 'live' && this.deps.attempts.durable !== true) {
+          await this.deps.idempotency.release(
+            this.execKey(proposal.tradeRequestId),
+          );
+          logger.error(
+            {
+              event: 'ATTEMPT_STORE_NOT_DURABLE',
+              tradeRequestId: proposal.tradeRequestId,
+            },
+            'Live mode requires the DURABLE attempt ledger — refusing to prepare an identity that would not survive a restart',
+          );
+          return { kind: 'REJECTED', reason: 'ATTEMPT_STORE_NOT_DURABLE' };
+        }
         try {
           attempt = await this.deps.attempts.prepareAttempt({
             proposalId: proposal.id,
@@ -280,7 +296,7 @@ export class TradeExecutor {
               tradeRequestId: proposal.tradeRequestId,
               err,
             },
-            'Durable attempt identity refused (a live attempt may already exist for this trade request) — no broadcast was started, the rejection is safe',
+            'Durable attempt identity refused (a live attempt may already exist, the retry cap may be exhausted, or a live-mode attempt lacked its wallet identity) — no broadcast was started, the rejection is safe',
           );
           return { kind: 'REJECTED', reason: 'ATTEMPT_IDENTITY_REFUSED' };
         }
@@ -301,9 +317,13 @@ export class TradeExecutor {
       // rejection, because a submission attempt may have reached the network.
       submitStarted = true;
 
-      // Stage 6: SUBMIT
+      // Stage 6: SUBMIT — the ExecutionRequest carries the EXACT immutable
+      // attempt id (MB-00C-R1 C-01): the provider claims the broadcast on
+      // THIS attempt and every progression writes THIS row; the authority is
+      // never resolved through a tradeRequestId lookup.
       const outcome = await this.deps.provider.execute({
         tradeRequestId: proposal.tradeRequestId,
+        ...(attempt ? { attemptId: attempt.id } : {}),
         tokenMint: proposal.proposal.tokenMint,
         side: proposal.proposal.side,
         // MB-00A: amountSol is BUY sizing only — SELL requests carry no SOL
@@ -321,7 +341,12 @@ export class TradeExecutor {
         quoteFetchedAt: proposal.proposal.quoteFetchedAt,
       });
 
-      // Stage 7: Persist execution record
+      // Stage 7: Persist execution record. MB-00C-R1 (C-05 item 9): the
+      // accounting date is the DURABLE SUBMISSION BASIS (the attempt's
+      // creation time — the same basis the crash-recovery path uses), so a
+      // transaction that lands carries the SAME accounting date whether or
+      // not the process crashed: submission, preparation and verified chain
+      // execution can never disagree across the two paths.
       const stored: StoredExecution = {
         id: randomUUID(),
         proposalId: proposal.id,
@@ -329,7 +354,7 @@ export class TradeExecutor {
         txSignature: outcome.txSignature || null,
         status: outcome.status,
         error: outcome.error,
-        executedAt: Date.now(),
+        executedAt: attempt ? attempt.createdAt : Date.now(),
       };
 
       // Duplicate signature guard (Rule 24)
@@ -482,7 +507,7 @@ export class TradeExecutor {
         txSignature: null,
         status: 'UNKNOWN',
         error: reason,
-        executedAt: Date.now(),
+        executedAt: attempt ? attempt.createdAt : Date.now(),
       };
       try {
         await this.deps.executions.save(unknownStored);
