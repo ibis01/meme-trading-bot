@@ -116,7 +116,7 @@ export class LiveExecutionProvider implements ExecutionProvider {
       error,
     });
 
-    // ── Stage 1: QUOTE (fresh, exact-in) ────────────────────────────────────
+    // ── Stage 1: QUOTE (fresh, exact-in) ────────────────────────────────
     const isBuy = req.side === 'BUY';
     const inputMint = isBuy ? SOL_MINT : req.tokenMint;
     const outputMint = isBuy ? req.tokenMint : SOL_MINT;
@@ -572,7 +572,7 @@ export class LiveExecutionProvider implements ExecutionProvider {
       return fail('UNKNOWN', 'VERIFY_WALLET_NOT_IN_TX');
     }
 
-    // ── SOL/token fill accounting — MB-00B EXACT derivation ─────────
+    // ── SOL/token fill accounting — MB-00B EXACT derivation ─────
     // The canonical exact derivation (shared with the delayed
     // reconciliation path) produces integer lamports and integer base
     // units: consideration (trade-only SOL), fee, rent, token raw — no
