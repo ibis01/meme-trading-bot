@@ -9,6 +9,11 @@
  *     and refuses to send when that write fails, so a lower phase PROVES the
  *     broadcast call was never started). A signature on a pre-broadcast
  *     phase is a contract violation → QUARANTINED, never released.
+ *     MB-00C-R1 (C-01): the release is a CAS on the exact predecessor phase
+ *     re-verified under the row lock — an attempt whose broadcast
+ *     authorization was committed after the scan CANNOT be released; the
+ *     unresolved obligation is preserved. Attempts whose idempotency lock is
+ *     still held (actively executing, C-05 item 4) are SKIPPED, never raced.
  *
  *   BROADCAST_STARTED / SIGNATURE_RETURNED / AMBIGUOUS (with signature):
  *     - an executions row already carries the signature → the attempt is
@@ -44,9 +49,22 @@ import {
   buildAttemptDiagnostics,
   AttemptDiagnostics,
   TransactionAttemptStore,
+  ReleaseEvidence,
+  ReleaseIfPhaseResult,
+  PRE_BROADCAST_PHASES,
 } from '../state/txAttempts';
 import { Reconciler, ReconciliationResult } from './reconciliation';
 import { logger } from '../utils/logger';
+
+/**
+ * MB-00C-R1 (C-05 item 4): the NON-MUTATING active-execution probe. When an
+ * attempt's idempotency key is still LOCKED, an execution for it is actively
+ * in flight — the recovery pass leaves it untouched (never races the live
+ * worker) and the next pass revisits it.
+ */
+export interface RecoveryActiveExecutionProbe {
+  isLocked(idempotencyKey: string): Promise<boolean>;
+}
 
 export interface AttemptRecoveryDeps {
   attempts: TransactionAttemptStore;
@@ -55,6 +73,8 @@ export interface AttemptRecoveryDeps {
   reconciler: Reconciler;
   /** MB-00B-R3: immutable failed-fee expense ledger (optional, B-14 parity). */
   failedTxExpenses?: FailedTxExpenseStore;
+  /** MB-00C-R1 (C-05 item 4): skip actively-executing attempts when wired. */
+  idempotency?: RecoveryActiveExecutionProbe;
 }
 
 export interface AttemptRecoveryCounters {
@@ -65,6 +85,8 @@ export interface AttemptRecoveryCounters {
   attemptsStillUnknown: number;
   attemptsQuarantined: number;
   attemptsErrors: number;
+  /** MB-00C-R1 (C-05 item 4): attempts left untouched (actively executing). */
+  attemptsSkippedActive: number;
 }
 
 export function emptyAttemptRecoveryCounters(): AttemptRecoveryCounters {
@@ -76,6 +98,7 @@ export function emptyAttemptRecoveryCounters(): AttemptRecoveryCounters {
     attemptsStillUnknown: 0,
     attemptsQuarantined: 0,
     attemptsErrors: 0,
+    attemptsSkippedActive: 0,
   };
 }
 
@@ -90,6 +113,7 @@ export function mergeAttemptRecoveryCounters(
   into.attemptsStillUnknown += from.attemptsStillUnknown;
   into.attemptsQuarantined += from.attemptsQuarantined;
   into.attemptsErrors += from.attemptsErrors;
+  into.attemptsSkippedActive += from.attemptsSkippedActive;
   return into;
 }
 
@@ -105,43 +129,139 @@ export async function recoverBroadcastAttempts(
 ): Promise<AttemptRecoveryCounters> {
   const result = emptyAttemptRecoveryCounters();
 
+  /** MB-00C-R1 (C-05 item 4): true when an execution is actively in flight. */
+  const isActive = async (attempt: StoredTransactionAttempt): Promise<boolean> => {
+    if (!deps.idempotency) return false;
+    try {
+      return await deps.idempotency.isLocked(attempt.idempotencyKey);
+    } catch (err) {
+      // Probe failure NEVER releases anything (fail closed): the attempt is
+      // treated as active and left untouched.
+      logger.error(
+        { event: 'ATTEMPT_RECOVERY_PROBE_FAILED', attemptId: attempt.id, err },
+        'The active-execution probe threw — the attempt is left untouched (fail closed)',
+      );
+      return true;
+    }
+  };
+
   // Pass A: provable pre-broadcast attempts → safe release (documented
   // policy: a phase below BROADCAST_STARTED proves no send was issued).
+  // MB-00C-R1 (C-01): the release is a CAS on the exact predecessor phase —
+  // a stale pre-broadcast snapshot can never release an attempt whose
+  // broadcast authorization was committed after the scan.
   const preBroadcast = await deps.attempts.listReleasablePreBroadcastAttempts(limit);
   for (const attempt of preBroadcast) {
     result.attemptsScanned += 1;
+    if (await isActive(attempt)) {
+      result.attemptsSkippedActive += 1;
+      logger.info(
+        {
+          event: 'ATTEMPT_RECOVERY_SKIPPED_ACTIVE',
+          attemptId: attempt.id,
+          tradeRequestId: attempt.tradeRequestId,
+          phase: attempt.phase,
+        },
+        'Attempt skipped — its idempotency lock is held (actively executing); the pass never races the live worker',
+      );
+      continue;
+    }
     if (attempt.signature !== null) {
       // A pre-broadcast phase with a signature is a contract violation —
       // never released; quarantined for manual investigation.
       await quarantineSafely(deps, attempt, 'PRE_BROADCAST_SIGNATURE_CONTRACT_VIOLATION', result, now);
       continue;
     }
-    try {
-      await deps.attempts.releaseAttempt(attempt.id, `PROVABLY_NOT_BROADCAST:${attempt.phase}`, now);
+    const evidence: ReleaseEvidence = {
+      reason: 'PROVABLY_NOT_BROADCAST',
+      evidenceSource: `ATTEMPT_PHASE:${attempt.phase}`,
+      observedAtMs: now,
+      chainEvidence: null,
+    };
+    const release = await releaseIfPhaseSafely(deps, attempt, evidence, result, now);
+    if (release === 'released') {
       result.attemptsReleased += 1;
-      logger.warn(
-        {
-          event: 'ATTEMPT_RECOVERY_RELEASED',
-          attemptId: attempt.id,
-          tradeRequestId: attempt.tradeRequestId,
-          phase: attempt.phase,
-          proof: `PROVABLY_NOT_BROADCAST:${attempt.phase}`,
-        },
-        'Pre-broadcast attempt safely released — the broadcast call was provably never started (MB-00C)',
-      );
-    } catch (err) {
-      handleTransitionError(deps, attempt, err, result);
     }
   }
 
   // Pass B: may-have-landed attempts → bind / create executions / quarantine.
+  // MB-00C-R1 (C-05 item 4): actively executing attempts are skipped (never
+  // raced); the scan already surfaces signature-bearing rows first (C-05
+  // item 8) so aged signature-less obligations cannot starve resolvable ones.
   const unresolved = await deps.attempts.listUnresolvedAttempts(limit);
   for (const attempt of unresolved) {
     result.attemptsScanned += 1;
+    if (await isActive(attempt)) {
+      result.attemptsSkippedActive += 1;
+      logger.info(
+        {
+          event: 'ATTEMPT_RECOVERY_SKIPPED_ACTIVE',
+          attemptId: attempt.id,
+          tradeRequestId: attempt.tradeRequestId,
+          phase: attempt.phase,
+        },
+        'Attempt skipped — its idempotency lock is held (actively executing); the pass never races the live worker',
+      );
+      continue;
+    }
     await resolveMayHaveLandedAttempt(deps, attempt, result, now);
   }
 
   return result;
+}
+
+/**
+ * MB-00C-R1 (C-01): the CAS pre-broadcast release. Returns 'released' when
+ * the attempt was released, 'preserved' when the persisted phase had already
+ * moved past the provable pre-broadcast class (the unresolved obligation is
+ * preserved — the broadcast authorization won the race), or 'error'.
+ */
+async function releaseIfPhaseSafely(
+  deps: AttemptRecoveryDeps,
+  attempt: StoredTransactionAttempt,
+  evidence: ReleaseEvidence,
+  result: AttemptRecoveryCounters,
+  now: number,
+): Promise<'released' | 'preserved' | 'error'> {
+  let outcome: ReleaseIfPhaseResult;
+  try {
+    outcome = await deps.attempts.releaseAttemptIfPhase(attempt.id, PRE_BROADCAST_PHASES, evidence, now);
+  } catch (err) {
+    handleTransitionError(deps, attempt, err, result);
+    return 'error';
+  }
+  if (outcome.released) {
+    logger.warn(
+      {
+        event: 'ATTEMPT_RECOVERY_RELEASED',
+        attemptId: attempt.id,
+        tradeRequestId: attempt.tradeRequestId,
+        phase: attempt.phase,
+        reason: evidence.reason,
+        evidenceSource: evidence.evidenceSource,
+      },
+      'Pre-broadcast attempt safely released (CAS predecessor verified) — the broadcast call was provably never started (MB-00C-R1)',
+    );
+    return 'released';
+  }
+  if (outcome.refusalReason === 'RELEASE_PREDECESSOR_MISMATCH') {
+    // The persisted phase moved past the provable pre-broadcast class between
+    // the scan and the release (the broadcast authorization won the race):
+    // the unresolved obligation is PRESERVED — never released.
+    logger.error(
+      {
+        event: 'ATTEMPT_RECOVERY_RELEASE_REFUSED_PHASE_MOVED',
+        attemptId: attempt.id,
+        tradeRequestId: attempt.tradeRequestId,
+        currentPhase: outcome.attempt?.phase,
+      },
+      'The attempt left the provable pre-broadcast class before the CAS release — the broadcast authorization won; the unresolved obligation is preserved (MB-00C-R1 C-01)',
+    );
+    return 'preserved';
+  }
+  // ATTEMPT_TERMINAL (a concurrent worker converged/quarantined it) — the
+  // loser no-ops; anything else is counted by the next pass.
+  return 'preserved';
 }
 
 /** Structured diagnostics for unresolved attempts and aged obligations. */
