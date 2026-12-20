@@ -18,7 +18,8 @@ import { InMemoryProposalStore, StoredProposal } from '../../src/state/proposals
 import { InMemoryKillSwitch } from '../../src/state/killSwitch';
 import { InMemoryPnlStore } from '../../src/state/dailyPnl';
 import { InMemoryPositionLedger } from '../../src/state/positions/inMemoryLedger';
-import { InMemoryTransactionAttemptStore } from '../../src/state/txAttempts';
+import { InMemoryTransactionAttemptStore, PostgresTransactionAttemptStore } from '../../src/state/txAttempts';
+import type { Pool } from 'pg';
 import { attemptRecoveryDiagnostics } from '../../src/execution/attemptRecovery';
 import { Reconciler, ReconciliationResult } from '../../src/execution/reconciliation';
 
@@ -48,6 +49,12 @@ class MockRedis implements RedisLike {
     return 'OK' as const;
   }
   async del(key: string) { return this.store.delete(key) ? 1 : 0; }
+
+  async exists(key: string) {
+    // MB-00C-R1 (C-05 item 4): the non-mutating active-execution probe.
+    const cur = this.store.get(key);
+    return cur && cur.exp > Date.now() ? 1 : 0;
+  }
 }
 
 const BUY_EVIDENCE = {
@@ -366,6 +373,9 @@ describe('MB-00C executor — retries, duplicates and contradictions', () => {
       now: Date.now(),
     });
     await attempts.recordProgression(orphan.id, 'MESSAGE_BUILT', { messageHash: 'ab'.repeat(32) }, Date.now());
+    // MB-00C-R1 (C-04): the broadcast grant requires the durable local
+    // signature evidence — the orphan carries it (as every real attempt does).
+    await attempts.recordProgression(orphan.id, 'SIGNED', { signature: 'sig-orphan', recentBlockhash: '11111111111111111111111111111111' }, Date.now());
     await attempts.recordProgression(orphan.id, 'BROADCAST_STARTED', undefined, Date.now());
     const mk = mkExecutor(
       (a) => stubProvider({ throwBeforeOutcome: true }, a),
@@ -493,7 +503,9 @@ describe('MB-00C executor — composition-root and live-provider gates', () => {
       expect(() => provider.assertEnabled()).toThrow('LIVE_BROADCAST_ATTEMPT_LEDGER_REQUIRED');
       // The public identity is callable and carries no secret material.
       expect(typeof provider.publicIdentity()).toBe('string');
-      const providerWired = new LiveExecutionProvider({
+      // MB-00C-R1 (C-05 item 10): a NON-DURABLE ledger is refused too — an
+      // in-memory identity would evaporate on restart.
+      const providerInMemory = new LiveExecutionProvider({
         jupiter: new JupiterClient('http://localhost:1'),
         rpc: new SolanaRpcClient('http://localhost:1'),
         wallet: walletKey,
@@ -501,6 +513,18 @@ describe('MB-00C executor — composition-root and live-provider gates', () => {
         confirmTimeoutMs: 10,
         confirmPollMs: 10,
         attempts: new InMemoryTransactionAttemptStore(),
+      });
+      expect(() => providerInMemory.assertEnabled()).toThrow('LIVE_BROADCAST_ATTEMPT_LEDGER_NOT_DURABLE');
+      // The DURABLE (Postgres) ledger satisfies the gate — the pool is never
+      // touched by assertEnabled.
+      const providerWired = new LiveExecutionProvider({
+        jupiter: new JupiterClient('http://localhost:1'),
+        rpc: new SolanaRpcClient('http://localhost:1'),
+        wallet: walletKey,
+        maxQuoteAgeMs: 5000,
+        confirmTimeoutMs: 10,
+        confirmPollMs: 10,
+        attempts: new PostgresTransactionAttemptStore({ query: async () => ({ rowCount: 0, rows: [] }) } as unknown as Pool),
       });
       expect(() => providerWired.assertEnabled()).not.toThrow();
     } finally {
