@@ -20,9 +20,20 @@ import {
   validateAttemptTransition,
   validateNewAttemptAllowed,
   buildAttemptDiagnostics,
+  ReleaseEvidence,
 } from '../../src/state/txAttempts';
 
 const NOW = 1_700_000_000_000;
+
+/** MB-00C-R1 (C-03): structured pre-broadcast release evidence helper. */
+function preBroadcastEvidence(phase: string, observedAtMs = NOW): ReleaseEvidence {
+  return {
+    reason: 'PROVABLY_NOT_BROADCAST',
+    evidenceSource: `ATTEMPT_PHASE:${phase}`,
+    observedAtMs,
+    chainEvidence: null,
+  };
+}
 
 function mkInput(tradeRequestId = 'sig:a1', o: Partial<Parameters<TransactionAttemptStore['prepareAttempt']>[0]> = {}) {
   return {
@@ -72,14 +83,17 @@ describe('MB-00C attempt lifecycle — prepareAttempt identity', () => {
   it('numbers explicit retries monotonically after a provably-never-broadcast terminal state', async () => {
     const store = new InMemoryTransactionAttemptStore();
     const a1 = await store.prepareAttempt(mkInput());
-    await store.releaseAttempt(a1.id, 'PROVABLY_NOT_BROADCAST:PREPARED', NOW + 1);
+    await store.releaseAttempt(a1.id, preBroadcastEvidence('PREPARED', NOW + 1), NOW + 1);
     const a2 = await store.prepareAttempt(mkInput());
     expect(a2.attemptNumber).toBe(2);
     expect(a2.id).not.toBe(a1.id);
-    // The released attempt is terminal and frozen.
+    // The released attempt is terminal and frozen (structured fields persisted).
     const released = await store.getById(a1.id);
     expect(released?.phase).toBe('RELEASED');
-    expect(released?.releaseProof).toBe('PROVABLY_NOT_BROADCAST:PREPARED');
+    expect(released?.releaseReason).toBe('PROVABLY_NOT_BROADCAST');
+    expect(released?.releaseEvidenceSource).toBe('ATTEMPT_PHASE:PREPARED');
+    expect(released?.releaseObservedAtMs).toBe(NOW + 1);
+    expect(released?.releaseProof).toContain('PROVABLY_NOT_BROADCAST');
   });
 
   it('refuses a second attempt while one is live (may have landed) — ATTEMPT_ALREADY_LIVE', async () => {
@@ -133,20 +147,35 @@ describe('MB-00C attempt lifecycle — prepareAttempt identity', () => {
 });
 
 describe('MB-00C attempt lifecycle — progression (broadcast stages)', () => {
-  it('walks PREPARED → MESSAGE_BUILT(+hash) → SIGNED → BROADCAST_STARTED → SIGNATURE_RETURNED', async () => {
+  it('walks PREPARED → MESSAGE_BUILT(+hash) → SIGNED(+local signature) → BROADCAST_STARTED → SIGNATURE_RETURNED', async () => {
     const store = new InMemoryTransactionAttemptStore();
     const a = await store.prepareAttempt(mkInput());
     let cur = await store.recordProgression(a.id, 'MESSAGE_BUILT', { messageHash: 'ab'.repeat(32) }, NOW + 1);
     expect(cur.phase).toBe('MESSAGE_BUILT');
     expect(cur.messageHash).toBe('ab'.repeat(32));
-    cur = await store.recordProgression(a.id, 'SIGNED', undefined, NOW + 2);
+    // MB-00C-R1 (C-04): SIGNED binds the LOCAL signature (set-once) + the
+    // recent blockhash BEFORE any broadcast grant.
+    cur = await store.recordProgression(a.id, 'SIGNED', { signature: '5VERh', recentBlockhash: '11111111111111111111111111111111' }, NOW + 2);
     expect(cur.phase).toBe('SIGNED');
+    expect(cur.signature).toBe('5VERh');
+    expect(cur.recentBlockhash).toBe('11111111111111111111111111111111');
     cur = await store.recordProgression(a.id, 'BROADCAST_STARTED', undefined, NOW + 3);
     expect(cur.phase).toBe('BROADCAST_STARTED');
     expect(attemptMayHaveLanded(cur.phase)).toBe(true);
     cur = await store.recordProgression(a.id, 'SIGNATURE_RETURNED', { signature: '5VERh' }, NOW + 4);
     expect(cur.phase).toBe('SIGNATURE_RETURNED');
     expect(cur.signature).toBe('5VERh');
+  });
+
+  it('refuses BROADCAST_STARTED without the durable local signature evidence (MB-00C-R1 C-04)', async () => {
+    const store = new InMemoryTransactionAttemptStore();
+    const a = await store.prepareAttempt(mkInput());
+    await store.recordProgression(a.id, 'MESSAGE_BUILT', { messageHash: 'ab'.repeat(32) }, NOW + 1);
+    await store.recordProgression(a.id, 'SIGNED', undefined, NOW + 2); // legacy shape — no local signature
+    expect(await refuseReasonAsync(() => store.recordProgression(a.id, 'BROADCAST_STARTED', undefined, NOW + 3)))
+      .toBe('ATTEMPT_INVALID_TRANSITION');
+    const cur = await store.getById(a.id);
+    expect(cur?.phase).toBe('SIGNED');
   });
 
   it('duplicate callbacks are idempotent no-ops (same phase, same evidence)', async () => {
@@ -180,13 +209,14 @@ describe('MB-00C attempt lifecycle — progression (broadcast stages)', () => {
     const store = new InMemoryTransactionAttemptStore();
     const a = await store.prepareAttempt(mkInput());
     await store.recordProgression(a.id, 'MESSAGE_BUILT', { messageHash: 'ab'.repeat(32) }, NOW + 1);
-    await store.recordProgression(a.id, 'BROADCAST_STARTED', undefined, NOW + 2);
+    await store.recordProgression(a.id, 'SIGNED', { signature: 'sig-x', recentBlockhash: '11111111111111111111111111111111' }, NOW + 2);
+    await store.recordProgression(a.id, 'BROADCAST_STARTED', undefined, NOW + 3);
     // A stale MESSAGE_BUILT callback (same hash) is an idempotent no-op —
     // duplicate and out-of-order provider callbacks never regress the row.
-    const after = await store.recordProgression(a.id, 'MESSAGE_BUILT', { messageHash: 'ab'.repeat(32) }, NOW + 3);
+    const after = await store.recordProgression(a.id, 'MESSAGE_BUILT', { messageHash: 'ab'.repeat(32) }, NOW + 4);
     expect(after.phase).toBe('BROADCAST_STARTED');
     // A stale callback carrying a DIFFERENT hash is a contradiction.
-    expect(await refuseReasonAsync(() => store.recordProgression(a.id, 'MESSAGE_BUILT', { messageHash: 'aa'.repeat(32) }, NOW + 4)))
+    expect(await refuseReasonAsync(() => store.recordProgression(a.id, 'MESSAGE_BUILT', { messageHash: 'aa'.repeat(32) }, NOW + 5)))
       .toBe('ATTEMPT_MESSAGE_HASH_CONFLICT');
     const cur = await store.getById(a.id);
     expect(cur?.phase).toBe('BROADCAST_STARTED');
@@ -281,42 +311,59 @@ describe('MB-00C attempt lifecycle — execution binding and outcomes', () => {
 });
 
 describe('MB-00C attempt lifecycle — safe release and quarantine', () => {
-  it('RELEASE requires the documented proof', async () => {
+  it('RELEASE requires the STRUCTURED evidence — arbitrary text is no longer sufficient (MB-00C-R1 C-03)', async () => {
     const store = new InMemoryTransactionAttemptStore();
     const a = await store.prepareAttempt(mkInput());
-    expect(await refuseReasonAsync(() => store.releaseAttempt(a.id, '   ', NOW + 1)))
-      .toBe('ATTEMPT_RELEASE_PROOF_REQUIRED');
+    await expect(store.releaseAttempt(a.id, '   ' as unknown as ReleaseEvidence, NOW + 1))
+      .rejects.toThrow(TransactionAttemptRefusalError);
+    await expect(store.releaseAttempt(a.id, 'BLOCKHASH_EXPIRED_MULTI_QUERY_PROOF:v1' as unknown as ReleaseEvidence, NOW + 1))
+      .rejects.toThrow(TransactionAttemptRefusalError);
     const cur = await store.getById(a.id);
     expect(cur?.phase).toBe('PREPARED');
   });
 
-  it('releases a provable pre-broadcast phase and freezes the row', async () => {
+  it('releases a provable pre-broadcast phase with structured evidence and freezes the row', async () => {
     const store = new InMemoryTransactionAttemptStore();
     const a = await store.prepareAttempt(mkInput());
     await store.recordProgression(a.id, 'SIGNED', undefined, NOW + 1);
-    const released = await store.releaseAttempt(a.id, 'PROVABLY_NOT_BROADCAST:SIGNED', NOW + 2);
+    const released = await store.releaseAttempt(a.id, preBroadcastEvidence('SIGNED', NOW + 2), NOW + 2);
     expect(released.phase).toBe('RELEASED');
     expect(released.resolvedAt).toBe(NOW + 2);
+    expect(released.releaseReason).toBe('PROVABLY_NOT_BROADCAST');
+    expect(released.releaseEvidenceSource).toBe('ATTEMPT_PHASE:SIGNED');
     expect(await refuseReasonAsync(() => store.recordProgression(a.id, 'BROADCAST_STARTED', undefined, NOW + 3)))
       .toBe('ATTEMPT_TERMINAL');
-    expect(await refuseReasonAsync(() => store.releaseAttempt(a.id, 'again', NOW + 4)))
+    expect(await refuseReasonAsync(() => store.releaseAttempt(a.id, preBroadcastEvidence('SIGNED', NOW + 4), NOW + 4)))
       .toBe('ATTEMPT_TERMINAL');
   });
 
-  it('releases an ambiguous attempt ONLY with explicit authoritative proof', async () => {
+  it('releases an ambiguous attempt ONLY with structured authoritative chain evidence', async () => {
     const store = new InMemoryTransactionAttemptStore();
     const a = await store.prepareAttempt(mkInput());
     await store.recordProgression(a.id, 'SIGNATURE_RETURNED', { signature: 'sig-z' }, NOW + 1);
     await store.bindExecution(a.id, { executionId: 'exec-row-9', signature: 'sig-z', outcomeStatus: 'UNKNOWN' }, NOW + 2);
-    const released = await store.releaseAttempt(a.id, 'BLOCKHASH_EXPIRED_MULTI_QUERY_PROOF:v1', NOW + 3);
+    // Text-only authorization is refused from a may-have-landed phase.
+    await expect(store.releaseAttempt(a.id, preBroadcastEvidence('AMBIGUOUS', NOW + 3), NOW + 3))
+      .rejects.toThrow(/authoritative non-landing chain evidence/);
+    const released = await store.releaseAttempt(a.id, {
+      reason: 'AUTHORITATIVE_NON_LANDING',
+      evidenceSource: 'RPC_MULTI_QUERY',
+      observedAtMs: NOW + 4,
+      chainEvidence: {
+        method: 'getTransaction+getSignatureStatuses+getSignaturesForAddress',
+        signatures: ['sig-z'],
+        queriedAtMs: NOW + 3,
+      },
+    }, NOW + 4);
     expect(released.phase).toBe('RELEASED');
-    expect(released.releaseProof).toBe('BLOCKHASH_EXPIRED_MULTI_QUERY_PROOF:v1');
+    expect(released.releaseChainEvidence?.signatures).toEqual(['sig-z']);
   });
 
   it('quarantines with a reason and keeps the gate unresolved', async () => {
     const store = new InMemoryTransactionAttemptStore();
     const a = await store.prepareAttempt(mkInput());
     await store.recordProgression(a.id, 'MESSAGE_BUILT', { messageHash: 'ab'.repeat(32) }, NOW + 1);
+    await store.recordProgression(a.id, 'SIGNED', { signature: 'sig-q', recentBlockhash: '11111111111111111111111111111111' }, NOW + 1);
     await store.recordProgression(a.id, 'BROADCAST_STARTED', undefined, NOW + 1);
     const q = await store.quarantineAttempt(a.id, 'PROPOSAL_CONTEXT_MISSING', NOW + 2);
     expect(q.phase).toBe('QUARANTINED');
@@ -333,6 +380,7 @@ describe('MB-00C attempt lifecycle — queries, counts and diagnostics', () => {
     const p1 = await store.prepareAttempt(mkInput('sig:p1')); // PREPARED — not counted
     const p2 = await store.prepareAttempt(mkInput('sig:p2'));
     await store.recordProgression(p2.id, 'MESSAGE_BUILT', { messageHash: 'ab'.repeat(32) }, NOW + 1);
+    await store.recordProgression(p2.id, 'SIGNED', { signature: 'sig-p2', recentBlockhash: '11111111111111111111111111111111' }, NOW + 2);
     await store.recordProgression(p2.id, 'BROADCAST_STARTED', undefined, NOW + 2); // counted
     const p3 = await store.prepareAttempt(mkInput('sig:p3'));
     await store.recordProgression(p3.id, 'SIGNATURE_RETURNED', { signature: 's3' }, NOW + 2); // counted
@@ -342,16 +390,25 @@ describe('MB-00C attempt lifecycle — queries, counts and diagnostics', () => {
     expect(p1.phase).toBe('PREPARED');
   });
 
-  it('lists unresolved oldest-first and pre-broadcast separately', async () => {
+  it('lists the live may-have-landed rows oldest-first (quarantined rows are terminal and never re-scanned) and pre-broadcast separately', async () => {
     const store = new InMemoryTransactionAttemptStore();
     const a = await store.prepareAttempt(mkInput('sig:a'));
     await store.recordProgression(a.id, 'MESSAGE_BUILT', { messageHash: 'ab'.repeat(32) }, NOW + 5);
+    await store.recordProgression(a.id, 'SIGNED', { signature: 'sig-a', recentBlockhash: '11111111111111111111111111111111' }, NOW + 5);
     await store.recordProgression(a.id, 'BROADCAST_STARTED', undefined, NOW + 5);
     const b = await store.prepareAttempt(mkInput('sig:b'));
+    await store.recordProgression(b.id, 'MESSAGE_BUILT', { messageHash: 'cd'.repeat(32) }, NOW + 5);
+    await store.recordProgression(b.id, 'SIGNED', { signature: 'sig-b', recentBlockhash: '11111111111111111111111111111111' }, NOW + 5);
+    await store.recordProgression(b.id, 'BROADCAST_STARTED', undefined, NOW + 5);
     await store.quarantineAttempt(b.id, 'r', NOW + 6);
     await store.prepareAttempt(mkInput('sig:c'));
+    // MB-00C-R1 (C-05 item 8): the recovery scan covers exactly the LIVE
+    // may-have-landed phases — the quarantined row is terminal (frozen) and
+    // never re-scanned (parity with the durable backend).
     const unresolved = await store.listUnresolvedAttempts(10);
-    expect(unresolved.map((x) => x.tradeRequestId)).toEqual(['sig:a', 'sig:b']);
+    expect(unresolved.map((x) => x.tradeRequestId)).toEqual(['sig:a']);
+    // The RISK GATE still counts the quarantined row as unresolved exposure.
+    expect(await store.countUnresolvedAttempts()).toBe(2);
     const preBroadcast = await store.listReleasablePreBroadcastAttempts(10);
     expect(preBroadcast.map((x) => x.tradeRequestId)).toEqual(['sig:c']);
     expect((await store.getByRequestId('sig:a'))?.phase).toBe('BROADCAST_STARTED');
@@ -361,6 +418,7 @@ describe('MB-00C attempt lifecycle — queries, counts and diagnostics', () => {
     const store = new InMemoryTransactionAttemptStore();
     const a = await store.prepareAttempt(mkInput('sig:d'));
     await store.recordProgression(a.id, 'MESSAGE_BUILT', { messageHash: 'ab'.repeat(32) }, NOW + 1);
+    await store.recordProgression(a.id, 'SIGNED', { signature: 'sig-d', recentBlockhash: '11111111111111111111111111111111' }, NOW + 1);
     await store.recordProgression(a.id, 'BROADCAST_STARTED', undefined, NOW + 1);
     const b = await store.prepareAttempt(mkInput('sig:e'));
     const d = buildAttemptDiagnostics(await store.listUnresolvedAttempts(100), await store.listReleasablePreBroadcastAttempts(100), NOW + 1000);
@@ -384,11 +442,16 @@ describe('MB-00C attempt lifecycle — the shared transition validator (both bac
     idempotencyKey: 'exec:sig:t',
     messageHash: null,
     signature: null,
+    recentBlockhash: null,
     phase: 'PREPARED',
     outcomeStatus: null,
     outcomeError: null,
     executionId: null,
     releaseProof: null,
+    releaseReason: null,
+    releaseEvidenceSource: null,
+    releaseObservedAtMs: null,
+    releaseChainEvidence: null,
     quarantineReason: null,
     createdAt: NOW,
     updatedAt: NOW,
@@ -408,7 +471,14 @@ describe('MB-00C attempt lifecycle — the shared transition validator (both bac
       .toThrow(/ATTEMPT_PHASE_BACKWARDS/);
     expect(() => validateAttemptTransition(base, { phase: 'BROADCAST_STARTED', updatedAt: NOW + 1 }))
       .toThrow(/BROADCAST_STARTED requires the build progression/);
-    const ok = validateAttemptTransition(mid, { phase: 'BROADCAST_STARTED', updatedAt: NOW + 1 });
+    // MB-00C-R1 (C-04): the jump from MESSAGE_BUILT without the durable local
+    // signature evidence is ALSO refused — a broadcast grant requires it.
+    expect(() => validateAttemptTransition(mid, { phase: 'BROADCAST_STARTED', updatedAt: NOW + 1 }))
+      .toThrow(/BROADCAST_STARTED requires the durable local signature evidence/);
+    const ok = validateAttemptTransition(
+      { ...mid, signature: 'sig-x', recentBlockhash: '11111111111111111111111111111111' },
+      { phase: 'BROADCAST_STARTED', updatedAt: NOW + 1 },
+    );
     expect(ok.phase).toBe('BROADCAST_STARTED');
   });
 
