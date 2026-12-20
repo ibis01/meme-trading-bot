@@ -22,7 +22,7 @@ import { Pool } from 'pg';
 import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { PostgresTransactionAttemptStore } from '../../src/state/txAttempts';
+import { PostgresTransactionAttemptStore, TransactionAttemptRefusalError } from '../../src/state/txAttempts';
 import { PostgresExecutionStore, StoredExecution } from '../../src/state/executions';
 import { PostgresProposalStore, StoredProposal } from '../../src/state/proposals';
 import { PostgresPositionLedger } from '../../src/state/positions/postgresLedger';
@@ -235,7 +235,9 @@ describeIf('MB-00C attempt identity (real PostgreSQL) — fresh 001→025', () =
       // Setup walks the legal progression first (a PREPARED→BROADCAST_STARTED
       // jump is itself refused — see the jump test below).
       await pool.query(`UPDATE transaction_attempts SET message_hash = '${'ab'.repeat(32)}', phase = 'MESSAGE_BUILT', updated_at = NOW() WHERE id = $1`, [id]);
-      await pool.query(`UPDATE transaction_attempts SET phase = 'SIGNED', updated_at = NOW() WHERE id = $1`, [id]);
+      // MB-00C-R1 (C-04): the direct-SQL walk binds the durable local
+      // signature evidence — a BROADCAST_STARTED grant requires it.
+      await pool.query(`UPDATE transaction_attempts SET signature = 'sig-back', recent_blockhash = '11111111111111111111111111111111', phase = 'SIGNED', updated_at = NOW() WHERE id = $1`, [id]);
       await pool.query(`UPDATE transaction_attempts SET phase = 'BROADCAST_STARTED', updated_at = NOW() WHERE id = $1`, [id]);
       await expect(
         pool.query(`UPDATE transaction_attempts SET phase = 'PREPARED' WHERE id = $1`, [id]),
@@ -363,7 +365,8 @@ describeIf('MB-00C attempt identity (real PostgreSQL) — fresh 001→025', () =
         now: Date.now(),
       });
       let cur = await store.recordProgression(a.id, 'MESSAGE_BUILT', { messageHash: 'ab'.repeat(32) }, Date.now());
-      cur = await store.recordProgression(a.id, 'SIGNED', undefined, Date.now());
+      // MB-00C-R1 (C-04): SIGNED binds the durable LOCAL signature evidence.
+      cur = await store.recordProgression(a.id, 'SIGNED', { signature: 'sig-store-full', recentBlockhash: '11111111111111111111111111111111' }, Date.now());
       cur = await store.recordProgression(a.id, 'BROADCAST_STARTED', undefined, Date.now());
       cur = await store.recordProgression(a.id, 'SIGNATURE_RETURNED', { signature: 'sig-store-full' }, Date.now());
       expect(cur.phase).toBe('SIGNATURE_RETURNED');
@@ -472,7 +475,8 @@ describeIf('MB-00C attempt identity (real PostgreSQL) — fresh 001→025', () =
         now: Date.UTC(2026, 11, 20, 11, 59, 0),
       });
       await attempts.recordProgression(a.id, 'MESSAGE_BUILT', { messageHash: 'ab'.repeat(32) }, Date.now());
-      await attempts.recordProgression(a.id, 'SIGNED', undefined, Date.now());
+      // MB-00C-R1 (C-04): the durable local signature is bound BEFORE the broadcast grant.
+      await attempts.recordProgression(a.id, 'SIGNED', { signature: 'sig-pg-recovered', recentBlockhash: '11111111111111111111111111111111' }, Date.now());
       await attempts.recordProgression(a.id, 'BROADCAST_STARTED', undefined, Date.now());
       await attempts.recordProgression(a.id, 'SIGNATURE_RETURNED', { signature: 'sig-pg-recovered' }, Date.now());
 
@@ -515,10 +519,30 @@ describeIf('MB-00C attempt identity (real PostgreSQL) — fresh 001→025', () =
       expect(await attempts.countUnresolvedAttempts()).toBe(0); // PREPARED — diagnostics only
       const a = await attempts.getByRequestId('sig:gate-count');
       await attempts.recordProgression(a!.id, 'MESSAGE_BUILT', { messageHash: 'ab'.repeat(32) }, Date.now());
+      // MB-00C-R1 (C-04): the broadcast grant requires the durable local
+      // signature evidence — bound at SIGNED before the claim.
+      await attempts.recordProgression(a!.id, 'SIGNED', { signature: 'sig-gate-count', recentBlockhash: '11111111111111111111111111111111' }, Date.now());
       await attempts.recordProgression(a!.id, 'BROADCAST_STARTED', undefined, Date.now());
       expect(await attempts.countUnresolvedAttempts()).toBe(1);
-      await attempts.releaseAttempt(a!.id, 'BLOCKHASH_EXPIRED_MULTI_QUERY_PROOF:manual-v1', Date.now());
+      // MB-00C-R1 (C-03): the manual release carries STRUCTURED evidence —
+      // a may-have-landed phase requires the authoritative non-landing
+      // chain evidence (the queried signatures); arbitrary text is refused.
+      await expect(attempts.releaseAttempt(a!.id, 'BLOCKHASH_EXPIRED_MULTI_QUERY_PROOF:manual-v1' as unknown as Parameters<PostgresTransactionAttemptStore['releaseAttempt']>[1], Date.now()))
+        .rejects.toThrow(TransactionAttemptRefusalError);
+      expect(await attempts.countUnresolvedAttempts()).toBe(1);
+      await attempts.releaseAttempt(a!.id, {
+        reason: 'AUTHORITATIVE_NON_LANDING',
+        evidenceSource: 'RPC_MULTI_QUERY',
+        observedAtMs: Date.now(),
+        chainEvidence: {
+          method: 'getTransaction+getSignatureStatuses+getSignaturesForAddress',
+          signatures: ['sig-gate-count'],
+        },
+      }, Date.now());
       expect(await attempts.countUnresolvedAttempts()).toBe(0);
+      const released = await attempts.getById(a!.id);
+      expect(released?.releaseReason).toBe('AUTHORITATIVE_NON_LANDING');
+      expect(released?.releaseChainEvidence?.signatures).toEqual(['sig-gate-count']);
     });
   });
 });
