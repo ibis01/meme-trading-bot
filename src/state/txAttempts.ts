@@ -78,7 +78,7 @@
 import { Pool } from 'pg';
 import { logger } from '../utils/logger';
 
-// ── Types ───────────────────────────────────────────────────────────────────
+// ── Types ───────────────────────────────────────────────────────────────────────────────────
 
 export type TransactionAttemptPhase =
   | 'PREPARED'
@@ -94,8 +94,65 @@ export type TransactionAttemptPhase =
 
 export type AttemptOutcomeStatus = 'SUBMITTED' | 'UNKNOWN' | 'CONFIRMED' | 'FAILED';
 
+/**
+ * MB-00C-R1 (C-04): the locally available validity metadata of a signed
+ * transaction, persisted BEFORE the broadcast grant. The recent blockhash is
+ * the validity anchor of the signed message; set-once like every identity
+ * field. Never a secret, never signed material (Rule 12).
+ */
+export type RecentBlockhash = string;
+
+/**
+ * MB-00C-R1 (C-03): the structured chain evidence that an authorized
+ * signature was authoritatively queried and did NOT land. "Expiration
+ * alone" carries NO signatures and is never accepted as evidence — the
+ * queried signatures themselves are the evidence.
+ */
+export interface ReleaseChainEvidence {
+  /** The authoritative query method(s) performed (non-empty). */
+  method: string;
+  /** The chain signatures actually queried (non-empty). */
+  signatures: string[];
+  /** When the queries were performed (epoch ms, optional). */
+  queriedAtMs?: number;
+}
+
+/**
+ * MB-00C-R1 (C-03): STRUCTURED release authorization. Arbitrary non-empty
+ * text is no longer sufficient — a release carries a structured reason, the
+ * evidence source, the observation time and (for may-have-landed phases)
+ * authoritative non-landing chain evidence validated against the immutable
+ * transaction identity.
+ */
+export interface ReleaseEvidence {
+  /** The structured release reason (non-empty). */
+  reason: string;
+  /** Where the evidence came from (non-empty). */
+  evidenceSource: string;
+  /** When the evidence was observed (epoch ms, finite, > 0). */
+  observedAtMs: number;
+  /** Authoritative non-landing evidence — REQUIRED from may-have-landed phases. */
+  chainEvidence?: ReleaseChainEvidence | null;
+}
+
+/** The may-have-landed NON-terminal phases — release requires chain evidence from these. */
+const MAY_HAVE_LANDED_LIVE_PHASES: readonly TransactionAttemptPhase[] = [
+  'BROADCAST_STARTED',
+  'SIGNATURE_RETURNED',
+  'AMBIGUOUS',
+];
+
+/**
+ * MB-00C-R1 (C-05 item 7): the hard bound on explicit retries per trade
+ * request. A new attempt is legal only after a provably-never-broadcast
+ * terminal state (FAILED-without-signature, RELEASED) — but retries are
+ * BOUNDED: beyond this cap every further attempt refuses (typed), keeping
+ * retry storms from circumventing the exposure gates.
+ */
+export const MAX_ATTEMPTS_PER_REQUEST = 5;
+
 /** The lifecycle phases that prove the broadcast call was never started. */
-const PRE_BROADCAST_PHASES: readonly TransactionAttemptPhase[] = [
+export const PRE_BROADCAST_PHASES: readonly TransactionAttemptPhase[] = [
   'PREPARED',
   'MESSAGE_BUILT',
   'SIGNED',
@@ -160,15 +217,25 @@ export interface StoredTransactionAttempt {
   idempotencyKey: string;
   /** sha256 of the unsigned transaction message bytes (set-once). */
   messageHash: string | null;
-  /** The chain signature returned by the broadcast (set-once). */
+  /** The LOCAL transaction signature (set-once) — bound at SIGNED; the RPC-returned signature must equal it (C-04). */
   signature: string | null;
+  /** The recent blockhash of the signed message (set-once validity metadata, C-04). */
+  recentBlockhash: string | null;
   phase: TransactionAttemptPhase;
   outcomeStatus: AttemptOutcomeStatus | null;
   outcomeError: string | null;
   /** The bound executions row (set-once) — the accounting obligation. */
   executionId: string | null;
-  /** The documented proof that justifies a RELEASED terminal state. */
+  /** The documented proof that justifies a RELEASED terminal state (assembled from the structured evidence). */
   releaseProof: string | null;
+  /** MB-00C-R1 (C-03): the structured release reason (release authorization is no longer free text). */
+  releaseReason: string | null;
+  /** MB-00C-R1 (C-03): where the release evidence came from. */
+  releaseEvidenceSource: string | null;
+  /** MB-00C-R1 (C-03): when the evidence was observed (epoch ms). */
+  releaseObservedAtMs: number | null;
+  /** MB-00C-R1 (C-03): authoritative non-landing chain evidence (may-have-landed releases). */
+  releaseChainEvidence: ReleaseChainEvidence | null;
   /** Why the attempt was quarantined (unattributable / contradictory). */
   quarantineReason: string | null;
   createdAt: number;
@@ -188,7 +255,10 @@ export interface PrepareAttemptInput {
 
 export interface AttemptProgressionPayload {
   messageHash?: string;
+  /** The LOCAL signature (SIGNED) or the RPC-returned signature (must equal it, C-04). */
   signature?: string;
+  /** The recent blockhash validity metadata (SIGNED, C-04). */
+  recentBlockhash?: string;
 }
 
 export interface AttemptExecutionBinding {
@@ -213,9 +283,16 @@ export interface AttemptUnresolvedGate {
 
 export interface TransactionAttemptStore extends AttemptUnresolvedGate {
   /**
+   * MB-00C-R1 (C-05 item 10): whether this backend persists durably. A live
+   * broadcast REFUSES a non-durable attempt ledger — an in-memory identity
+   * would evaporate on restart and re-open the MB-00C gap.
+   */
+  readonly durable: boolean;
+  /**
    * Creates the durable PREPARED identity BEFORE any broadcast call.
    * Computes the next attempt number atomically and refuses when a live or
-   * landed attempt already exists for the trade request.
+   * landed attempt already exists for the trade request (or the retry cap
+   * is exhausted, or a live-mode attempt lacks its wallet identity).
    */
   prepareAttempt(input: PrepareAttemptInput): Promise<StoredTransactionAttempt>;
   /**
@@ -242,8 +319,35 @@ export interface TransactionAttemptStore extends AttemptUnresolvedGate {
     outcome: { outcomeStatus: AttemptOutcomeStatus; outcomeError?: string },
     now: number,
   ): Promise<StoredTransactionAttempt>;
-  /** Terminal safe release — requires the documented release proof. */
-  releaseAttempt(attemptId: string, releaseProof: string, now: number): Promise<StoredTransactionAttempt>;
+  /**
+   * MB-00C-R1 (C-01): the EXCLUSIVE, ATOMIC broadcast authorization — an
+   * atomic compare-and-set bound to the exact immutable attempt id AND the
+   * exact expected predecessor state (phase SIGNED carrying the SAME local
+   * signature and the complete signing evidence). Only the winning worker
+   * may send; a duplicate transition NEVER grants another authorization;
+   * terminal, released, quarantined, stale and mismatched attempts refuse
+   * (before any RPC).
+   */
+  claimBroadcast(
+    attemptId: string,
+    localSignature: string,
+    now: number,
+  ): Promise<BroadcastClaimResult>;
+  /** Terminal safe release — requires the STRUCTURED release evidence (C-03). */
+  releaseAttempt(attemptId: string, evidence: ReleaseEvidence, now: number): Promise<StoredTransactionAttempt>;
+  /**
+   * MB-00C-R1 (C-01): CAS release — releases ONLY while the persisted phase
+   * is still one of `allowedPhases` (exact expected predecessor, re-verified
+   * under the row lock). Recovery uses this so a stale pre-broadcast
+   * snapshot can never release an attempt whose broadcast authorization was
+   * already committed: the unresolved obligation is preserved.
+   */
+  releaseAttemptIfPhase(
+    attemptId: string,
+    allowedPhases: readonly TransactionAttemptPhase[],
+    evidence: ReleaseEvidence,
+    now: number,
+  ): Promise<ReleaseIfPhaseResult>;
   /** Terminal quarantine — evidence incomplete, contradictory or unattributable. */
   quarantineAttempt(attemptId: string, reason: string, now: number): Promise<StoredTransactionAttempt>;
   getById(attemptId: string): Promise<StoredTransactionAttempt | null>;
@@ -273,7 +377,28 @@ export interface AttemptDiagnostics {
   oldestUnresolvedAgeMs: number | null;
 }
 
-// ── Typed refusals ──────────────────────────────────────────────────────────
+/** MB-00C-R1 (C-01): the outcome of an exclusive broadcast-authorization claim. */
+export interface BroadcastClaimResult {
+  /** true ONLY for the single winning CAS transition — the only send authority. */
+  granted: boolean;
+  /** The persisted row after the claim attempt (null when the id is unknown). */
+  attempt: StoredTransactionAttempt | null;
+  refusalReason?:
+    | 'ATTEMPT_NOT_FOUND'
+    | 'ATTEMPT_TERMINAL'
+    | 'ATTEMPT_SIGNATURE_MISMATCH'
+    | 'BROADCAST_CLAIM_UNAVAILABLE';
+}
+
+/** MB-00C-R1 (C-01): the outcome of a CAS release. */
+export interface ReleaseIfPhaseResult {
+  released: boolean;
+  /** The persisted row after the release attempt (null when the id is unknown). */
+  attempt: StoredTransactionAttempt | null;
+  refusalReason?: 'ATTEMPT_NOT_FOUND' | 'ATTEMPT_TERMINAL' | 'RELEASE_PREDECESSOR_MISMATCH';
+}
+
+// ── Typed refusals ───────────────────────────────────────────────────────────────────────────────────
 
 /**
  * A typed contract refusal of the attempt ledger. Every refusal leaves the
@@ -296,7 +421,9 @@ export class TransactionAttemptRefusalError extends Error {
       | 'ATTEMPT_INVALID_TRANSITION'
       | 'ATTEMPT_RELEASE_PROOF_REQUIRED'
       | 'ATTEMPT_NUMBER_RACE'
-      | 'ATTEMPT_INPUT_INVALID',
+      | 'ATTEMPT_INPUT_INVALID'
+      | 'ATTEMPT_LIMIT_EXCEEDED'
+      | 'ATTEMPT_WALLET_IDENTITY_REQUIRED',
     message: string,
   ) {
     super(message);
@@ -325,10 +452,12 @@ export function validateAttemptTransition(
     phase?: TransactionAttemptPhase;
     messageHash?: string | null;
     signature?: string | null;
+    recentBlockhash?: string | null;
     executionId?: string | null;
     outcomeStatus?: AttemptOutcomeStatus | null;
     outcomeError?: string | null;
     releaseProof?: string | null;
+    releaseEvidence?: ReleaseEvidence | null;
     quarantineReason?: string | null;
     updatedAt: number;
     resolvedAt?: number | null;
@@ -342,7 +471,7 @@ export function validateAttemptTransition(
 
   // Set-once identity evidence — same value is an idempotent no-op, a
   // different value is a contradiction (two identities claiming one attempt).
-  for (const field of ['messageHash', 'signature', 'executionId'] as const) {
+  for (const field of ['messageHash', 'signature', 'executionId', 'recentBlockhash'] as const) {
     const incoming = next[field];
     if (incoming === undefined) continue;
     if (incoming === null) continue; // null never overwrites (keeps evidence)
@@ -351,7 +480,7 @@ export function validateAttemptTransition(
     } else if (current[field] !== incoming) {
       const reason = field === 'messageHash'
         ? 'ATTEMPT_MESSAGE_HASH_CONFLICT'
-        : field === 'signature'
+        : field === 'signature' || field === 'recentBlockhash'
           ? 'ATTEMPT_SIGNATURE_CONFLICT'
           : 'ATTEMPT_EXECUTION_CONFLICT';
       throw refusal(reason, `${reason}(${current.id}): ${field} already bound to a different value — two identities claim one attempt`);
@@ -396,13 +525,6 @@ export function validateAttemptTransition(
     if (next.phase === 'FAILED' && merged.outcomeStatus !== 'FAILED') {
       throw refusal('ATTEMPT_INVALID_TRANSITION', `ATTEMPT_INVALID_TRANSITION(${current.id}): FAILED requires outcomeStatus FAILED`);
     }
-    if (next.phase === 'RELEASED') {
-      const proof = next.releaseProof ?? merged.releaseProof;
-      if (!proof || proof.trim() === '') {
-        throw refusal('ATTEMPT_RELEASE_PROOF_REQUIRED', `ATTEMPT_RELEASE_PROOF_REQUIRED(${current.id}): a safe release requires the documented authoritative proof`);
-      }
-      merged.releaseProof = proof;
-    }
     if (next.phase === 'QUARANTINED') {
       const reason2 = next.quarantineReason ?? merged.quarantineReason;
       if (!reason2 || reason2.trim() === '') {
@@ -418,10 +540,49 @@ export function validateAttemptTransition(
     if (next.phase === 'BROADCAST_STARTED' && current.phase === 'PREPARED') {
       throw refusal('ATTEMPT_INVALID_TRANSITION', `ATTEMPT_INVALID_TRANSITION(${current.id}): BROADCAST_STARTED requires the build progression (MESSAGE_BUILT/SIGNED) — a broadcast implies a built message`);
     }
+    // MB-00C-R1 (C-04): a broadcast grant requires the durable LOCAL
+    // signature evidence (persisted at SIGNED) — broadcasting without the
+    // durable identity is the MB-00C gap re-opened.
+    if (next.phase === 'BROADCAST_STARTED' && merged.signature === null) {
+      throw refusal('ATTEMPT_INVALID_TRANSITION', `ATTEMPT_INVALID_TRANSITION(${current.id}): BROADCAST_STARTED requires the durable local signature evidence (MB-00C-R1 C-04)`);
+    }
+    if (next.phase === 'RELEASED') {
+      // MB-00C-R1 (C-03): the release authorization is STRUCTURED evidence —
+      // arbitrary non-empty text is no longer sufficient.
+      const evidence = next.releaseEvidence ?? null;
+      if (!evidence) {
+        throw refusal('ATTEMPT_RELEASE_PROOF_REQUIRED', `ATTEMPT_RELEASE_PROOF_REQUIRED(${current.id}): a safe release requires structured evidence (reason, evidenceSource, observedAtMs — MB-00C-R1 C-03)`);
+      }
+      const reasonText = typeof evidence.reason === 'string' ? evidence.reason.trim() : '';
+      const sourceText = typeof evidence.evidenceSource === 'string' ? evidence.evidenceSource.trim() : '';
+      const observedAt = evidence.observedAtMs;
+      if (!reasonText || !sourceText || !Number.isFinite(observedAt) || observedAt <= 0) {
+        throw refusal('ATTEMPT_RELEASE_PROOF_REQUIRED', `ATTEMPT_RELEASE_PROOF_REQUIRED(${current.id}): the structured release evidence requires a non-empty reason, a non-empty evidenceSource and a finite positive observedAtMs`);
+      }
+      // A release from a may-have-landed phase is legal ONLY with
+      // authoritative non-landing chain evidence — expiration alone is NEVER
+      // proof that a transaction did not previously land.
+      if (MAY_HAVE_LANDED_LIVE_PHASES.includes(current.phase)) {
+        const chain = evidence.chainEvidence ?? null;
+        const signatures = chain && Array.isArray(chain.signatures) ? chain.signatures : [];
+        if (!chain || !chain.method || chain.method.trim() === '' || signatures.length === 0) {
+          throw refusal('ATTEMPT_INVALID_TRANSITION', `ATTEMPT_INVALID_TRANSITION(${current.id}): releasing ${current.phase} requires authoritative non-landing chain evidence (the queried signatures) — expiration alone is never proof (MB-00C-R1 C-03)`);
+        }
+      }
+      merged.releaseReason = reasonText;
+      merged.releaseEvidenceSource = sourceText;
+      merged.releaseObservedAtMs = observedAt;
+      merged.releaseChainEvidence = evidence.chainEvidence ?? null;
+      merged.releaseProof = `${reasonText}|source=${sourceText}|observed=${observedAt}`;
+    }
     merged.phase = next.phase;
   }
 
   if (next.releaseProof !== undefined) merged.releaseProof = next.releaseProof;
+  if (next.releaseEvidence !== undefined) {
+    // Structured release evidence is applied only through the RELEASED
+    // branch above; a stray evidence payload outside a release is ignored.
+  }
   if (next.quarantineReason !== undefined) merged.quarantineReason = next.quarantineReason;
 
   merged.updatedAt = next.updatedAt;
@@ -433,6 +594,12 @@ export function validateAttemptTransition(
 
 /** Shared prepare-time policy: is a NEW attempt legal for this trade request? */
 export function validateNewAttemptAllowed(existing: StoredTransactionAttempt): void {
+  // MB-00C-R1 (C-05 item 7): retries are BOUNDED — beyond the cap every
+  // further attempt refuses, keeping retry storms from circumventing the
+  // exposure gates.
+  if (existing.attemptNumber >= MAX_ATTEMPTS_PER_REQUEST) {
+    throw refusal('ATTEMPT_LIMIT_EXCEEDED', `ATTEMPT_LIMIT_EXCEEDED(tradeRequest=${existing.tradeRequestId}): attempt #${existing.attemptNumber} exists — the bounded retry cap (${MAX_ATTEMPTS_PER_REQUEST} per trade request) is exhausted`);
+  }
   if (!isTerminalAttemptPhase(existing.phase)) {
     throw refusal('ATTEMPT_ALREADY_LIVE', `ATTEMPT_ALREADY_LIVE(tradeRequest=${existing.tradeRequestId}): attempt #${existing.attemptNumber} is ${existing.phase} — a second economically equivalent attempt can never be created while an earlier attempt may have landed (MB-00C)`);
   }
@@ -460,6 +627,12 @@ function assertValidPrepareInput(input: PrepareAttemptInput): void {
   if (bad) {
     throw refusal('ATTEMPT_INPUT_INVALID', 'ATTEMPT_INPUT_INVALID: prepareAttempt requires proposalId, tradeRequestId, providerName, tradingMode, idempotencyKey and a finite timestamp');
   }
+  // MB-00C-R1 (C-05 item 6): a LIVE broadcast attempt without its PUBLIC
+  // wallet identity is an unattributable obligation — refused at the ledger
+  // boundary (the identity is the recovery/attribution anchor).
+  if (input.tradingMode === 'live' && (!input.walletPubkey || input.walletPubkey.trim() === '')) {
+    throw refusal('ATTEMPT_WALLET_IDENTITY_REQUIRED', `ATTEMPT_WALLET_IDENTITY_REQUIRED(tradeRequest=${input.tradeRequestId}): a live-mode attempt requires the PUBLIC wallet identity`);
+  }
 }
 
 function deepCloneAttempt(a: StoredTransactionAttempt): StoredTransactionAttempt {
@@ -486,9 +659,12 @@ export function buildAttemptDiagnostics(
   };
 }
 
-// ── In-memory backend ───────────────────────────────────────────────────────
+// ── In-memory backend ─────────────────────────────────────────────────────────────────────────────────
 
 export class InMemoryTransactionAttemptStore implements TransactionAttemptStore {
+  /** MB-00C-R1 (C-05 item 10): the in-memory backend is NOT durable. */
+  readonly durable = false;
+
   private readonly byId = new Map<string, StoredTransactionAttempt>();
   private readonly order: string[] = [];
 
@@ -508,11 +684,16 @@ export class InMemoryTransactionAttemptStore implements TransactionAttemptStore 
       idempotencyKey: input.idempotencyKey,
       messageHash: null,
       signature: null,
+      recentBlockhash: null,
       phase: 'PREPARED',
       outcomeStatus: null,
       outcomeError: null,
       executionId: null,
       releaseProof: null,
+      releaseReason: null,
+      releaseEvidenceSource: null,
+      releaseObservedAtMs: null,
+      releaseChainEvidence: null,
       quarantineReason: null,
       createdAt: input.now,
       updatedAt: input.now,
@@ -563,10 +744,49 @@ export class InMemoryTransactionAttemptStore implements TransactionAttemptStore 
       phase,
       messageHash: payload?.messageHash,
       signature: payload?.signature,
+      recentBlockhash: payload?.recentBlockhash,
       updatedAt: now,
     });
     this.byId.set(attemptId, merged);
     return deepCloneAttempt(merged);
+  }
+
+  async claimBroadcast(
+    attemptId: string,
+    localSignature: string,
+    now: number,
+  ): Promise<BroadcastClaimResult> {
+    // MB-00C-R1 (C-01): EXCLUSIVE, ATOMIC compare-and-set. The in-memory
+    // backend's event loop makes this read→validate→write block atomic (no
+    // await between the read and the write): exactly ONE caller is granted,
+    // a duplicate transition never re-grants, and terminal / released /
+    // quarantined / stale / mismatched attempts refuse BEFORE any RPC.
+    const current = this.byId.get(attemptId);
+    if (!current) {
+      return { granted: false, attempt: null, refusalReason: 'ATTEMPT_NOT_FOUND' };
+    }
+    if (isTerminalAttemptPhase(current.phase)) {
+      return { granted: false, attempt: deepCloneAttempt(current), refusalReason: 'ATTEMPT_TERMINAL' };
+    }
+    if (current.phase !== 'SIGNED') {
+      return { granted: false, attempt: deepCloneAttempt(current), refusalReason: 'BROADCAST_CLAIM_UNAVAILABLE' };
+    }
+    if (current.signature === null || current.messageHash === null || current.recentBlockhash === null) {
+      // Incomplete durable signing evidence — the broadcast grant would
+      // re-open the MB-00C gap; refuse.
+      return { granted: false, attempt: deepCloneAttempt(current), refusalReason: 'BROADCAST_CLAIM_UNAVAILABLE' };
+    }
+    if (current.signature !== localSignature) {
+      // The claimant holds a DIFFERENT signed transaction — refuse before RPC.
+      return { granted: false, attempt: deepCloneAttempt(current), refusalReason: 'ATTEMPT_SIGNATURE_MISMATCH' };
+    }
+    const merged = validateAttemptTransition(current, { phase: 'BROADCAST_STARTED', updatedAt: now });
+    this.byId.set(attemptId, merged); // still synchronous — atomic with the read
+    logger.info(
+      { event: 'ATTEMPT_BROADCAST_CLAIMED', attemptId, tradeRequestId: current.tradeRequestId },
+      'Exclusive broadcast authorization granted to this worker (MB-00C-R1 C-01)',
+    );
+    return { granted: true, attempt: deepCloneAttempt(merged) };
   }
 
   async bindExecution(
@@ -643,20 +863,68 @@ export class InMemoryTransactionAttemptStore implements TransactionAttemptStore 
     return deepCloneAttempt(merged);
   }
 
-  async releaseAttempt(attemptId: string, releaseProof: string, now: number): Promise<StoredTransactionAttempt> {
+  async releaseAttempt(attemptId: string, evidence: ReleaseEvidence, now: number): Promise<StoredTransactionAttempt> {
     const current = this.byId.get(attemptId);
     if (!current) throw refusal('ATTEMPT_NOT_FOUND', `ATTEMPT_NOT_FOUND(${attemptId})`);
     const merged = validateAttemptTransition(current, {
       phase: 'RELEASED',
-      releaseProof,
+      releaseEvidence: evidence,
       updatedAt: now,
     });
     this.byId.set(attemptId, merged);
     logger.warn(
-      { event: 'ATTEMPT_RELEASED', attemptId, tradeRequestId: current.tradeRequestId, proof: releaseProof },
-      'Attempt safely released with documented proof (MB-00C) — provably never landed',
+      {
+        event: 'ATTEMPT_RELEASED',
+        attemptId,
+        tradeRequestId: current.tradeRequestId,
+        reason: merged.releaseReason,
+        evidenceSource: merged.releaseEvidenceSource,
+        observedAtMs: merged.releaseObservedAtMs,
+      },
+      'Attempt safely released with structured evidence (MB-00C-R1 C-03)',
     );
     return deepCloneAttempt(merged);
+  }
+
+  async releaseAttemptIfPhase(
+    attemptId: string,
+    allowedPhases: readonly TransactionAttemptPhase[],
+    evidence: ReleaseEvidence,
+    now: number,
+  ): Promise<ReleaseIfPhaseResult> {
+    // MB-00C-R1 (C-01): CAS release — the exact expected predecessor phase is
+    // re-verified synchronously with the write (atomic in-memory): a stale
+    // pre-broadcast snapshot can NEVER release an attempt whose broadcast
+    // authorization was committed in the meantime — the unresolved
+    // obligation is preserved.
+    const current = this.byId.get(attemptId);
+    if (!current) {
+      return { released: false, attempt: null, refusalReason: 'ATTEMPT_NOT_FOUND' };
+    }
+    if (isTerminalAttemptPhase(current.phase)) {
+      return { released: false, attempt: deepCloneAttempt(current), refusalReason: 'ATTEMPT_TERMINAL' };
+    }
+    if (!allowedPhases.includes(current.phase)) {
+      return { released: false, attempt: deepCloneAttempt(current), refusalReason: 'RELEASE_PREDECESSOR_MISMATCH' };
+    }
+    const merged = validateAttemptTransition(current, {
+      phase: 'RELEASED',
+      releaseEvidence: evidence,
+      updatedAt: now,
+    });
+    this.byId.set(attemptId, merged);
+    logger.warn(
+      {
+        event: 'ATTEMPT_RELEASED',
+        attemptId,
+        tradeRequestId: current.tradeRequestId,
+        reason: merged.releaseReason,
+        evidenceSource: merged.releaseEvidenceSource,
+        observedAtMs: merged.releaseObservedAtMs,
+      },
+      'Attempt safely released with structured evidence (MB-00C-R1 C-03, CAS predecessor verified)',
+    );
+    return { released: true, attempt: deepCloneAttempt(merged) };
   }
 
   async quarantineAttempt(attemptId: string, reason: string, now: number): Promise<StoredTransactionAttempt> {
@@ -706,10 +974,20 @@ export class InMemoryTransactionAttemptStore implements TransactionAttemptStore 
   }
 
   async listUnresolvedAttempts(limit: number): Promise<StoredTransactionAttempt[]> {
+    // MB-00C-R1 (C-05 item 8): the recovery scan covers exactly the live
+    // may-have-landed phases (QUARANTINED is terminal — frozen rows are
+    // never re-scanned — parity with the durable backend), and
+    // SIGNATURE-BEARING rows surface FIRST (oldest-first within each group)
+    // so an aged signature-less obligation can never starve resolvable ones.
     return this.order
       .map((id) => this.byId.get(id))
-      .filter((a): a is StoredTransactionAttempt => !!a && attemptMayHaveLanded(a.phase))
-      .sort((a, b) => a.createdAt - b.createdAt)
+      .filter((a): a is StoredTransactionAttempt => !!a && MAY_HAVE_LANDED_LIVE_PHASES.includes(a.phase))
+      .sort((a, b) => {
+        const sa = a.signature !== null ? 1 : 0;
+        const sb = b.signature !== null ? 1 : 0;
+        if (sa !== sb) return sb - sa; // signature-bearing first
+        return a.createdAt - b.createdAt;
+      })
       .slice(0, Math.max(0, limit))
       .map(deepCloneAttempt);
   }
@@ -740,7 +1018,7 @@ export class InMemoryTransactionAttemptStore implements TransactionAttemptStore 
   }
 }
 
-// ── Postgres backend ────────────────────────────────────────────────────────
+// ── Postgres backend ──────────────────────────────────────────────────────────────────────────────────
 
 /** Test-only fault injection points (MB-00B faultAt pattern). */
 export type AttemptStoreFaultStage = 'before-write' | 'after-write' | 'commit';
@@ -764,11 +1042,16 @@ interface AttemptRow {
   idempotency_key: string;
   message_hash: string | null;
   signature: string | null;
+  recent_blockhash: string | null;
   phase: TransactionAttemptPhase;
   outcome_status: AttemptOutcomeStatus | null;
   outcome_error: string | null;
   execution_id: string | null;
   release_proof: string | null;
+  release_reason: string | null;
+  release_evidence_source: string | null;
+  release_observed_at: Date | null;
+  release_chain_evidence: ReleaseChainEvidence | null;
   quarantine_reason: string | null;
   created_at: Date;
   updated_at: Date;
@@ -787,11 +1070,16 @@ function rowToAttempt(r: AttemptRow): StoredTransactionAttempt {
     idempotencyKey: r.idempotency_key,
     messageHash: r.message_hash,
     signature: r.signature,
+    recentBlockhash: r.recent_blockhash,
     phase: r.phase,
     outcomeStatus: r.outcome_status,
     outcomeError: r.outcome_error,
     executionId: r.execution_id,
     releaseProof: r.release_proof,
+    releaseReason: r.release_reason,
+    releaseEvidenceSource: r.release_evidence_source,
+    releaseObservedAtMs: r.release_observed_at ? r.release_observed_at.getTime() : null,
+    releaseChainEvidence: r.release_chain_evidence,
     quarantineReason: r.quarantine_reason,
     createdAt: r.created_at.getTime(),
     updatedAt: r.updated_at.getTime(),
@@ -800,10 +1088,14 @@ function rowToAttempt(r: AttemptRow): StoredTransactionAttempt {
 }
 
 const ATTEMPT_COLUMNS = `id, proposal_id, trade_request_id, attempt_number, provider_name, trading_mode,
-  wallet_pubkey, idempotency_key, message_hash, signature, phase, outcome_status, outcome_error,
-  execution_id, release_proof, quarantine_reason, created_at, updated_at, resolved_at`;
+  wallet_pubkey, idempotency_key, message_hash, signature, recent_blockhash, phase, outcome_status, outcome_error,
+  execution_id, release_proof, release_reason, release_evidence_source, release_observed_at, release_chain_evidence,
+  quarantine_reason, created_at, updated_at, resolved_at`;
 
 export class PostgresTransactionAttemptStore implements TransactionAttemptStore {
+  /** MB-00C-R1 (C-05 item 10): the Postgres backend IS durable. */
+  readonly durable = true;
+
   constructor(
     private readonly pool: Pool,
     private readonly options: PostgresAttemptStoreOptions = {},
@@ -905,16 +1197,17 @@ export class PostgresTransactionAttemptStore implements TransactionAttemptStore 
         phase,
         messageHash: payload?.messageHash,
         signature: payload?.signature,
+        recentBlockhash: payload?.recentBlockhash,
         updatedAt: now,
       });
       const updated = await client.query<AttemptRow>(
         `UPDATE transaction_attempts SET
-           phase = $2, message_hash = $3, signature = $4, updated_at = to_timestamp($5/1000.0),
+           phase = $2, message_hash = $3, signature = $4, recent_blockhash = $5, updated_at = to_timestamp($6/1000.0),
            resolved_at = CASE WHEN $2 IN ('CONFIRMED','FAILED','RELEASED','QUARANTINED')
-                              THEN COALESCE(resolved_at, to_timestamp($5/1000.0)) ELSE resolved_at END
+                              THEN COALESCE(resolved_at, to_timestamp($6/1000.0)) ELSE resolved_at END
          WHERE id = $1
          RETURNING ${ATTEMPT_COLUMNS}`,
-        [attemptId, merged.phase, merged.messageHash, merged.signature, now],
+        [attemptId, merged.phase, merged.messageHash, merged.signature, merged.recentBlockhash, now],
       );
       if (updated.rowCount !== 1) {
         throw new Error(`ATTEMPT_CONVERGENCE_NOT_PERSISTED(${attemptId}): the progression update wrote zero rows`);
@@ -1054,7 +1347,69 @@ export class PostgresTransactionAttemptStore implements TransactionAttemptStore 
     }
   }
 
-  async releaseAttempt(attemptId: string, releaseProof: string, now: number): Promise<StoredTransactionAttempt> {
+  async claimBroadcast(
+    attemptId: string,
+    localSignature: string,
+    now: number,
+  ): Promise<BroadcastClaimResult> {
+    // MB-00C-R1 (C-01): EXCLUSIVE, ATOMIC compare-and-set under PostgreSQL —
+    // ONE statement, bound to the exact immutable attempt id AND the exact
+    // expected predecessor state (phase SIGNED carrying the SAME local
+    // signature plus the complete signing evidence). Only the worker whose
+    // UPDATE matches the row is granted; every loser and every duplicate
+    // transition refuses BEFORE any RPC.
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      this.fault('before-write');
+      // THE atomic compare-and-set — one statement, bound to the exact
+      // immutable attempt id and the exact expected predecessor state.
+      const claimed = await client.query<AttemptRow>(
+        `UPDATE transaction_attempts SET
+           phase = 'BROADCAST_STARTED', updated_at = to_timestamp($3/1000.0)
+         WHERE id = $1
+           AND phase = 'SIGNED'
+           AND signature = $2
+           AND message_hash IS NOT NULL
+           AND recent_blockhash IS NOT NULL
+         RETURNING ${ATTEMPT_COLUMNS}`,
+        [attemptId, localSignature, now],
+      );
+      this.fault('after-write');
+      this.fault('commit');
+      await client.query('COMMIT');
+      if (claimed.rows.length === 1) {
+        logger.info(
+          {
+            event: 'ATTEMPT_BROADCAST_CLAIMED',
+            attemptId,
+            tradeRequestId: claimed.rows[0].trade_request_id,
+          },
+          'Exclusive broadcast authorization granted to this worker (MB-00C-R1 C-01, atomic CAS)',
+        );
+        return { granted: true, attempt: rowToAttempt(claimed.rows[0]) };
+      }
+      // The CAS did not match: classify the refusal from the persisted row.
+      const current = await this.getById(attemptId);
+      if (!current) {
+        return { granted: false, attempt: null, refusalReason: 'ATTEMPT_NOT_FOUND' };
+      }
+      if (isTerminalAttemptPhase(current.phase)) {
+        return { granted: false, attempt: current, refusalReason: 'ATTEMPT_TERMINAL' };
+      }
+      if (current.signature !== null && current.signature !== localSignature) {
+        return { granted: false, attempt: current, refusalReason: 'ATTEMPT_SIGNATURE_MISMATCH' };
+      }
+      return { granted: false, attempt: current, refusalReason: 'BROADCAST_CLAIM_UNAVAILABLE' };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw translatePgError(err);
+    } finally {
+      client.release();
+    }
+  }
+
+  async releaseAttempt(attemptId: string, evidence: ReleaseEvidence, now: number): Promise<StoredTransactionAttempt> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -1062,16 +1417,18 @@ export class PostgresTransactionAttemptStore implements TransactionAttemptStore 
       const current = await this.lockById(client, attemptId);
       const merged = validateAttemptTransition(current, {
         phase: 'RELEASED',
-        releaseProof,
+        releaseEvidence: evidence,
         updatedAt: now,
       });
       const updated = await client.query<AttemptRow>(
         `UPDATE transaction_attempts SET
-           phase = 'RELEASED', release_proof = $2, updated_at = to_timestamp($3/1000.0),
-           resolved_at = COALESCE(resolved_at, to_timestamp($3/1000.0))
+           phase = 'RELEASED', release_proof = $2, release_reason = $3, release_evidence_source = $4,
+           release_observed_at = to_timestamp($5/1000.0), release_chain_evidence = $6,
+           updated_at = to_timestamp($7/1000.0),
+           resolved_at = COALESCE(resolved_at, to_timestamp($7/1000.0))
          WHERE id = $1
          RETURNING ${ATTEMPT_COLUMNS}`,
-        [attemptId, merged.releaseProof, now],
+        [attemptId, merged.releaseProof, merged.releaseReason, merged.releaseEvidenceSource, merged.releaseObservedAtMs, merged.releaseChainEvidence === null ? null : JSON.stringify(merged.releaseChainEvidence), now],
       );
       if (updated.rowCount !== 1) {
         throw new Error(`ATTEMPT_CONVERGENCE_NOT_PERSISTED(${attemptId}): the release update wrote zero rows`);
@@ -1080,10 +1437,81 @@ export class PostgresTransactionAttemptStore implements TransactionAttemptStore 
       this.fault('commit');
       await client.query('COMMIT');
       logger.warn(
-        { event: 'ATTEMPT_RELEASED', attemptId, tradeRequestId: current.tradeRequestId, proof: releaseProof },
-        'Attempt safely released with documented proof (MB-00C) — provably never landed',
+        {
+          event: 'ATTEMPT_RELEASED',
+          attemptId,
+          tradeRequestId: current.tradeRequestId,
+          reason: merged.releaseReason,
+          evidenceSource: merged.releaseEvidenceSource,
+          observedAtMs: merged.releaseObservedAtMs,
+        },
+        'Attempt safely released with structured evidence (MB-00C-R1 C-03)',
       );
       return rowToAttempt(updated.rows[0]);
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw translatePgError(err);
+    } finally {
+      client.release();
+    }
+  }
+
+  async releaseAttemptIfPhase(
+    attemptId: string,
+    allowedPhases: readonly TransactionAttemptPhase[],
+    evidence: ReleaseEvidence,
+    now: number,
+  ): Promise<ReleaseIfPhaseResult> {
+    // MB-00C-R1 (C-01): CAS release under the row lock — the persisted phase
+    // is re-verified AGAINST THE LOCKED ROW (never the caller's snapshot), so
+    // a stale pre-broadcast snapshot can never release an attempt whose
+    // broadcast authorization was committed in the meantime: the unresolved
+    // obligation is preserved.
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const current = await this.lockById(client, attemptId);
+      if (isTerminalAttemptPhase(current.phase)) {
+        await client.query('COMMIT');
+        return { released: false, attempt: current, refusalReason: 'ATTEMPT_TERMINAL' };
+      }
+      if (!allowedPhases.includes(current.phase)) {
+        await client.query('COMMIT');
+        return { released: false, attempt: current, refusalReason: 'RELEASE_PREDECESSOR_MISMATCH' };
+      }
+      const merged = validateAttemptTransition(current, {
+        phase: 'RELEASED',
+        releaseEvidence: evidence,
+        updatedAt: now,
+      });
+      const updated = await client.query<AttemptRow>(
+        `UPDATE transaction_attempts SET
+           phase = 'RELEASED', release_proof = $2, release_reason = $3, release_evidence_source = $4,
+           release_observed_at = to_timestamp($5/1000.0), release_chain_evidence = $6,
+           updated_at = to_timestamp($7/1000.0),
+           resolved_at = COALESCE(resolved_at, to_timestamp($7/1000.0))
+         WHERE id = $1
+         RETURNING ${ATTEMPT_COLUMNS}`,
+        [attemptId, merged.releaseProof, merged.releaseReason, merged.releaseEvidenceSource, merged.releaseObservedAtMs, merged.releaseChainEvidence === null ? null : JSON.stringify(merged.releaseChainEvidence), now],
+      );
+      if (updated.rowCount !== 1) {
+        throw new Error(`ATTEMPT_CONVERGENCE_NOT_PERSISTED(${attemptId}): the CAS release update wrote zero rows`);
+      }
+      this.fault('after-write');
+      this.fault('commit');
+      await client.query('COMMIT');
+      logger.warn(
+        {
+          event: 'ATTEMPT_RELEASED',
+          attemptId,
+          tradeRequestId: current.tradeRequestId,
+          reason: merged.releaseReason,
+          evidenceSource: merged.releaseEvidenceSource,
+          observedAtMs: merged.releaseObservedAtMs,
+        },
+        'Attempt safely released with structured evidence (MB-00C-R1 C-03, CAS predecessor verified)',
+      );
+      return { released: true, attempt: rowToAttempt(updated.rows[0]) };
     } catch (err) {
       await client.query('ROLLBACK').catch(() => undefined);
       throw translatePgError(err);
@@ -1171,10 +1599,13 @@ export class PostgresTransactionAttemptStore implements TransactionAttemptStore 
   }
 
   async listUnresolvedAttempts(limit: number): Promise<StoredTransactionAttempt[]> {
+    // MB-00C-R1 (C-05 item 8): live may-have-landed phases only (QUARANTINED
+    // is terminal and never re-scanned), SIGNATURE-BEARING rows FIRST so an
+    // aged signature-less obligation cannot starve resolvable ones.
     const r = await this.pool.query<AttemptRow>(
       `SELECT ${ATTEMPT_COLUMNS} FROM transaction_attempts
         WHERE phase IN ('BROADCAST_STARTED','SIGNATURE_RETURNED','AMBIGUOUS')
-        ORDER BY created_at ASC LIMIT $1`,
+        ORDER BY (signature IS NOT NULL) DESC, created_at ASC LIMIT $1`,
       [Math.max(0, limit)],
     );
     return r.rows.map(rowToAttempt);
