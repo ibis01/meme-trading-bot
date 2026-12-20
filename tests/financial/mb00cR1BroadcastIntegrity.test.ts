@@ -209,7 +209,7 @@ describe('MB-00C-R1 C-02 — the RPC send outcome contract', () => {
   it.each([408, 429, 500, 502, 503, 504])(
     'classifies HTTP %i as AMBIGUOUS — a gateway failure is never authoritative evidence of rejection',
     async (status) => {
-      const rpc = rpcWith(jest.fn(async () => new Response('gateway', { status })));
+      const rpc = rpcWith(jest.fn(async () => new Response('gateway', { status }))); 
       const out = await rpc.sendTransactionOutcome('txb64', {});
       expect(out.kind).toBe('AMBIGUOUS');
       if (out.kind === 'AMBIGUOUS') expect(out.evidence?.httpStatus).toBe(status);
@@ -223,13 +223,13 @@ describe('MB-00C-R1 C-02 — the RPC send outcome contract', () => {
   });
 
   it('classifies a malformed response body as AMBIGUOUS', async () => {
-    const rpc = rpcWith(jest.fn(async () => new Response('<html>oops</html>', { status: 200 })));
+    const rpc = rpcWith(jest.fn(async () => new Response('<html>oops</html>', { status: 200 }))); 
     const out = await rpc.sendTransactionOutcome('txb64', {});
     expect(out.kind).toBe('AMBIGUOUS');
   });
 
   it('classifies an uncertain provider error (unknown code) as AMBIGUOUS', async () => {
-    const rpc = rpcWith(jest.fn(async () => okJson({ error: { code: -32603, message: 'internal error' } }))););
+    const rpc = rpcWith(jest.fn(async () => okJson({ error: { code: -32603, message: 'internal error' } }))); 
     const out = await rpc.sendTransactionOutcome('txb64', {});
     expect(out.kind).toBe('AMBIGUOUS');
   });
@@ -247,15 +247,15 @@ describe('MB-00C-R1 C-02 — the RPC send outcome contract', () => {
   });
 
   it('returns ACCEPTED only for a real signature string; a missing/non-string result is AMBIGUOUS', async () => {
-    const accepted = await rpcWith(jest.fn(async () => okJson({ result: LOCAL_SIG }))).sendTransactionOutcome('txb64', {});
+    const accepted = await rpcWith(jest.fn(async () => okJson({ result: LOCAL_SIG }))).sendTransactionOutcome('txb64', {}); 
     expect(accepted.kind).toBe('ACCEPTED');
     if (accepted.kind === 'ACCEPTED') expect(accepted.signature).toBe(LOCAL_SIG);
-    const missing = await rpcWith(jest.fn(async () => okJson({ result: 42 }))).sendTransactionOutcome('txb64', {});
+    const missing = await rpcWith(jest.fn(async () => okJson({ result: 42 }))).sendTransactionOutcome('txb64', {}); 
     expect(missing.kind).toBe('AMBIGUOUS');
   });
 
   it('an error AFTER simulated upstream acceptance (504 while the tx landed) is AMBIGUOUS — never a fabricated FAILED', async () => {
-    const rpc = rpcWith(jest.fn(async () => new Response('gateway timeout', { status: 504 }))););
+    const rpc = rpcWith(jest.fn(async () => new Response('gateway timeout', { status: 504 }))); 
     const out: RpcSendOutcome = await rpc.sendTransactionOutcome('txb64', {});
     expect(out.kind).toBe('AMBIGUOUS');
   });
