@@ -51,7 +51,6 @@ import {
   TransactionAttemptStore,
   ReleaseEvidence,
   ReleaseIfPhaseResult,
-  PRE_BROADCAST_PHASES,
 } from '../state/txAttempts';
 import { Reconciler, ReconciliationResult } from './reconciliation';
 import { logger } from '../utils/logger';
@@ -150,7 +149,7 @@ export async function recoverBroadcastAttempts(
   // MB-00C-R1 (C-01): the release is a CAS on the exact predecessor phase —
   // a stale pre-broadcast snapshot can never release an attempt whose
   // broadcast authorization was committed after the scan.
-  const preBroadcast = await deps.attempts.listReleasablePreBroadcastAttempts(limit);
+  const preBroadcast = await scanPastActive((n, excluded) => deps.attempts.listReleasablePreBroadcastAttempts(n, excluded), isActive, limit, result);
   for (const attempt of preBroadcast) {
     result.attemptsScanned += 1;
     if (await isActive(attempt)) {
@@ -166,8 +165,9 @@ export async function recoverBroadcastAttempts(
       );
       continue;
     }
-    if (attempt.signature !== null) {
-      // A pre-broadcast phase with a signature is a contract violation —
+    if (attempt.signature !== null && !(attempt.phase === 'SIGNED' && attempt.messageHash && attempt.recentBlockhash)) {
+      // SIGNED with complete durable signing evidence is valid. A signature
+      // on an earlier phase or incomplete signed evidence is a contradiction —
       // never released; quarantined for manual investigation.
       await quarantineSafely(deps, attempt, 'PRE_BROADCAST_SIGNATURE_CONTRACT_VIOLATION', result, now);
       continue;
@@ -188,7 +188,7 @@ export async function recoverBroadcastAttempts(
   // MB-00C-R1 (C-05 item 4): actively executing attempts are skipped (never
   // raced); the scan already surfaces signature-bearing rows first (C-05
   // item 8) so aged signature-less obligations cannot starve resolvable ones.
-  const unresolved = await deps.attempts.listUnresolvedAttempts(limit);
+  const unresolved = await scanPastActive((n, excluded) => deps.attempts.listUnresolvedAttempts(n, excluded), isActive, limit, result);
   for (const attempt of unresolved) {
     result.attemptsScanned += 1;
     if (await isActive(attempt)) {
@@ -210,6 +210,31 @@ export async function recoverBroadcastAttempts(
   return result;
 }
 
+/** Bounded lookahead: active rows do not consume the requested work slots.
+ * Recheck before acting; the claim/release CAS is still the authority. */
+async function scanPastActive(
+  list: (limit: number, excluded: readonly string[]) => Promise<StoredTransactionAttempt[]>,
+  active: (attempt: StoredTransactionAttempt) => Promise<boolean>,
+  limit: number,
+  result: AttemptRecoveryCounters,
+): Promise<StoredTransactionAttempt[]> {
+  const selected: StoredTransactionAttempt[] = [];
+  const excluded: string[] = [];
+  const budget = Math.max(256, limit * 4);
+  while (selected.length < limit && excluded.length < budget) {
+    const rows = await list(Math.min(limit - selected.length, budget - excluded.length), excluded);
+    if (!rows.length) break;
+    for (const row of rows) {
+      excluded.push(row.id);
+      if (await active(row)) {
+        result.attemptsScanned += 1;
+        result.attemptsSkippedActive += 1;
+      } else selected.push(row);
+    }
+  }
+  return selected;
+}
+
 /**
  * MB-00C-R1 (C-01): the CAS pre-broadcast release. Returns 'released' when
  * the attempt was released, 'preserved' when the persisted phase had already
@@ -225,7 +250,7 @@ async function releaseIfPhaseSafely(
 ): Promise<'released' | 'preserved' | 'error'> {
   let outcome: ReleaseIfPhaseResult;
   try {
-    outcome = await deps.attempts.releaseAttemptIfPhase(attempt.id, PRE_BROADCAST_PHASES, evidence, now);
+    outcome = await deps.attempts.releaseAttemptIfPhase(attempt.id, [attempt.phase], evidence, now);
   } catch (err) {
     handleTransitionError(deps, attempt, err, result);
     return 'error';
@@ -302,6 +327,34 @@ async function resolveMayHaveLandedAttempt(
       return;
     }
 
+    // R2: an old ambiguous send can have one already-bound UNKNOWN row
+    // whose signature was left NULL. Preserve its immutable ID; never create
+    // a competing execution to work around the binding.
+    if (attempt.executionId !== null) {
+      let bound = await deps.executions.getById(attempt.executionId);
+      if (!bound || bound.tradeRequestId !== attempt.tradeRequestId || bound.proposalId !== attempt.proposalId) {
+        await quarantineSafely(deps, attempt, 'BOUND_EXECUTION_IDENTITY_CONFLICT', result, now);
+        return;
+      }
+      if (bound.txSignature === null) {
+        const repaired = await deps.executions.recoverBoundSignature({
+          attemptId: attempt.id, executionId: bound.id, proposalId: attempt.proposalId,
+          tradeRequestId: attempt.tradeRequestId, signature: attempt.signature,
+        });
+        if (!repaired) {
+          await quarantineSafely(deps, attempt, 'BOUND_SIGNATURE_RECOVERY_REFUSED', result, now);
+          return;
+        }
+        bound = await deps.executions.getById(attempt.executionId);
+      }
+      if (!bound || bound.txSignature !== attempt.signature) {
+        await quarantineSafely(deps, attempt, 'BOUND_SIGNATURE_CONFLICT', result, now);
+        return;
+      }
+      await convergeAttemptToExecution(deps, attempt, bound, result, now);
+      return;
+    }
+
     const existing = await deps.executions.getBySignature(attempt.signature);
     if (existing) {
       await convergeAttemptToExecution(deps, attempt, existing, result, now);
@@ -341,8 +394,7 @@ async function resolveMayHaveLandedAttempt(
       });
       // The identity chain stays closed: the created row is bound to the
       // attempt (set-once) so the canonical passes converge via the binding.
-      await bindAttemptOutcome(deps, attempt, exec.id, 'UNKNOWN', r.error ?? 'ATTEMPT_RECOVERY_UNRESOLVED', result, now);
-      result.attemptsStillUnknown += 1;
+      await convergeAttemptToExecution(deps, attempt, exec, result, now);
       return;
     }
 
@@ -355,8 +407,8 @@ async function resolveMayHaveLandedAttempt(
       });
       // MB-00B-R2 (B-14) parity: the verified fee of a landed-but-FAILED tx
       // is recorded immutably, BOUND to the genuine FAILED execution identity.
-      await recordRecoveredFailedFee(deps, attempt, exec, r, now);
-      await bindAttemptOutcome(deps, attempt, exec.id, 'FAILED', r.error ?? 'ONCHAIN_FAILED', result, now);
+      if (exec.status === 'FAILED') await recordRecoveredFailedFee(deps, attempt, exec, r, now);
+      await convergeAttemptToExecution(deps, attempt, exec, result, now);
       return;
     }
 
@@ -392,8 +444,7 @@ async function resolveMayHaveLandedAttempt(
         result,
         now,
       });
-      await bindAttemptOutcome(deps, attempt, exec.id, 'UNKNOWN', 'FILL_AMOUNTS_UNAVAILABLE', result, now);
-      result.attemptsStillUnknown += 1;
+      await convergeAttemptToExecution(deps, attempt, exec, result, now);
       return;
     }
 
@@ -402,7 +453,7 @@ async function resolveMayHaveLandedAttempt(
       result,
       now,
     });
-    await bindAttemptOutcome(deps, attempt, exec.id, 'CONFIRMED', undefined, result, now);
+    await convergeAttemptToExecution(deps, attempt, exec, result, now);
   } catch (err) {
     handleTransitionError(deps, attempt, err, result);
   }
@@ -508,7 +559,11 @@ async function createExecutionFromAttempt(
       `ATTEMPT_RECOVERY_EXECUTION_NOT_PERSISTED(attempt=${attempt.id}): the execution row for the recovered signature is missing after save`,
     );
   }
-  spec.result.attemptsExecutionsCreated += 1;
+  if (persisted.proposalId !== attempt.proposalId || persisted.tradeRequestId !== attempt.tradeRequestId) {
+    await quarantineSafely(deps, attempt, 'SIGNATURE_IDENTITY_CONFLICT', spec.result, spec.now);
+    throw new Error('ATTEMPT_RECOVERY_EXECUTION_IDENTITY_CONFLICT');
+  }
+  if (persisted.id === candidate.id) spec.result.attemptsExecutionsCreated += 1;
   logger.warn(
     {
       event: 'ATTEMPT_RECOVERY_EXECUTION_CREATED',

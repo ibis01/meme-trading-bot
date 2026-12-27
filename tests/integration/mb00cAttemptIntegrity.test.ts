@@ -23,7 +23,7 @@ import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { PostgresTransactionAttemptStore, TransactionAttemptRefusalError } from '../../src/state/txAttempts';
-import { PostgresExecutionStore, StoredExecution } from '../../src/state/executions';
+import { PostgresExecutionStore, PostgresFailedTxExpenseStore, StoredExecution } from '../../src/state/executions';
 import { PostgresProposalStore, StoredProposal } from '../../src/state/proposals';
 import { PostgresPositionLedger } from '../../src/state/positions/postgresLedger';
 import { PostgresPnlStore } from '../../src/state/dailyPnl';
@@ -171,6 +171,22 @@ describeIf('MB-00C attempt identity (real PostgreSQL) — fresh 001→025', () =
     expect(names).toContain('transaction_attempts_signature_unique');
     expect(names).toContain('transaction_attempts_pkey');
     expect(names).toContain('transaction_attempts_request_number_unique');
+  });
+
+  it('R2 direct SQL and app refuse signed live outcomes without broadcast and unverified post-broadcast release', async () => {
+    const attempts = new PostgresTransactionAttemptStore(pool);
+    const req = 'r2-sql-' + randomUUID();
+    const a = await attempts.prepareAttempt({ proposalId: randomUUID(), tradeRequestId: req,
+      providerName:'live', tradingMode:'live', walletPubkey:'fixture-wallet', idempotencyKey:req, now:Date.now() });
+    await attempts.recordProgression(a.id, 'MESSAGE_BUILT', { messageHash:'ab'.repeat(32) }, Date.now());
+    await attempts.recordProgression(a.id, 'SIGNED', { signature:req, recentBlockhash:'fixture-hash' }, Date.now());
+    await expect(attempts.bindExecution(a.id,{ executionId:randomUUID(), signature:req, outcomeStatus:'FAILED' },Date.now())).rejects.toThrow(TransactionAttemptRefusalError);
+    await expect(pool.query("UPDATE transaction_attempts SET phase='FAILED', outcome_status='FAILED' WHERE id=$1",[a.id])).rejects.toMatchObject({code:'P0001'});
+    expect((await attempts.getById(a.id))?.phase).toBe('SIGNED');
+    expect((await attempts.claimBroadcast(a.id,req,Date.now())).granted).toBe(true);
+    await expect(pool.query(`UPDATE transaction_attempts SET phase='RELEASED', release_proof='claimed',release_reason='claimed',
+      release_evidence_source='unverified',release_observed_at=NOW(),release_chain_evidence=$2 WHERE id=$1`,[a.id,JSON.stringify({method:'invented',signatures:[req]})])).rejects.toMatchObject({code:'P0001'});
+    expect((await attempts.getById(a.id))?.phase).toBe('BROADCAST_STARTED');
   });
 
   describe('the direct-SQL attack matrix', () => {
@@ -506,6 +522,58 @@ describeIf('MB-00C attempt identity (real PostgreSQL) — fresh 001→025', () =
       void pnl;
     });
 
+    it('R2 binds the durable local signature to the already-bound execution ID, rejecting SQL grafts', async () => {
+      const attempts = new PostgresTransactionAttemptStore(pool);
+      const executions = new PostgresExecutionStore(pool);
+      const proposals = new PostgresProposalStore(pool);
+      const req='r2-bound-' + randomUUID();
+      const proposal=mkProposal(randomUUID(),req);
+      await proposals.save(proposal);
+      const a=await attempts.prepareAttempt({proposalId:proposal.id,tradeRequestId:req,providerName:'fixture',tradingMode:'paper',idempotencyKey:req,now:Date.now()});
+      await attempts.recordProgression(a.id,'MESSAGE_BUILT',{messageHash:'ab'.repeat(32)},Date.now());
+      await attempts.recordProgression(a.id,'SIGNED',{signature:req,recentBlockhash:'fixture-hash'},Date.now());
+      expect((await attempts.claimBroadcast(a.id,req,Date.now())).granted).toBe(true);
+      const original: StoredExecution={id:randomUUID(),proposalId:proposal.id,tradeRequestId:req,txSignature:null,status:'UNKNOWN',executedAt:Date.now()};
+      await executions.save(original);
+      await attempts.bindExecution(a.id,{executionId:original.id,signature:null,outcomeStatus:'UNKNOWN'},Date.now());
+      await expect(pool.query('UPDATE executions SET tx_signature=$2 WHERE id=$1',[original.id,'r2-wrong'])).rejects.toMatchObject({code:'23514'});
+      expect((await executions.getById(original.id))?.txSignature).toBeNull();
+      const runner=new ReconciliationRunner(executions,proposals,stubReconciler(CONFIRMED_EXACT),
+        new PostgresFillBookkeeper(pool),{bookingAuthorized:true,attempts});
+      const result=await runner.runOnce(50);
+      expect(result.attemptsExecutionsCreated).toBe(0);
+      expect((await executions.getBySignature(req))?.id).toBe(original.id);
+      expect((await executions.getById(original.id))?.bookingState).toBe('BOOKED');
+      expect((await attempts.getById(a.id))?.phase).toBe('CONFIRMED');
+      expect((await attempts.getById(a.id))?.executionId).toBe(original.id);
+    });
+
+    it('R2 PostgreSQL bounded fee cursor reaches newer obligations and reports failed writes accurately', async () => {
+      const executions=new PostgresExecutionStore(pool);
+      const proposals=new PostgresProposalStore(pool);
+      const expenses=new PostgresFailedTxExpenseStore(pool);
+      const older='r2-pg-old-'+randomUUID();
+      const newer='r2-pg-new-'+randomUUID();
+      const now=Date.now();
+      for (const [i,sig] of [older,newer].entries()) {
+        const p=mkProposal(randomUUID(),sig);
+        await proposals.save(p);
+        await executions.save({id:randomUUID(),proposalId:p.id,tradeRequestId:sig,txSignature:sig,status:'FAILED',executedAt:now+i});
+      }
+      const runner=new ReconciliationRunner(executions,proposals,stubReconciler({status:'FAILED',failedFeeLamports:'5000'}),
+        new PostgresFillBookkeeper(pool),{failedTxExpenses:expenses});
+      expect((await runner.runOnce(1)).failedExpenseRecorded).toBe(1);
+      expect(await expenses.hasFailedTxExpense(older)).toBe(true);
+      const spy=jest.spyOn(expenses,'recordFailedTxExpense').mockRejectedValueOnce(new Error('fixture failure'));
+      const second=await runner.runOnce(1);
+      expect(second.failedExpenseRecorded).toBe(0);
+      expect(second.failedExpenseUnresolved).toBe(1);
+      spy.mockRestore();
+      await runner.runOnce(1);
+      await runner.runOnce(1);
+      expect(await expenses.hasFailedTxExpense(newer)).toBe(true);
+    });
+
     it('the durable unresolved count feeds the fail-closed risk gate', async () => {
       const attempts = new PostgresTransactionAttemptStore(pool);
       await attempts.prepareAttempt({
@@ -530,7 +598,7 @@ describeIf('MB-00C attempt identity (real PostgreSQL) — fresh 001→025', () =
       await expect(attempts.releaseAttempt(a!.id, 'BLOCKHASH_EXPIRED_MULTI_QUERY_PROOF:manual-v1' as unknown as Parameters<PostgresTransactionAttemptStore['releaseAttempt']>[1], Date.now()))
         .rejects.toThrow(TransactionAttemptRefusalError);
       expect(await attempts.countUnresolvedAttempts()).toBe(1);
-      await attempts.releaseAttempt(a!.id, {
+      await expect(attempts.releaseAttempt(a!.id, {
         reason: 'AUTHORITATIVE_NON_LANDING',
         evidenceSource: 'RPC_MULTI_QUERY',
         observedAtMs: Date.now(),
@@ -538,11 +606,11 @@ describeIf('MB-00C attempt identity (real PostgreSQL) — fresh 001→025', () =
           method: 'getTransaction+getSignatureStatuses+getSignaturesForAddress',
           signatures: ['sig-gate-count'],
         },
-      }, Date.now());
-      expect(await attempts.countUnresolvedAttempts()).toBe(0);
-      const released = await attempts.getById(a!.id);
-      expect(released?.releaseReason).toBe('AUTHORITATIVE_NON_LANDING');
-      expect(released?.releaseChainEvidence?.signatures).toEqual(['sig-gate-count']);
+      }, Date.now())).rejects.toThrow(TransactionAttemptRefusalError);
+      expect(await attempts.countUnresolvedAttempts()).toBe(1);
+      const retained = await attempts.getById(a!.id);
+      expect(retained?.phase).toBe('BROADCAST_STARTED');
+      expect(retained?.releaseChainEvidence).toBeNull();
     });
   });
 });

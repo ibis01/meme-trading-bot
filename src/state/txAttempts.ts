@@ -508,6 +508,11 @@ export function validateAttemptTransition(
     merged.outcomeError = next.outcomeError;
   }
 
+  if (current.tradingMode === 'live' && PRE_BROADCAST_PHASES.includes(current.phase) &&
+      next.outcomeStatus != null && !(next.phase === 'FAILED' && next.outcomeStatus === 'FAILED' && merged.signature === null)) {
+    throw refusal('ATTEMPT_OUTCOME_REQUIRES_BROADCAST', `ATTEMPT_OUTCOME_REQUIRES_BROADCAST(${current.id}): live outcome requires prior broadcast authority`);
+  }
+
   // Phase: monotonic forward (equal = idempotent), terminal only from
   // non-terminal, with per-terminal semantic requirements.
   if (next.phase !== undefined && next.phase !== current.phase) {
@@ -547,6 +552,10 @@ export function validateAttemptTransition(
     if (next.phase === 'BROADCAST_STARTED' && current.phase === 'PREPARED') {
       throw refusal('ATTEMPT_INVALID_TRANSITION', `ATTEMPT_INVALID_TRANSITION(${current.id}): BROADCAST_STARTED requires the build progression (MESSAGE_BUILT/SIGNED) — a broadcast implies a built message`);
     }
+    if (next.phase === 'BROADCAST_STARTED' && current.tradingMode === 'live' &&
+        (current.phase !== 'SIGNED' || !current.signature || !current.messageHash || !current.recentBlockhash)) {
+      throw refusal('ATTEMPT_INVALID_TRANSITION', `ATTEMPT_INVALID_TRANSITION(${current.id}): live broadcast requires complete persisted SIGNED identity`);
+    }
     // MB-00C-R1 (C-04): a broadcast grant requires the durable LOCAL
     // signature evidence (persisted at SIGNED) — broadcasting without the
     // durable identity is the MB-00C gap re-opened.
@@ -571,7 +580,7 @@ export function validateAttemptTransition(
     // artifacts, not chain identifiers, so there is no landing/fee fact to
     // forge and the simulation lifecycle keeps its terminal bindings.
     if (
-      (next.phase === 'AMBIGUOUS' || next.phase === 'CONFIRMED' || next.phase === 'FAILED') &&
+      (next.phase === 'SIGNATURE_RETURNED' || next.phase === 'AMBIGUOUS' || next.phase === 'CONFIRMED' || next.phase === 'FAILED') &&
       current.tradingMode === 'live' &&
       PRE_BROADCAST_PHASES.includes(current.phase)
     ) {
@@ -596,15 +605,12 @@ export function validateAttemptTransition(
       if (!reasonText || !sourceText || !Number.isFinite(observedAt) || observedAt <= 0) {
         throw refusal('ATTEMPT_RELEASE_PROOF_REQUIRED', `ATTEMPT_RELEASE_PROOF_REQUIRED(${current.id}): the structured release evidence requires a non-empty reason, a non-empty evidenceSource and a finite positive observedAtMs`);
       }
-      // A release from a may-have-landed phase is legal ONLY with
-      // authoritative non-landing chain evidence — expiration alone is NEVER
-      // proof that a transaction did not previously land.
+      // R2: no verified non-landing evidence issuer exists in this release.
+      // Populated caller strings cannot prove chain absence or safe expiry.
+      // Do not permit any may-have-landed phase to become RELEASED; preserve
+      // its obligation for authoritative reconciliation/manual investigation.
       if (MAY_HAVE_LANDED_LIVE_PHASES.includes(current.phase)) {
-        const chain = evidence.chainEvidence ?? null;
-        const signatures = chain && Array.isArray(chain.signatures) ? chain.signatures : [];
-        if (!chain || !chain.method || chain.method.trim() === '' || signatures.length === 0) {
-          throw refusal('ATTEMPT_INVALID_TRANSITION', `ATTEMPT_INVALID_TRANSITION(${current.id}): releasing ${current.phase} requires authoritative non-landing chain evidence (the queried signatures) — expiration alone is never proof (MB-00C-R1 C-03)`);
-        }
+        throw refusal('ATTEMPT_INVALID_TRANSITION', `ATTEMPT_INVALID_TRANSITION(${current.id}): post-broadcast release disabled until authoritative non-landing verifier is available (MB-00C-R2)`);
       }
       merged.releaseReason = reasonText;
       merged.releaseEvidenceSource = sourceText;

@@ -233,15 +233,15 @@ describe('MB-00C-R1 C-02 — the RPC send outcome contract', () => {
     expect(out.kind).toBe('AMBIGUOUS');
   });
 
-  it('classifies the documented authoritative rejection (-32002 blockhash not found) as DEFINITIVELY_REJECTED with evidence', async () => {
+  it('regression: a node-local blockhash rejection is ambiguous, not authoritative non-landing', async () => {
     const rpc = rpcWith(jest.fn(async () =>
       okJson({ error: { code: -32002, message: 'Blockhash not found' } }),
     ));
-    const out = await rpc.sendTransactionOutcome('txb64', {});
-    expect(out.kind).toBe('DEFINITIVELY_REJECTED');
-    if (out.kind === 'DEFINITIVELY_REJECTED') {
-      expect(out.evidence.rpcCode).toBe(-32002);
-      expect(out.reason).toContain('BLOCKHASH');
+    const out = await rpc.sendTransactionOutcome('fixture-only', {});
+    expect(out.kind).toBe('AMBIGUOUS');
+    if (out.kind === 'AMBIGUOUS') {
+      expect(out.evidence.detail).toContain('-32002');
+      expect(out.evidence.detail).toContain('Blockhash not found');
     }
   });
 
@@ -306,7 +306,7 @@ describe('MB-00C-R1 C-03 — structured safe release (no arbitrary text authoriz
     },
   );
 
-  it('releases a may-have-landed attempt ONLY with non-empty chain evidence (queries performed), never from expiration alone', async () => {
+  it('regression: even original-signature caller strings cannot authorize post-broadcast release', async () => {
     const store = new InMemoryTransactionAttemptStore();
     const a = await store.prepareAttempt(mkInput('r1:chain'));
     await store.recordProgression(a.id, 'MESSAGE_BUILT', { messageHash: HASH }, NOW + 1);
@@ -322,9 +322,9 @@ describe('MB-00C-R1 C-03 — structured safe release (no arbitrary text authoriz
         queriedAtMs: NOW + 8,
       },
     };
-    const released = await store.releaseAttempt(a.id, withChain, NOW + 9);
-    expect(released.phase).toBe('RELEASED');
-    expect(released.releaseChainEvidence?.signatures).toEqual([LOCAL_SIG]);
+    await expect(store.releaseAttempt(a.id, withChain, NOW + 9)).rejects.toThrow(TransactionAttemptRefusalError);
+    expect((await store.getById(a.id))?.phase).toBe('SIGNATURE_RETURNED');
+    expect((await store.getById(a.id))?.releaseChainEvidence).toBeNull();
     // Expiration alone (no signature queries performed) is NOT evidence.
     const b = await store.prepareAttempt(mkInput('r1:expiry'));
     await store.recordProgression(b.id, 'MESSAGE_BUILT', { messageHash: HASH }, NOW + 1);
@@ -489,6 +489,23 @@ describe('MB-00C-R1 C-05 — extended financial recovery audit fixes', () => {
     // Untouched: still BROADCAST_STARTED, still an unresolved obligation.
     const cur = await store.getById(a.id);
     expect(cur?.phase).toBe('BROADCAST_STARTED');
+    expect(await store.countUnresolvedAttempts()).toBe(1);
+  });
+});
+
+describe('MB-00C-R2 hostile evidence', () => {
+  it.each(['Blockhash not found', 'Transaction simulation failed: custom program error'])('does not equate -32002 with proven non-landing: %s', async message => {
+    const fetchImpl = jest.fn(async () => ({ ok: true, status: 200, json: async () => ({ error: { code: -32002, message } }) }));
+    const rpc = new SolanaRpcClient('mock-only', fetchImpl as unknown as typeof fetch);
+    expect((await rpc.sendTransactionOutcome('fixture-only')).kind).toBe('AMBIGUOUS');
+  });
+  it('refuses an arbitrary post-broadcast release despite populated caller strings', async () => {
+    const store = new InMemoryTransactionAttemptStore();
+    const a = await signedAttempt(store);
+    expect((await store.claimBroadcast(a.id, LOCAL_SIG, NOW + 3)).granted).toBe(true);
+    await expect(store.releaseAttempt(a.id, { reason:'claimed negative', evidenceSource:'unverified', observedAtMs:NOW + 5,
+      chainEvidence:{method:'unverified',signatures:[OTHER_SIG]} }, NOW + 5)).rejects.toThrow(TransactionAttemptRefusalError);
+    expect((await store.getById(a.id))?.phase).toBe('BROADCAST_STARTED');
     expect(await store.countUnresolvedAttempts()).toBe(1);
   });
 });

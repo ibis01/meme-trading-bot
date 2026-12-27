@@ -181,3 +181,39 @@ MB-00C-R1 BROADCAST INTEGRITY AND RECOVERY CORRECTIONS: IMPLEMENTATION COMPLETE 
 PRODUCTION AUTOMATIC RECONCILIATION: NOT AUTHORIZED
 LIVE TRADING: NOT AUTHORIZED
 ```
+
+## R2 — coherent continuation of the staged batch 1/3 (c813c6c)
+
+Independent audit of the exact green partial head reproduced seven failing
+mocked regressions before correction. That head was not acceptance-ready.
+
+- Node-local -32002 is generic preflight failure, not proof of global
+  non-landing. All provider errors after send initiation remain ambiguous;
+  local signed identity survives even an absent RPC response. No confirmation
+  result below the configured commitment is terminal.
+- Valid SIGNED pre-broadcast evidence is not a landed transaction. The
+  persisted phase and CAS release preserve the broadcast claim race.
+- The already-bound NULL-signature UNKNOWN execution acquires only the
+  exact immutable attempt signature in place. PostgreSQL checks the actual
+  bound attempt and forbids unrelated signature grafts. A conflicting binding
+  retains the unresolved obligation, never creates a replacement to evade it.
+- **Post-broadcast release is disabled.** No trusted issuer of authoritative
+  historical absence and finalized expiry exists in the repository. Nonempty
+  caller-provided strings, an unrelated signature, or even the original
+  signature with a purported method are not chain evidence. Migration 027
+  applies the same guard as the app. No manual SQL override, retry/resubmission
+  or expiry-only release is authorized. A missing outcome remains unresolved
+  and blocks new BUYs; investigate with a separately approved read-only
+  incident procedure and existing reconciler. A future verified non-landing
+  mechanism is a separate review/approval milestone, not implemented here.
+- Recovery looks beyond active rows with explicit bounded lookahead; it
+  rechecks activity and the CAS before mutation. Fee sweep advances a
+  deterministic keyset cursor within its bounded runner passes, revisiting
+  the oldest after reaching the end; failed writes count unresolved/errors,
+  not recorded. Permanent unavailability remains visible, never guessed.
+- Migration 027 is idempotent, adds no data marker or data rewrite; earlier
+  migrations preserved. Production reconciliation authorization is unchanged
+  and unscheduled. Live trading, deployment and merge remain unauthorized.
+
+The older R1 audit remains historical; its positive release and -32002
+classification claims are superseded by the stricter R2 contracts.

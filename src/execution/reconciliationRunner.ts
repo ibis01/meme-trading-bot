@@ -140,6 +140,7 @@ export class ReconciliationRunner {
   private readonly failedTxExpenses?: FailedTxExpenseStore;
   private readonly attempts?: TransactionAttemptStore;
   private readonly idempotency?: RecoveryActiveExecutionProbe;
+  private failedExpenseCursor?: { executedAt: number; id: string };
 
   constructor(
     private readonly executions: ExecutionStore,
@@ -231,8 +232,13 @@ export class ReconciliationRunner {
     // fee cannot (yet) be authoritatively established stay visible and
     // unresolved — nothing is invented.
     if (this.failedTxExpenses) {
-      const failedRows = await this.executions.listFailedWithSignature(limit);
+      let failedRows = await this.executions.listFailedWithSignature(limit, this.failedExpenseCursor);
+      if (failedRows.length === 0 && this.failedExpenseCursor !== undefined) {
+        this.failedExpenseCursor = undefined;
+        failedRows = await this.executions.listFailedWithSignature(limit);
+      }
       for (const exec of failedRows) {
+        this.failedExpenseCursor = { executedAt: exec.executedAt, id: exec.id };
         result.failedExpenseScanned += 1;
         if (!exec.txSignature) continue;
         try {
@@ -245,8 +251,9 @@ export class ReconciliationRunner {
             : null;
           const r = await this.reconciler.reconcile(exec, context);
           if (r.status === 'FAILED' && r.failedFeeLamports && exec.txSignature) {
-            await this.recordReconciledFailedFee(exec, r);
-            result.failedExpenseRecorded += 1;
+            const recorded = await this.recordReconciledFailedFee(exec, r);
+            if (recorded) result.failedExpenseRecorded += 1;
+            else { result.failedExpenseUnresolved += 1; result.errors += 1; }
             continue;
           }
           if (r.status === 'CONFIRMED') {
@@ -589,8 +596,8 @@ export class ReconciliationRunner {
   private async recordReconciledFailedFee(
     exec: StoredExecution,
     r: { failedFeeLamports?: string; verifiedFailedAtMs?: number },
-  ): Promise<void> {
-    if (!r.failedFeeLamports || !exec.txSignature) return; // no verified fee evidence — nothing invented
+  ): Promise<boolean> {
+    if (!r.failedFeeLamports || !exec.txSignature) return false; // no verified fee evidence — nothing invented
     if (!this.failedTxExpenses) {
       logger.error(
         {
@@ -601,7 +608,7 @@ export class ReconciliationRunner {
         },
         'Reconciled failed-transaction fee evidence present but no expense ledger is wired — manual accounting required',
       );
-      return;
+      return false;
     }
     try {
       await assertFailedExecutionBinding(this.executions, exec.id, exec.txSignature);
@@ -624,6 +631,7 @@ export class ReconciliationRunner {
         },
         'Reconciled failed-transaction fee recorded as an immutable expense (no position created)',
       );
+      return true;
     } catch (err) {
       logger.error(
         {
@@ -634,6 +642,7 @@ export class ReconciliationRunner {
         },
         'Failed to persist the reconciled failed-transaction expense — the obligation stays visible to the completeness probe',
       );
+      return false;
     }
   }
 }

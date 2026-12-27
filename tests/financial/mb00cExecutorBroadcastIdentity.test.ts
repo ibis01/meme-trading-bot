@@ -8,6 +8,7 @@
  * equivalent attempt be created while one may have landed, and feeds the
  * fail-closed risk gate. Deterministic: stub providers, no sleeps.
  */
+import { config as originalConfig } from '../../src/config';
 import { TradeExecutor } from '../../src/execution/executor';
 import { InMemoryFillBookkeeper } from '../../src/execution/fillBookkeeper';
 import { ExecutionProvider, ExecutionOutcome, ExecutionRequest } from '../../src/execution/types';
@@ -546,5 +547,63 @@ describe('MB-00C executor — composition-root and live-provider gates', () => {
         },
       }));
     }
+  });
+});
+
+
+describe('R2 executor durable identity under mocked live-mode configuration (no wallet or RPC)', () => {
+  it.each(['returned ambiguous', 'thrown after claim'])('%s retains immutable signature and original execution', async scenario => {
+    const config=originalConfig;
+    const prior=config.TRADING_MODE;
+    config.TRADING_MODE='live';
+    try {
+      const mk=mkExecutor(attempts => {
+        // Test-only durable interface stand-in; no database or network used.
+        Object.defineProperty(attempts,'durable',{value:true});
+        return stubProvider({
+          onCall:async req => {
+            if (!req.attemptId) throw new Error('fixture missing identity');
+            await attempts.recordProgression(req.attemptId,'MESSAGE_BUILT',{messageHash:'ab'.repeat(32)},Date.now());
+            await attempts.recordProgression(req.attemptId,'SIGNED',{signature:'r2-known-local',recentBlockhash:'fixture-hash'},Date.now());
+            expect((await attempts.claimBroadcast(req.attemptId,'r2-known-local',Date.now())).granted).toBe(true);
+            if (scenario === 'thrown after claim') throw new Error('fixture response lost');
+          },
+          outcome:{status:'UNKNOWN',txSignature:'',filledAmountSol:0,filledTokenAmount:0,filledPriceUsd:0},
+        },attempts);
+      });
+      expect((await mk.execute(safeProposal())).kind).toBe('UNKNOWN');
+      const a=(await mk.attempts.listByRequestId('sig:sig_1'))[0];
+      const actual=await mk.executions.getBySignature('r2-known-local');
+      expect(actual?.status).toBe('UNKNOWN');
+      expect(a.executionId).toBe(actual?.id);
+      expect(a.signature).toBe('r2-known-local');
+      expect(await mk.executions.countUnresolvedAccounting()).toBe(1);
+      expect(await mk.attempts.countUnresolvedAttempts()).toBe(1);
+    } finally {config.TRADING_MODE=prior;}
+  });
+
+  it('signed live-mode preflight failure releases exact attempt without fabricating a landed failure', async () => {
+    const config=originalConfig;
+    const prior=config.TRADING_MODE;
+    config.TRADING_MODE='live';
+    try {
+      const mk=mkExecutor(attempts => {
+        Object.defineProperty(attempts,'durable',{value:true});
+        return stubProvider({
+          onCall:async req => {
+            if (!req.attemptId) throw new Error('fixture missing identity');
+            await attempts.recordProgression(req.attemptId,'MESSAGE_BUILT',{messageHash:'ab'.repeat(32)},Date.now());
+            await attempts.recordProgression(req.attemptId,'SIGNED',{signature:'r2-signed-local',recentBlockhash:'fixture-hash'},Date.now());
+          },
+          outcome:{status:'FAILED',txSignature:'',filledAmountSol:0,filledTokenAmount:0,filledPriceUsd:0,error:'SIMULATION_REJECTED'},
+        },attempts);
+      });
+      expect((await mk.execute(safeProposal())).kind).toBe('FAILED');
+      const a=(await mk.attempts.listByRequestId('sig:sig_1'))[0];
+      expect(a.phase).toBe('RELEASED');
+      expect(a.signature).toBe('r2-signed-local');
+      expect(await mk.executions.getBySignature('r2-signed-local')).toBeNull();
+      expect(await mk.attempts.countUnresolvedAttempts()).toBe(0);
+    } finally {config.TRADING_MODE=prior;}
   });
 });

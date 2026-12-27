@@ -107,8 +107,9 @@ export class LiveExecutionProvider implements ExecutionProvider {
   }
 
   async execute(req: ExecutionRequest): Promise<ExecutionOutcome> {
+    let broadcastSignature: string | null = null;
     const fail = (status: 'FAILED' | 'UNKNOWN' | 'SUBMITTED', error: string): ExecutionOutcome => ({
-      txSignature: '',
+      txSignature: broadcastSignature ?? '',
       filledAmountSol: 0,
       filledTokenAmount: 0,
       filledPriceUsd: 0,
@@ -368,6 +369,11 @@ export class LiveExecutionProvider implements ExecutionProvider {
           },
           'Broadcast authorization REFUSED — this worker did not win the exclusive claim (no RPC call issued; MB-00C-R1 C-01)',
         );
+        const claimedPhase = claim.attempt?.phase;
+        if (claimedPhase && ['BROADCAST_STARTED','SIGNATURE_RETURNED','AMBIGUOUS','QUARANTINED'].includes(claimedPhase)) {
+          broadcastSignature = claim.attempt?.signature ?? null;
+          return fail('UNKNOWN', `BROADCAST_CLAIM_REFUSED:${claim.refusalReason ?? 'UNAVAILABLE'}`);
+        }
         return fail('FAILED', `BROADCAST_CLAIM_REFUSED:${claim.refusalReason ?? 'UNAVAILABLE'}`);
       }
     }
@@ -377,6 +383,9 @@ export class LiveExecutionProvider implements ExecutionProvider {
     // responses and uncertain provider errors are AMBIGUOUS (the submission
     // may have landed): UNKNOWN, never a fabricated FAILED, never assumed
     // zero fees. Only documented authoritative node rejections are definitive.
+    // A winning claim means the signed identity is authoritative even when
+    // the RPC response is lost. Never return a blank post-claim signature.
+    broadcastSignature = localSignature;
     const sendOutcome = await this.deps.rpc.sendTransactionOutcome(signedTxB64, { skipPreflight: true, maxRetries: 0 });
     if (sendOutcome.kind === 'DEFINITIVELY_REJECTED') {
       logger.warn(
@@ -389,7 +398,7 @@ export class LiveExecutionProvider implements ExecutionProvider {
         },
         'RPC authoritatively rejected the submission (documented evidence carried)',
       );
-      return fail('FAILED', `SEND_REJECTED_BY_RPC:${sendOutcome.reason}`);
+      return fail('UNKNOWN', `SEND_REJECTED_UNVERIFIED:${sendOutcome.reason}`);
     }
     if (sendOutcome.kind === 'AMBIGUOUS') {
       logger.error(
@@ -457,6 +466,7 @@ export class LiveExecutionProvider implements ExecutionProvider {
       if (statuses === null) continue; // transient RPC error — keep polling
       const st = statuses[0];
       if (st === null) continue; // not yet seen — keep polling
+      if (statusRank(st.confirmationStatus) < statusRank(commitment)) continue;
       if (st.err !== null && st.err !== undefined) {
         // Landed and failed on-chain. Definitive: FAILED (lock retained).
         // MB-00B-R2 (B-14): the failed transaction still paid its fee —

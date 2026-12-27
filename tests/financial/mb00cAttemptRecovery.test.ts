@@ -570,3 +570,72 @@ describe('MB-00C — production defaults stay refuse-by-default', () => {
     expect((await s.attempts.getById((await s.attempts.listByRequestId('sig:r1'))[0].id))?.phase).toBe('PREPARED'); // untouched
   });
 });
+
+describe('MB-00C-R2 recovery regressions', () => {
+  it('releases a valid locally signed pre-broadcast crash without a chain call', async () => {
+    const s = mkStores();
+    const id = await seedAttempt(s.attempts, 'r2:signed', [
+      ['MESSAGE_BUILT', { messageHash: 'ab'.repeat(32) }],
+      ['SIGNED', { signature: 'r2-local-signature', recentBlockhash: 'r2-blockhash' }],
+    ]);
+    const reconcile = jest.fn(noOutcomeReconciler.reconcile);
+    const r = await recoverBroadcastAttempts({ ...s, reconciler: { name: 'mock', reconcile } }, 5, NOW + 10);
+    expect(r.attemptsReleased).toBe(1);
+    expect(r.attemptsQuarantined).toBe(0);
+    expect((await s.attempts.getById(id))?.signature).toBe('r2-local-signature');
+    expect((await s.attempts.getById(id))?.phase).toBe('RELEASED');
+    expect(await s.attempts.countUnresolvedAttempts()).toBe(0);
+    expect(reconcile).not.toHaveBeenCalled();
+  });
+
+  it('recovers the originally bound signature-less execution, never creating a second execution', async () => {
+    const s = mkStores();
+    await s.proposals.save(mkProposal('sig:r1'));
+    const id = await seedAttempt(s.attempts, 'sig:r1', [['SIGNATURE_RETURNED', { signature: 'r2-bound-sig' }]]);
+    await s.executions.save({ id: 'r2-original', proposalId: 'prop_1', tradeRequestId: 'sig:r1', txSignature: null, status: 'UNKNOWN', executedAt: NOW });
+    await s.attempts.bindExecution(id, { executionId: 'r2-original', signature: null, outcomeStatus: 'UNKNOWN' }, NOW + 2);
+    const runner = new ReconciliationRunner(
+      s.executions, s.proposals, stubReconciler(sig => sig === 'r2-bound-sig' ? CONFIRMED_EXACT : { status: 'STILL_UNKNOWN' }),
+      new InMemoryFillBookkeeper(s.positions, s.pnl, s.executions, s.proposals),
+      { attempts: s.attempts, bookingAuthorized: true },
+    );
+    const r = await runner.runOnce(10);
+    expect(r.attemptsExecutionsCreated).toBe(0);
+    expect((await s.executions.getBySignature('r2-bound-sig'))?.id).toBe('r2-original');
+    expect((await s.attempts.getById(id))?.executionId).toBe('r2-original');
+    expect(await s.executions.countUnresolvedAccounting()).toBe(0);
+    expect(await s.attempts.countUnresolvedAttempts()).toBe(0);
+    expect(await s.positions.getOpenCount()).toBe(1);
+  });
+
+  it('scans beyond an active pre-broadcast row instead of consuming the entire limit', async () => {
+    const s = mkStores();
+    const active = await seedAttempt(s.attempts, 'r2:active', []);
+    const next = await seedAttempt(s.attempts, 'r2:next', []);
+    const r = await recoverBroadcastAttempts({ ...s, reconciler: noOutcomeReconciler,
+      idempotency: { isLocked: async key => key === 'exec:r2:active' } }, 1, NOW + 10);
+    expect(r.attemptsSkippedActive).toBe(1);
+    expect(r.attemptsReleased).toBe(1);
+    expect((await s.attempts.getById(active))?.phase).toBe('PREPARED');
+    expect((await s.attempts.getById(next))?.phase).toBe('RELEASED');
+  });
+
+  it('expense scan reaches a newer missing fee and never counts a failed write as recorded', async () => {
+    const s = mkStores();
+    const expenses = new InMemoryFailedTxExpenseStore(s.pnl);
+    for (const [index, sig] of ['r2-older-fee','r2-newer-fee'].entries()) {
+      await s.executions.save({ id: sig, proposalId:'prop_1', tradeRequestId: sig, txSignature: sig, status: 'FAILED', executedAt: NOW + index });
+    }
+    const runner = new ReconciliationRunner(s.executions, s.proposals, stubReconciler({ status:'FAILED', failedFeeLamports:'5000' }),
+      new InMemoryFillBookkeeper(s.positions,s.pnl,s.executions,s.proposals), { failedTxExpenses: expenses });
+    expect((await runner.runOnce(1)).failedExpenseRecorded).toBe(1);
+    const record = jest.spyOn(expenses,'recordFailedTxExpense').mockRejectedValueOnce(new Error('fixture failure'));
+    const second = await runner.runOnce(1);
+    expect(second.failedExpenseRecorded).toBe(0);
+    expect(second.failedExpenseUnresolved).toBe(1);
+    record.mockRestore();
+    await runner.runOnce(1);
+    await runner.runOnce(1);
+    expect(await expenses.hasFailedTxExpense('r2-newer-fee')).toBe(true);
+  });
+});

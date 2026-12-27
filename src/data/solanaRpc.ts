@@ -26,29 +26,10 @@ export type RpcSendOutcome =
       evidence: { httpStatus?: number; detail?: string };
     };
 
-/**
- * MB-00C-R1 (C-02): the ONLY RPC error codes classified as DEFINITIVE
- * rejections, each backed by documented, authoritative evidence:
- *
- *  -32002 — "Blockhash not found": the node processed OUR transaction and
- *           reports that its recent blockhash is not in the recent-blockhash
- *           set. Blockhash validity is a CHAIN property (a blockhash expires
- *           after ~150 slots) — a transaction whose blockhash is dead can
- *           NEVER be included in any block, on any node. The submission
- *           provably cannot land; no fee was or will be paid.
- *
- * Every other code (-32603 internal, -32000 server errors, unknown ranges)
- * is AMBIGUOUS: the error does not document that the transaction can never
- * land. The residual risk of the -32002 classification (an extremely lagged
- * node could theoretically lack an still-valid blockhash) is disclosed in
- * the MB-00C-R1 audit record; the evidence (code + message) is persisted on
- * the outcome for independent verification.
- */
-const SEND_DEFINITIVE_RPC_ERROR_CODES: readonly number[] = [-32002];
-const SEND_DEFINITIVE_RPC_ERROR_REASONS: Record<number, string> = {
-  [-32002]: 'BLOCKHASH_NOT_FOUND',
-};
-
+// MB-00C-R2: a node's RPC error is not authoritative evidence of
+// historical non-landing. -32002 is generic preflight failure (including
+// a blockhash unavailable to a lagged node), not a chain-wide expiry proof.
+// All errors after send initiation preserve the unresolved obligation.
 /**
  * Minimal JSON-RPC client. Only the methods we need. No extra deps.
  * VERIFY (Rule 30): Solana RPC method signatures are stable but
@@ -208,28 +189,10 @@ export class SolanaRpcClient {
   }
 
   /**
-   * MB-00C-R1 (C-02): submits a signed, serialized transaction and returns a
-   * DISCRIMINATED OUTCOME — never a nullable result:
-   *
-   *   ACCEPTED             — the RPC returned a real signature string.
-   *   DEFINITIVELY_REJECTED— the RPC returned a DOCUMENTED, AUTHORITATIVE
-   *                          node rejection (see SEND_DEFINITIVE_RPC_ERROR_CODES:
-   *                          a dead blockhash can never validate on chain, so
-   *                          the transaction provably cannot land). The exact
-   *                          evidence (code + message) is carried on the
-   *                          outcome.
-   *   AMBIGUOUS            — timeouts, HTTP gateway failures, disconnects,
-   *                          missing/malformed responses and every uncertain
-   *                          provider error: the submission MAY have reached
-   *                          the network and MAY have landed. The caller must
-   *                          preserve the attempt identity, retain exposure
-   *                          protection, prohibit automatic replacement and
-   *                          NEVER fabricate a FAILED execution or assume
-   *                          zero fees.
-   *
-   * Only a rejection supported by documented, authoritative evidence is
-   * definitive — an HTTP-level failure from a gateway/proxy says NOTHING
-   * about the node's decision and is always AMBIGUOUS.
+   * R2: after send initiation all provider errors, disconnects and malformed
+   * responses preserve the signed identity as AMBIGUOUS. An RPC success is
+   * only acceptance, not landing. The definitive outcome type is reserved for
+   * separately verified chain evidence, never a code-only node error.
    */
   async sendTransactionOutcome(
     signedTxB64: string,
@@ -277,17 +240,12 @@ export class SolanaRpcClient {
       logger.error({ event: 'RPC_MALFORMED_RESPONSE', method: 'sendTransaction', err }, 'sendTransaction response body could not be parsed — submission state ambiguous');
       return { kind: 'AMBIGUOUS', reason: 'SEND_MALFORMED_RESPONSE', evidence: { detail: String(err instanceof Error ? err.message : err).slice(0, 200) } };
     }
+    if (!json || typeof json !== 'object' || Array.isArray(json) || (json.error && json.result !== undefined)) {
+      return { kind: 'AMBIGUOUS', reason: 'SEND_MALFORMED_RESPONSE', evidence: { httpStatus: res.status } };
+    }
     if (json.error) {
       const code = typeof json.error.code === 'number' ? json.error.code : null;
       const message = typeof json.error.message === 'string' ? json.error.message : '';
-      if (code !== null && SEND_DEFINITIVE_RPC_ERROR_CODES.includes(code)) {
-        logger.warn({ event: 'RPC_SEND_DEFINITIVE_REJECTION', code, message }, 'RPC returned a documented authoritative send rejection');
-        return {
-          kind: 'DEFINITIVELY_REJECTED',
-          reason: SEND_DEFINITIVE_RPC_ERROR_REASONS[code] ?? 'RPC_DEFINITIVE_REJECTION',
-          evidence: { rpcCode: code, rpcMessage: message.slice(0, 200) },
-        };
-      }
       // Every uncertain provider error is AMBIGUOUS — the transaction may
       // still land (the error does not document that the node refused it).
       logger.warn({ event: 'RPC_SEND_UNCERTAIN_ERROR', code, message }, 'RPC returned an uncertain send error — submission state ambiguous');

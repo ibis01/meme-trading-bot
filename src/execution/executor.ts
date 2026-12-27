@@ -20,6 +20,8 @@ import { logger } from '../utils/logger';
 import {
   TransactionAttemptStore,
   StoredTransactionAttempt,
+  PRE_BROADCAST_PHASES,
+  attemptMayHaveLanded,
 } from '../state/txAttempts';
 
 export interface TradeExecutorDeps {
@@ -61,6 +63,7 @@ export type ExecuteResult =
   | { kind: 'CONFIRMED'; execution: StoredExecution }
   | { kind: 'SUBMITTED'; execution: StoredExecution }
   | { kind: 'UNKNOWN'; execution: StoredExecution }
+  | { kind: 'UNKNOWN_ATTEMPT'; attemptId: string; reason: string }
   | { kind: 'REJECTED'; reason: string }
   | { kind: 'DUPLICATE'; execution: StoredExecution }
   | { kind: 'FAILED'; reason: string };
@@ -321,7 +324,7 @@ export class TradeExecutor {
       // attempt id (MB-00C-R1 C-01): the provider claims the broadcast on
       // THIS attempt and every progression writes THIS row; the authority is
       // never resolved through a tradeRequestId lookup.
-      const outcome = await this.deps.provider.execute({
+      let outcome = await this.deps.provider.execute({
         tradeRequestId: proposal.tradeRequestId,
         ...(attempt ? { attemptId: attempt.id } : {}),
         tokenMint: proposal.proposal.tokenMint,
@@ -340,6 +343,37 @@ export class TradeExecutor {
         maxPriceImpactBps: proposal.proposal.expectedPriceImpactBps,
         quoteFetchedAt: proposal.proposal.quoteFetchedAt,
       });
+
+      // R2: only persisted broadcast authority decides if a live outcome
+      // represents a chain fact. A normal pre-submit refusal safely releases
+      // its exact attempt (including a locally signed transaction). The local
+      // signature is NOT landing evidence until the claim succeeded.
+      let preBroadcastReleased = false;
+      if (attempt?.tradingMode === 'live' && this.deps.attempts) {
+        const current = await this.deps.attempts.getById(attempt.id);
+        if (!current) throw new Error('ATTEMPT_IDENTITY_MISSING');
+        if (PRE_BROADCAST_PHASES.includes(current.phase)) {
+          if (outcome.status !== 'FAILED' || outcome.txSignature) {
+            throw new Error('ATTEMPT_OUTCOME_REQUIRES_BROADCAST');
+          }
+          const now = Date.now();
+          const release = await this.deps.attempts.releaseAttemptIfPhase(current.id, [current.phase], {
+            reason: 'PROVABLY_NOT_BROADCAST',
+            evidenceSource: `ATTEMPT_PHASE:${current.phase}`, observedAtMs: now,
+          }, now);
+          if (!release.released) throw new Error('ATTEMPT_RELEASE_PREDECESSOR_MOVED');
+          preBroadcastReleased = true;
+        } else if (attemptMayHaveLanded(current.phase)) {
+          if (!current.signature) throw new Error('ATTEMPT_BROADCAST_IDENTITY_MISSING');
+          if (outcome.txSignature !== current.signature) {
+            // Never create a signature-less row or book a mismatched response.
+            if (outcome.txSignature) await this.deps.attempts.quarantineAttempt(current.id, 'SIGNATURE_IDENTITY_CONFLICT', Date.now());
+            outcome = { ...outcome, txSignature: current.signature, status: 'UNKNOWN', error: 'OUTCOME_SIGNATURE_UNVERIFIED' };
+          }
+        } else {
+          throw new Error('ATTEMPT_OUTCOME_TERMINAL_CONFLICT');
+        }
+      }
 
       // Stage 7: Persist execution record. MB-00C-R1 (C-05 item 9): the
       // accounting date is the DURABLE SUBMISSION BASIS (the attempt's
@@ -399,12 +433,16 @@ export class TradeExecutor {
       }
 
       await this.deps.executions.save(stored);
+      if (attempt?.tradingMode === 'live' && stored.txSignature) {
+        const actual = await this.deps.executions.getBySignature(stored.txSignature);
+        if (!actual || actual.id !== stored.id) throw new Error('ATTEMPT_EXECUTION_PERSISTENCE_CONFLICT');
+      }
 
       // MB-00C: bind the durable attempt identity to its persisted execution
       // row and record the observed outcome. CONFIRMED/FAILED are terminal;
       // SUBMITTED/UNKNOWN stay ambiguous obligations (the recovery pass and
       // the reconciliation runner converge them from persisted state).
-      if (attempt) {
+      if (attempt && !preBroadcastReleased) {
         await this.bindAttemptToExecution(attempt, stored, outcome);
       }
 
@@ -500,17 +538,54 @@ export class TradeExecutor {
         },
         'Post-submit error — recording as UNKNOWN',
       );
+      // R2: an exception after provider entry does not discard the
+      // immutable signature of a may-have-landed attempt, and does not
+      // create a second execution when a row was already persisted.
+      let durableSignature: string | null = null;
+      if (attempt?.tradingMode === 'live' && this.deps.attempts) {
+        try {
+          const current = await this.deps.attempts.getById(attempt.id);
+          if (!current) throw new Error('ATTEMPT_IDENTITY_MISSING');
+          if (PRE_BROADCAST_PHASES.includes(current.phase)) {
+            const now = Date.now();
+            const release = await this.deps.attempts.releaseAttemptIfPhase(current.id, [current.phase], {
+              reason: 'PROVABLY_NOT_BROADCAST', evidenceSource: `ATTEMPT_PHASE:${current.phase}`, observedAtMs: now,
+            }, now);
+            if (release.released) return { kind: 'FAILED', reason };
+          }
+          const latest = await this.deps.attempts.getById(attempt.id);
+          durableSignature = latest && attemptMayHaveLanded(latest.phase) ? latest.signature : null;
+          const persisted = durableSignature
+            ? await this.deps.executions.getBySignature(durableSignature)
+            : latest?.executionId ? await this.deps.executions.getById(latest.executionId) : null;
+          if (persisted && persisted.proposalId === proposal.id && persisted.tradeRequestId === proposal.tradeRequestId) {
+            return { kind: 'DUPLICATE', execution: persisted };
+          }
+          if (!durableSignature || persisted) {
+            // The attempt ledger already retains the obligation. Refuse to
+            // invent a second row or bind an execution to an unknown signature.
+            return { kind: 'UNKNOWN_ATTEMPT', attemptId: attempt.id, reason: 'ATTEMPT_RECOVERY_REQUIRED' };
+          }
+        } catch (recoveryErr) {
+          logger.error({ event: 'ATTEMPT_RECOVERY_REQUIRED', attemptId: attempt.id, err: recoveryErr }, 'Durable identity retained; cannot safely persist another execution');
+          return { kind: 'UNKNOWN_ATTEMPT', attemptId: attempt.id, reason: 'ATTEMPT_RECOVERY_REQUIRED' };
+        }
+      }
       const unknownStored: StoredExecution = {
         id: randomUUID(),
         proposalId: proposal.id,
         tradeRequestId: proposal.tradeRequestId,
-        txSignature: null,
+        txSignature: durableSignature,
         status: 'UNKNOWN',
         error: reason,
         executedAt: attempt ? attempt.createdAt : Date.now(),
       };
       try {
         await this.deps.executions.save(unknownStored);
+        if (attempt?.tradingMode === 'live' && unknownStored.txSignature) {
+          const actual = await this.deps.executions.getBySignature(unknownStored.txSignature);
+          if (!actual || actual.id !== unknownStored.id) throw new Error('ATTEMPT_EXECUTION_PERSISTENCE_CONFLICT');
+        }
         await this.deps.proposals.updateStatus(proposal.id, 'UNKNOWN');
       } catch (saveErr) {
         logger.error(
@@ -521,6 +596,7 @@ export class TradeExecutor {
           },
           'Failed to persist UNKNOWN execution — this is severe, manual reconciliation needed',
         );
+        if (attempt?.tradingMode === 'live') return { kind: 'UNKNOWN_ATTEMPT', attemptId: attempt.id, reason: 'ATTEMPT_RECOVERY_REQUIRED' };
       }
       // MB-00C: the attempt (created before the broadcast) is bound to the
       // UNKNOWN row and marked ambiguous — a crash or lost response is never
@@ -528,7 +604,7 @@ export class TradeExecutor {
       // restart and the recovery pass resumes investigation with it.
       if (attempt) {
         await this.bindAttemptToExecution(attempt, unknownStored, {
-          txSignature: '',
+          txSignature: durableSignature ?? '',
           status: 'UNKNOWN',
           error: reason,
         });

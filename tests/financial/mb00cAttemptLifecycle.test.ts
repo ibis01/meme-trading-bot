@@ -337,15 +337,15 @@ describe('MB-00C attempt lifecycle — safe release and quarantine', () => {
       .toBe('ATTEMPT_TERMINAL');
   });
 
-  it('releases an ambiguous attempt ONLY with structured authoritative chain evidence', async () => {
+  it('regression: rejects all caller-provided post-broadcast release evidence', async () => {
     const store = new InMemoryTransactionAttemptStore();
     const a = await store.prepareAttempt(mkInput());
     await store.recordProgression(a.id, 'SIGNATURE_RETURNED', { signature: 'sig-z' }, NOW + 1);
     await store.bindExecution(a.id, { executionId: 'exec-row-9', signature: 'sig-z', outcomeStatus: 'UNKNOWN' }, NOW + 2);
     // Text-only authorization is refused from a may-have-landed phase.
     await expect(store.releaseAttempt(a.id, preBroadcastEvidence('AMBIGUOUS', NOW + 3), NOW + 3))
-      .rejects.toThrow(/authoritative non-landing chain evidence/);
-    const released = await store.releaseAttempt(a.id, {
+      .rejects.toThrow(/post-broadcast release disabled/);
+    await expect(store.releaseAttempt(a.id, {
       reason: 'AUTHORITATIVE_NON_LANDING',
       evidenceSource: 'RPC_MULTI_QUERY',
       observedAtMs: NOW + 4,
@@ -354,9 +354,9 @@ describe('MB-00C attempt lifecycle — safe release and quarantine', () => {
         signatures: ['sig-z'],
         queriedAtMs: NOW + 3,
       },
-    }, NOW + 4);
-    expect(released.phase).toBe('RELEASED');
-    expect(released.releaseChainEvidence?.signatures).toEqual(['sig-z']);
+    }, NOW + 4)).rejects.toThrow(/post-broadcast release disabled/);
+    expect((await store.getById(a.id))?.phase).toBe('AMBIGUOUS');
+    expect((await store.getById(a.id))?.releaseChainEvidence).toBeNull();
   });
 
   it('quarantines with a reason and keeps the gate unresolved', async () => {

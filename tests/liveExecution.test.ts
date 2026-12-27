@@ -594,11 +594,12 @@ describe('LiveExecutionProvider (Rule 11 pipeline)', () => {
   });
 
   it('sendTransaction HTTP 500 gateway failure → UNKNOWN (ambiguous — the submission may have landed upstream)', async () => {
+    const swap = goodSwapBody();
     const provider = makeProvider(
       { ...baseRpc, sendTransaction: () => 'HTTP_500' },
       {
         quote: () => ({ status: 200, body: goodQuoteBody }),
-        swap: () => ({ status: 200, body: goodSwapBody() }),
+        swap: () => ({ status: 200, body: swap }),
       },
     );
     const out = await provider.execute(makeReq());
@@ -608,23 +609,22 @@ describe('LiveExecutionProvider (Rule 11 pipeline)', () => {
     // forwarded and accepted upstream, so the outcome is AMBIGUOUS: the
     // attempt identity survives, exposure protection stays, no replacement.
     expect(out.error).toBe('SEND_OUTCOME_AMBIGUOUS:SEND_HTTP_GATEWAY_FAILURE:500');
-    expect(out.txSignature).toBe('');
+    expect(out.txSignature).toBe(localSignatureOf(swap.swapTransaction));
   });
 
-  it('sendTransaction documented blockhash rejection (-32002) → FAILED (definitive, evidence carried)', async () => {
+  it('sendTransaction node-local blockhash rejection (-32002) → UNKNOWN (not proof of non-landing)', async () => {
+    const swap = goodSwapBody();
     const provider = makeProvider(
       { ...baseRpc, sendTransaction: () => ({ __rpcError: { code: -32002, message: 'Blockhash not found' } }) },
       {
         quote: () => ({ status: 200, body: goodQuoteBody }),
-        swap: () => ({ status: 200, body: goodSwapBody() }),
+        swap: () => ({ status: 200, body: swap }),
       },
     );
     const out = await provider.execute(makeReq());
-    expect(out.status).toBe('FAILED');
-    // MB-00C-R1 (C-02): the ONLY documented authoritative node rejection —
-    // a dead blockhash is a chain property and can never land anywhere.
-    expect(out.error).toBe('SEND_REJECTED_BY_RPC:BLOCKHASH_NOT_FOUND');
-    expect(out.txSignature).toBe('');
+    expect(out.status).toBe('UNKNOWN');
+    expect(out.error).toBe('SEND_OUTCOME_AMBIGUOUS:SEND_UNCERTAIN_RPC_ERROR');
+    expect(out.txSignature).toBe(localSignatureOf(swap.swapTransaction));
   });
 
   it('sendTransaction network throw → UNKNOWN (ambiguous, never retried)', async () => {
