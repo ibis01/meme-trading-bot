@@ -189,40 +189,6 @@ describeIf('MB-00C attempt identity (real PostgreSQL) — fresh 001→025', () =
     expect((await attempts.getById(a.id))?.phase).toBe('BROADCAST_STARTED');
   });
 
-  it.each(['FAILED','CONFIRMED'] as const)('R3 live terminal %s requires persisted matching execution and actual status', async status => {
-    const attempts=new PostgresTransactionAttemptStore(pool);
-    const executions=new PostgresExecutionStore(pool);
-    const proposals=new PostgresProposalStore(pool);
-    await pool.query("INSERT INTO tokens (mint) VALUES ('MB00C-MINT') ON CONFLICT DO NOTHING");
-    const req='r3-terminal-'+randomUUID(), proposal=mkProposal(randomUUID(),req);
-    await proposals.save(proposal);
-    const a=await attempts.prepareAttempt({proposalId:proposal.id,tradeRequestId:req,providerName:'fixture',tradingMode:'live',walletPubkey:'fixture-wallet',idempotencyKey:req,now:Date.now()});
-    await attempts.recordProgression(a.id,'MESSAGE_BUILT',{messageHash:'ab'.repeat(32)},Date.now());
-    await attempts.recordProgression(a.id,'SIGNED',{signature:req,recentBlockhash:'fixture-hash'},Date.now());
-    await attempts.claimBroadcast(a.id,req,Date.now());
-    const forge=(executionId:string|null)=>pool.query('UPDATE transaction_attempts SET phase=$2,outcome_status=$2,execution_id=$3 WHERE id=$1',[a.id,status,executionId]);
-    const before=await attempts.getById(a.id);
-    await expect(forge(null)).rejects.toMatchObject({code:'P0001'});
-    await expect(forge(randomUUID())).rejects.toMatchObject({code:'P0001'});
-    const wrongProposal=mkProposal(randomUUID(),req+'-wrong');
-    await proposals.save(wrongProposal);
-    const wrongId=randomUUID();
-    await executions.save({id:wrongId,proposalId:wrongProposal.id,tradeRequestId:wrongProposal.tradeRequestId,txSignature:req+'-wrong',status,executedAt:Date.now()});
-    await expect(forge(wrongId)).rejects.toMatchObject({code:'P0001'});
-    expect(await attempts.getById(a.id)).toEqual(before);
-    const rightId=randomUUID();
-    await executions.save({id:rightId,proposalId:proposal.id,tradeRequestId:req,txSignature:req,status:'UNKNOWN',executedAt:Date.now()});
-    await attempts.bindExecution(a.id,{executionId:rightId,signature:req,outcomeStatus:'UNKNOWN'},Date.now());
-    await expect(forge(rightId)).rejects.toMatchObject({code:'P0001'});
-    await expect(attempts.advanceToExecutionOutcome(a.id,{outcomeStatus:status},Date.now())).rejects.toThrow(TransactionAttemptRefusalError);
-    expect((await attempts.getById(a.id))?.phase).toBe('AMBIGUOUS');
-    await executions.updateStatus(rightId,status);
-    const resolved=await attempts.advanceToExecutionOutcome(a.id,{outcomeStatus:status},Date.now());
-    expect(resolved.phase).toBe(status);
-    expect(resolved.executionId).toBe(rightId);
-    expect(await attempts.advanceToExecutionOutcome(a.id,{outcomeStatus:status},Date.now())).toEqual(resolved);
-  });
-
   describe('the direct-SQL attack matrix', () => {
     const seedAttempt = async (tradeRequestId: string): Promise<string> => {
       const id = randomUUID();
@@ -732,5 +698,49 @@ describeIf('MB-00C attempt identity (real PostgreSQL) — upgrade from merged MB
         [randomUUID()],
       ),
     ).rejects.toMatchObject({ code: 'P0001' });
+  });
+});
+
+// These fixtures persist terminal executions by design. Isolate them from
+// the earlier shared recovery/fee fixture so accounting counts stay exact.
+describeIf('R3 terminal authority (isolated PostgreSQL fixtures)', () => {
+  it.each(['FAILED','CONFIRMED'] as const)('R3 live terminal %s requires persisted matching execution and actual status', async status => {
+    const {pool}=await createScratchDatabase('r3_terminal');
+    try {
+      await applyMigrations(pool, ALL_FILES);
+      const attempts=new PostgresTransactionAttemptStore(pool);
+      const executions=new PostgresExecutionStore(pool);
+      const proposals=new PostgresProposalStore(pool);
+      await pool.query("INSERT INTO tokens (mint) VALUES ('MB00C-MINT') ON CONFLICT DO NOTHING");
+      const req='r3-terminal-'+randomUUID(), proposal=mkProposal(randomUUID(),req);
+      await proposals.save(proposal);
+      const a=await attempts.prepareAttempt({proposalId:proposal.id,tradeRequestId:req,providerName:'fixture',tradingMode:'live',walletPubkey:'fixture-wallet',idempotencyKey:req,now:Date.now()});
+      await attempts.recordProgression(a.id,'MESSAGE_BUILT',{messageHash:'ab'.repeat(32)},Date.now());
+      await attempts.recordProgression(a.id,'SIGNED',{signature:req,recentBlockhash:'fixture-hash'},Date.now());
+      await attempts.claimBroadcast(a.id,req,Date.now());
+      const forge=(executionId:string|null)=>pool.query('UPDATE transaction_attempts SET phase=$2,outcome_status=$2,execution_id=$3 WHERE id=$1',[a.id,status,executionId]);
+      const before=await attempts.getById(a.id);
+      await expect(forge(null)).rejects.toMatchObject({code:'P0001'});
+      await expect(forge(randomUUID())).rejects.toMatchObject({code:'P0001'});
+      const wrongProposal=mkProposal(randomUUID(),req+'-wrong');
+      await proposals.save(wrongProposal);
+      const wrongId=randomUUID();
+      await executions.save({id:wrongId,proposalId:wrongProposal.id,tradeRequestId:wrongProposal.tradeRequestId,txSignature:req+'-wrong',status,executedAt:Date.now()});
+      await expect(forge(wrongId)).rejects.toMatchObject({code:'P0001'});
+      expect(await attempts.getById(a.id)).toEqual(before);
+      const rightId=randomUUID();
+      await executions.save({id:rightId,proposalId:proposal.id,tradeRequestId:req,txSignature:req,status:'UNKNOWN',executedAt:Date.now()});
+      await attempts.bindExecution(a.id,{executionId:rightId,signature:req,outcomeStatus:'UNKNOWN'},Date.now());
+      await expect(forge(rightId)).rejects.toMatchObject({code:'P0001'});
+      await expect(attempts.advanceToExecutionOutcome(a.id,{outcomeStatus:status},Date.now())).rejects.toThrow(TransactionAttemptRefusalError);
+      expect((await attempts.getById(a.id))?.phase).toBe('AMBIGUOUS');
+      await executions.updateStatus(rightId,status);
+      const resolved=await attempts.advanceToExecutionOutcome(a.id,{outcomeStatus:status},Date.now());
+      expect(resolved.phase).toBe(status);
+      expect(resolved.executionId).toBe(rightId);
+      expect(await attempts.advanceToExecutionOutcome(a.id,{outcomeStatus:status},Date.now())).toEqual(resolved);
+    } finally {
+      await pool.end();
+    }
   });
 });
