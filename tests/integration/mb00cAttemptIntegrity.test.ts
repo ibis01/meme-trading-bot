@@ -193,6 +193,7 @@ describeIf('MB-00C attempt identity (real PostgreSQL) — fresh 001→025', () =
     const attempts=new PostgresTransactionAttemptStore(pool);
     const executions=new PostgresExecutionStore(pool);
     const proposals=new PostgresProposalStore(pool);
+    await pool.query("INSERT INTO tokens (mint) VALUES ('MB00C-MINT') ON CONFLICT DO NOTHING");
     const req='r3-terminal-'+randomUUID(), proposal=mkProposal(randomUUID(),req);
     await proposals.save(proposal);
     const a=await attempts.prepareAttempt({proposalId:proposal.id,tradeRequestId:req,providerName:'fixture',tradingMode:'live',walletPubkey:'fixture-wallet',idempotencyKey:req,now:Date.now()});
