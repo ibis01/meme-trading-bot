@@ -15,8 +15,10 @@ callback. Scheduler time uses monotonic performance.now (unit tests use an
 injected deterministic clock); synthetic scenario price ticks are obtained
 only from fixed manifest receipts, never derived from wall time. Limits:
 1–16 planned slots, 1–1000ms interval, at most 4 pending slots, one worker,
-1–30,000ms scheduling budget. Invalid bounds and regressing/early-waking
-clock refuse. Queue admission or backpressure drop is explicit; terminal or
+1–30,000ms scheduling budget. Invalid bounds and regressing or nonprogressing clocks refuse. A slightly
+early monotonic timer wake re-waits with positive sleep, strict progress, the
+existing scheduling deadline and at most eight wakes per slot; a persistently
+early timer refuses without dispatching the early slot. Queue admission or backpressure drop is explicit; terminal or
 UNKNOWN status stops new scheduling and discards pending slots. Started
 work drains; scheduler deadline is a deadline for **new dispatch**, not a
 claim of hard interruption of an arbitrary callback. The fixture callback
