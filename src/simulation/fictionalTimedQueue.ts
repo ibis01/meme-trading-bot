@@ -78,10 +78,25 @@ export async function runTimedFictionalFixture(
   try {
     for(let index=0;index<config.slots&&stopped===null;index++){
       const dueMs=start+index*config.intervalMs;
-      const wait=dueMs-readClock();
-      if(wait>0)await clock.sleep(wait);
+      let observed=readClock(),wakes=0;
+      // Real timers can wake slightly before the monotonic deadline. Re-wait
+      // only with strictly positive clock progress and a finite retry bound;
+      // never dispatch early or spin on a broken timer. A terminal worker
+      // stop takes precedence over any pending slot.
+      while(stopped===null&&observed<dueMs) {
+        check(wakes<8,'EARLY_CLOCK_WAKE_LIMIT');
+        const before=observed;
+        const wait=Math.min(dueMs,deadline)-before;
+        if(wait<=0){stop('DEADLINE');break;}
+        await clock.sleep(Math.max(1,Math.ceil(wait)));
+        wakes++;
+        if(stopped!==null)break;
+        observed=readClock();
+        if(observed>=deadline){stop('DEADLINE');break;}
+        check(observed>before,'EARLY_CLOCK_NO_PROGRESS');
+      }
       if(stopped!==null)break;
-      const observed=readClock();
+      observed=readClock();
       if(observed>=deadline){stop('DEADLINE');break;}
       check(observed>=dueMs,'EARLY_CLOCK_WAKE');
       offered++;
