@@ -1,0 +1,57 @@
+name: MB-00D fictional load evidence
+on:
+  pull_request:
+    paths:
+      - 'src/simulation/**'
+      - 'tests/integration/fixtures/fictional*'
+      - 'tests/integration/mb00dFictionalLoad.test.ts'
+      - '.github/workflows/mb00d-fixture-load.yml'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Fictional loopback-only profile'
+        type: choice
+        options: [smoke, bounded]
+        default: smoke
+permissions:
+  contents: read
+jobs:
+  fixture-load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: user
+          POSTGRES_PASSWORD: pass
+          POSTGRES_DB: meme_bot_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      INTEGRATION: '1'
+      ADMIN_DATABASE_URL: postgresql://user:pass@127.0.0.1:5432/postgres
+      TEST_DATABASE_URL: postgresql://user:pass@127.0.0.1:5432/meme_bot_test
+      MB00D_LOAD_PROFILE: ${{ inputs.profile || 'smoke' }}
+      MB00D_LOAD_ARTIFACT: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - name: Run offline fixture load
+        run: MB00D_SOURCE_SHA=$(git rev-parse HEAD) npx jest --config jest.integration.config.js --runInBand --runTestsByPath tests/integration/mb00dFictionalLoad.test.ts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fictional-load-evidence
+          path: mb00d-load-artifacts/fictional-load.json
+          if-no-files-found: error

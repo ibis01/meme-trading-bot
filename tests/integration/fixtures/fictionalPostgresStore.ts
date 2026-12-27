@@ -1,6 +1,9 @@
 // MB-00D test-only adapter. No production migration or runtime import.
 import { Pool, PoolClient } from 'pg';
+import { performance } from 'perf_hooks';
 import { appendFictionalCommand, FictionalAccount, FictionalCommand, replayFictionalLedger } from '../../../src/simulation/fictionalLedger';
+
+export interface FixtureAppendTiming { poolWaitMs:number; rowLockRoundTripMs:number|null; journalEntries:number|null }
 
 export class FictionalPostgresFixtureStore {
   constructor(private readonly pool:Pool,private readonly accountId:string) {}
@@ -29,14 +32,19 @@ export class FictionalPostgresFixtureStore {
     return r.rows[0]!;
   }
   async read() { const row=await this.load(); return replayFictionalLedger(row.account,row.journal); }
-  async append(command:FictionalCommand,fault?:'before-write'|'after-write') {
+  async append(command:FictionalCommand,fault?:'before-write'|'after-write',observe?:(timing:FixtureAppendTiming)=>void) {
+    const begin=performance.now();
     const client=await this.pool.connect();
+    const timing:FixtureAppendTiming={poolWaitMs:performance.now()-begin,rowLockRoundTripMs:null,journalEntries:null};
     try {
       await this.assertScratch(client);
       await client.query('BEGIN');
+      const lockStart=performance.now();
       const r=await client.query<{account:FictionalAccount;journal:FictionalCommand[]}>('SELECT account,journal FROM fictional_journals WHERE id=$1 FOR UPDATE',[this.accountId]);
+      timing.rowLockRoundTripMs=performance.now()-lockStart;
       if(r.rowCount!==1) throw new Error('FIXTURE_ACCOUNT_NOT_FOUND');
       const row=r.rows[0]!;
+      timing.journalEntries=row.journal.length;
       const next=appendFictionalCommand(row.account,row.journal,command);
       if(fault==='before-write') throw new Error('FIXTURE_FAULT_BEFORE_WRITE');
       if(next.appended) {
@@ -49,6 +57,6 @@ export class FictionalPostgresFixtureStore {
     } catch(err) {
       await client.query('ROLLBACK');
       throw err;
-    } finally { client.release(); }
+    } finally { client.release(); observe?.(timing); }
   }
 }
