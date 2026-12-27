@@ -8,6 +8,29 @@ export interface RpcResponse<T> {
 }
 
 /**
+ * MB-00C-R1 (C-02): the discriminated send-outcome contract. A broadcast
+ * submission has THREE possible outcomes — never a nullable "maybe failed".
+ */
+export type RpcSendOutcome =
+  | { kind: 'ACCEPTED'; signature: string }
+  | {
+      kind: 'DEFINITIVELY_REJECTED';
+      /** Machine-readable documented reason (e.g. BLOCKHASH_NOT_FOUND). */
+      reason: string;
+      evidence: { rpcCode: number; rpcMessage?: string };
+    }
+  | {
+      kind: 'AMBIGUOUS';
+      /** Machine-readable ambiguous classification (never a FAILED verdict). */
+      reason: string;
+      evidence: { httpStatus?: number; detail?: string };
+    };
+
+// MB-00C-R2: a node's RPC error is not authoritative evidence of
+// historical non-landing. -32002 is generic preflight failure (including
+// a blockhash unavailable to a lagged node), not a chain-wide expiry proof.
+// All errors after send initiation preserve the unresolved obligation.
+/**
  * Minimal JSON-RPC client. Only the methods we need. No extra deps.
  * VERIFY (Rule 30): Solana RPC method signatures are stable but
  * occasionally add params. Confirm against docs.solana.com.
@@ -166,15 +189,15 @@ export class SolanaRpcClient {
   }
 
   /**
-   * Submits a signed, serialized transaction. Returns the signature on
-   * success, null on RPC error. Network-level throw is rethrown so the
-   * caller can distinguish "RPC said no" (definitive) from "did not reach
-   * the network" (ambiguous → UNKNOWN per Rule 24).
+   * R2: after send initiation all provider errors, disconnects and malformed
+   * responses preserve the signed identity as AMBIGUOUS. An RPC success is
+   * only acceptance, not landing. The definitive outcome type is reserved for
+   * separately verified chain evidence, never a code-only node error.
    */
-  async sendTransaction(
+  async sendTransactionOutcome(
     signedTxB64: string,
     opts: { skipPreflight?: boolean; maxRetries?: number } = {},
-  ): Promise<string | null> {
+  ): Promise<RpcSendOutcome> {
     const body = {
       jsonrpc: '2.0',
       id: this.nextId++,
@@ -189,21 +212,51 @@ export class SolanaRpcClient {
         },
       ],
     };
-    const res = await this.fetchImpl(this.rpcUrl, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    let res: Response;
+    try {
+      res = await this.fetchImpl(this.rpcUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    } catch (err) {
+      // Disconnect / timeout: we do not know whether the submission reached
+      // the network — ambiguous by definition (Rule 24).
+      logger.error({ event: 'RPC_FETCH_ERROR', method: 'sendTransaction', err }, 'RPC fetch threw — submission state ambiguous');
+      return { kind: 'AMBIGUOUS', reason: 'SEND_DISCONNECT_OR_TIMEOUT', evidence: { detail: String(err instanceof Error ? err.message : err).slice(0, 200) } };
+    }
     if (!res.ok) {
-      logger.warn({ event: 'RPC_HTTP_ERROR', status: res.status, method: 'sendTransaction' }, 'RPC HTTP error');
-      return null;
+      // MB-00C-R1 (C-02): a gateway/proxy failure (408/429/500/502/503/504…)
+      // is NEVER authoritative evidence that the node rejected the
+      // transaction — it may have been forwarded and accepted upstream.
+      logger.warn({ event: 'RPC_HTTP_ERROR', status: res.status, method: 'sendTransaction' }, 'RPC HTTP error — submission state ambiguous');
+      return { kind: 'AMBIGUOUS', reason: `SEND_HTTP_GATEWAY_FAILURE:${res.status}`, evidence: { httpStatus: res.status } };
     }
-    const json = (await res.json()) as RpcResponse<string>;
+    let json: RpcResponse<string>;
+    try {
+      json = (await res.json()) as RpcResponse<string>;
+    } catch (err) {
+      // Malformed/absent response body: the submission state is unknown.
+      logger.error({ event: 'RPC_MALFORMED_RESPONSE', method: 'sendTransaction', err }, 'sendTransaction response body could not be parsed — submission state ambiguous');
+      return { kind: 'AMBIGUOUS', reason: 'SEND_MALFORMED_RESPONSE', evidence: { detail: String(err instanceof Error ? err.message : err).slice(0, 200) } };
+    }
+    if (!json || typeof json !== 'object' || Array.isArray(json) || (json.error && json.result !== undefined)) {
+      return { kind: 'AMBIGUOUS', reason: 'SEND_MALFORMED_RESPONSE', evidence: { httpStatus: res.status } };
+    }
     if (json.error) {
-      logger.warn({ event: 'RPC_ERROR', method: 'sendTransaction', error: json.error }, 'RPC returned error');
-      return null;
+      const code = typeof json.error.code === 'number' ? json.error.code : null;
+      const message = typeof json.error.message === 'string' ? json.error.message : '';
+      // Every uncertain provider error is AMBIGUOUS — the transaction may
+      // still land (the error does not document that the node refused it).
+      logger.warn({ event: 'RPC_SEND_UNCERTAIN_ERROR', code, message }, 'RPC returned an uncertain send error — submission state ambiguous');
+      return { kind: 'AMBIGUOUS', reason: 'SEND_UNCERTAIN_RPC_ERROR', evidence: { httpStatus: res.status, detail: `code=${code ?? 'unknown'}:${message.slice(0, 160)}` } };
     }
-    return typeof json.result === 'string' ? json.result : null;
+    if (typeof json.result === 'string' && json.result.trim() !== '') {
+      return { kind: 'ACCEPTED', signature: json.result };
+    }
+    // A 200 response without a usable signature is a missing response.
+    logger.warn({ event: 'RPC_SEND_MISSING_SIGNATURE', method: 'sendTransaction' }, 'sendTransaction returned no signature — submission state ambiguous');
+    return { kind: 'AMBIGUOUS', reason: 'SEND_MISSING_SIGNATURE', evidence: { httpStatus: res.status } };
   }
 
   /**

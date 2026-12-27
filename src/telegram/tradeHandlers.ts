@@ -118,6 +118,7 @@ export class TelegramTradeHandler {
         return { ok: false, message: `Execution failed: ${execResult.reason}` };
       case 'SUBMITTED':
         return { ok: true, message: '📤 Submitted — awaiting confirmation.' };
+      case 'UNKNOWN_ATTEMPT':
       case 'UNKNOWN':
         return {
           ok: false,

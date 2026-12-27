@@ -42,6 +42,12 @@ class MockRedis implements RedisLike {
   async del(key: string) {
     return this.store.delete(key) ? 1 : 0;
   }
+
+  async exists(key: string) {
+    // MB-00C-R1 (C-05 item 4): the non-mutating active-execution probe.
+    const cur = this.store.get(key);
+    return cur && cur.exp > Date.now() ? 1 : 0;
+  }
 }
 
 const MINT = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263';

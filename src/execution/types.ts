@@ -15,6 +15,15 @@ export type ExecutionStatus = 'SUBMITTED' | 'UNKNOWN' | 'CONFIRMED' | 'FAILED';
 
 export interface ExecutionRequest {
   tradeRequestId: string;
+  /**
+   * MB-00C-R1 (C-01): the EXACT immutable attempt id this execution is bound
+   * to. The broadcast authority is NEVER resolved by looking up the latest
+   * tradeRequestId — providers claim the broadcast on THIS attempt (atomic
+   * CAS) and every progression writes THIS row, so a stale worker holding a
+   * replaced attempt can never authorize a broadcast on the new one.
+   * Required when the provider's attempt ledger is wired.
+   */
+  attemptId?: string;
   tokenMint: string;
   side: 'BUY' | 'SELL';
   /**
@@ -118,4 +127,11 @@ export interface ExecutionProvider {
   /** Throw if not safe to run in the current config. */
   assertEnabled(): void;
   execute(req: ExecutionRequest): Promise<ExecutionOutcome>;
+  /**
+   * MB-00C: the PUBLIC wallet/provider identity bound into the durable
+   * pre-broadcast attempt ledger (e.g. the wallet's base58 public key).
+   * NEVER a secret, never signed material (Rule 12). Optional: a provider
+   * without a public identity records a NULL wallet binding.
+   */
+  publicIdentity?(): string;
 }
