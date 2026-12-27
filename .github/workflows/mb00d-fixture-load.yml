@@ -37,7 +37,7 @@ jobs:
       INTEGRATION: '1'
       ADMIN_DATABASE_URL: postgresql://user:pass@127.0.0.1:5432/postgres
       TEST_DATABASE_URL: postgresql://user:pass@127.0.0.1:5432/meme_bot_test
-      MB00D_LOAD_PROFILE: ${{ inputs.profile || 'smoke' }}
+      MB00D_LOAD_PROFILE: ${{ inputs.profile || (github.head_ref == 'evidence/mb00d-fixture-bounded-once' && 'bounded' || 'smoke') }}
       MB00D_LOAD_ARTIFACT: 'true'
     steps:
       - uses: actions/checkout@v4
