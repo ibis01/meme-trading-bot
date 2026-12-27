@@ -76,6 +76,7 @@
  * isolation is the SQL transaction itself.
  */
 import { Pool } from 'pg';
+import type { InMemoryExecutionStore } from './executions';
 import { logger } from '../utils/logger';
 
 // ── Types ───────────────────────────────────────────────────────────────────
@@ -513,6 +514,22 @@ export function validateAttemptTransition(
     throw refusal('ATTEMPT_OUTCOME_REQUIRES_BROADCAST', `ATTEMPT_OUTCOME_REQUIRES_BROADCAST(${current.id}): live outcome requires prior broadcast authority`);
   }
 
+  // R3: a legacy signature-less live broadcast cannot acquire caller-supplied
+  // chain identity. Only the already persisted signed identity is eligible
+  // for definitive resolution. The store/SQL separately verifies the actual
+  // matching execution row; a UUID or outcome string alone proves nothing.
+  if (current.tradingMode === 'live' && attemptMayHaveLanded(current.phase)) {
+    if (current.signature === null && merged.signature !== null) {
+      throw refusal('ATTEMPT_INVALID_TRANSITION', 'Legacy live broadcast identity is unresolved; signature graft refused');
+    }
+    if (merged.outcomeStatus === 'CONFIRMED' || merged.outcomeStatus === 'FAILED') {
+      if (next.phase !== merged.outcomeStatus || !current.signature?.trim() ||
+          merged.signature !== current.signature || !merged.executionId || !current.walletPubkey?.trim()) {
+        throw refusal('ATTEMPT_INVALID_TRANSITION', 'Live terminal outcome requires persisted signature, wallet and bound execution identity');
+      }
+    }
+  }
+
   // Phase: monotonic forward (equal = idempotent), terminal only from
   // non-terminal, with per-terminal semantic requirements.
   if (next.phase !== undefined && next.phase !== current.phase) {
@@ -711,6 +728,27 @@ export class InMemoryTransactionAttemptStore implements TransactionAttemptStore 
   private readonly byId = new Map<string, StoredTransactionAttempt>();
   private readonly order: string[] = [];
 
+  constructor(private readonly executions?: InMemoryExecutionStore) {
+    executions?.linkAttemptStore(this);
+  }
+
+  /** Synchronous read of the actual paired store, for atomic in-memory recovery. */
+  getRecoveryAttempt(attemptId: string): StoredTransactionAttempt | null {
+    const row = this.byId.get(attemptId);
+    return row ? deepCloneAttempt(row) : null;
+  }
+
+  private assertTerminalExecution(current: StoredTransactionAttempt, merged: StoredTransactionAttempt): void {
+    if (current.tradingMode !== 'live' || !attemptMayHaveLanded(current.phase) ||
+        (merged.phase !== 'CONFIRMED' && merged.phase !== 'FAILED')) return;
+    const execution = this.executions?.getTerminalWitness(merged.executionId!);
+    if (!execution || execution.status !== merged.phase ||
+        execution.txSignature !== current.signature || execution.proposalId !== current.proposalId ||
+        execution.tradeRequestId !== current.tradeRequestId) {
+      throw refusal('ATTEMPT_INVALID_TRANSITION', 'Live terminal outcome requires an actual matching definitive execution row');
+    }
+  }
+
   async prepareAttempt(input: PrepareAttemptInput): Promise<StoredTransactionAttempt> {
     assertValidPrepareInput(input);
     const existing = this.listByRequestIdSync(input.tradeRequestId);
@@ -856,6 +894,7 @@ export class InMemoryTransactionAttemptStore implements TransactionAttemptStore 
       outcomeError: binding.outcomeError ?? null,
       updatedAt: now,
     });
+    this.assertTerminalExecution(current, merged);
     this.byId.set(attemptId, merged);
     logger.info(
       {
@@ -899,6 +938,7 @@ export class InMemoryTransactionAttemptStore implements TransactionAttemptStore 
       outcomeError: outcome.outcomeError ?? null,
       updatedAt: now,
     });
+    this.assertTerminalExecution(current, merged);
     if (merged.phase === current.phase && merged.outcomeStatus === current.outcomeStatus) {
       return deepCloneAttempt(merged); // idempotent
     }

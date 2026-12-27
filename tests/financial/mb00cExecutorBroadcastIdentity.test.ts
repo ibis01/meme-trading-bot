@@ -140,7 +140,7 @@ function mkExecutor(
   const pnl = new InMemoryPnlStore();
   const positions = new InMemoryPositionLedger();
   const executions = new InMemoryExecutionStore();
-  const attempts = new InMemoryTransactionAttemptStore();
+  const attempts = new InMemoryTransactionAttemptStore(executions);
   const riskEngine = new RiskEngine({
     killSwitch, pnl, positions,
     unresolvedGate: executions,

@@ -1,3 +1,4 @@
+import { InMemoryExecutionStore } from '../../src/state/executions';
 /**
  * MB-00C — the transaction-attempt lifecycle contract (in-memory backend).
  *
@@ -519,5 +520,45 @@ describe('MB-00C attempt lifecycle — the shared transition validator (both bac
       .toThrow(/ATTEMPT_QUARANTINED/);
     expect(() => validateNewAttemptAllowed({ ...base, phase: 'FAILED', outcomeStatus: 'FAILED' })).not.toThrow();
     expect(() => validateNewAttemptAllowed({ ...base, phase: 'RELEASED', releaseProof: 'p' })).not.toThrow();
+  });
+});
+
+describe('R3 terminal outcome authority', () => {
+  it.each(['FAILED','CONFIRMED'] as const)('refuses %s from caller assertion without a real execution row', async status => {
+    const store = new InMemoryTransactionAttemptStore();
+    const a = await store.prepareAttempt(mkInput('r3:'+status,{tradingMode:'live'}));
+    await store.recordProgression(a.id,'MESSAGE_BUILT',{messageHash:'ab'.repeat(32)},NOW+1);
+    await store.recordProgression(a.id,'SIGNED',{signature:'r3:'+status,recentBlockhash:'fixture-hash'},NOW+2);
+    expect((await store.claimBroadcast(a.id,'r3:'+status,NOW+3)).granted).toBe(true);
+    const before = await store.getById(a.id);
+    if(status === 'FAILED') await expect(store.advanceToExecutionOutcome(a.id,{outcomeStatus:status},NOW+4)).rejects.toThrow();
+    else await expect(store.bindExecution(a.id,{executionId:'nonexistent',signature:'r3:'+status,outcomeStatus:status},NOW+4)).rejects.toThrow();
+    expect(await store.getById(a.id)).toEqual(before);
+    expect(await store.countUnresolvedAttempts()).toBe(1);
+  });
+  it.each(['FAILED','CONFIRMED'] as const)('requires matching actual execution and terminal status for %s', async status => {
+    const executions = new InMemoryExecutionStore();
+    const store = new InMemoryTransactionAttemptStore(executions);
+    const a = await store.prepareAttempt(mkInput('r3:matching:'+status,{tradingMode:'live'}));
+    const signature='r3:matching:'+status;
+    await store.recordProgression(a.id,'MESSAGE_BUILT',{messageHash:'ab'.repeat(32)},NOW+1);
+    await store.recordProgression(a.id,'SIGNED',{signature,recentBlockhash:'fixture-hash'},NOW+2);
+    await store.claimBroadcast(a.id,signature,NOW+3);
+    await executions.save({id:'wrong',proposalId:'wrong-proposal',tradeRequestId:'wrong-request',txSignature:'wrong-signature',status,executedAt:NOW});
+    await expect(store.bindExecution(a.id,{executionId:'wrong',signature,outcomeStatus:status},NOW+4)).rejects.toThrow();
+    await executions.save({id:'right',proposalId:a.proposalId,tradeRequestId:a.tradeRequestId,txSignature:signature,status:'UNKNOWN',executedAt:NOW});
+    await store.bindExecution(a.id,{executionId:'right',signature,outcomeStatus:'UNKNOWN'},NOW+4);
+    await expect(store.advanceToExecutionOutcome(a.id,{outcomeStatus:status},NOW+5)).rejects.toThrow();
+    expect(await store.countUnresolvedAttempts()).toBe(1);
+    await executions.updateStatus('right',status);
+    const resolved=await store.advanceToExecutionOutcome(a.id,{outcomeStatus:status},NOW+6);
+    expect(resolved.phase).toBe(status);
+    expect(resolved.executionId).toBe('right');
+    expect(await store.countUnresolvedAttempts()).toBe(0);
+    expect(await store.advanceToExecutionOutcome(a.id,{outcomeStatus:status},NOW+7)).toEqual(resolved);
+  });
+  it('legacy null-signature may-have-landed cannot become FAILED', () => {
+    const historical = {id:'legacy',tradingMode:'live',phase:'BROADCAST_STARTED',signature:null,executionId:null,outcomeStatus:null} as StoredTransactionAttempt;
+    expect(()=>validateAttemptTransition(historical,{phase:'FAILED',outcomeStatus:'FAILED',updatedAt:NOW})).toThrow();
   });
 });

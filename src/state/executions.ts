@@ -1,3 +1,4 @@
+import type { InMemoryTransactionAttemptStore } from './txAttempts';
 import { Pool } from 'pg';
 import { utcAccountingDate } from '../financial/exact';
 import { PROMOTABLE_PROPOSAL_STATES, SynchronousProposalPromotion } from './proposals';
@@ -834,15 +835,31 @@ export class InMemoryExecutionStore implements ExecutionStore, AccountingUnresol
     if (e.txSignature) this.bySignature.set(e.txSignature, e.id);
   }
 
+  private attempts?: InMemoryTransactionAttemptStore;
+
+  /** Pair one concrete attempt store with this in-memory execution store. */
+  linkAttemptStore(attempts: InMemoryTransactionAttemptStore): void {
+    if (this.attempts && this.attempts !== attempts) throw new Error('Execution store already paired with a different attempt store');
+    this.attempts = attempts;
+  }
+
+  getTerminalWitness(id: string): StoredExecution | null {
+    return this.clone(this.byId.get(id));
+  }
+
   async recoverBoundSignature(binding: RecoverySignatureBinding): Promise<boolean> {
+    const attempt = this.attempts?.getRecoveryAttempt(binding.attemptId);
+    if (!attempt || attempt.executionId !== binding.executionId ||
+        attempt.tradeRequestId !== binding.tradeRequestId || attempt.proposalId !== binding.proposalId ||
+        attempt.signature !== binding.signature ||
+        !['BROADCAST_STARTED','SIGNATURE_RETURNED','AMBIGUOUS'].includes(attempt.phase) ||
+        (attempt.tradingMode === 'live' && !attempt.walletPubkey?.trim())) return false;
     const row = this.byId.get(binding.executionId);
     if (!row || row.proposalId !== binding.proposalId || row.tradeRequestId !== binding.tradeRequestId ||
         !binding.signature || !['SUBMITTED','UNKNOWN'].includes(row.status) ||
         row.bookedAt || row.bookingState || row.fillEvidence) return false;
     if (row.txSignature === binding.signature) return true;
     if (row.txSignature !== null || this.bySignature.has(binding.signature)) return false;
-    // In-memory stores are test/paper only. Recovery supplies the exact
-    // previously bound attempt; durable PG independently joins that row.
     this.byId.set(row.id, { ...row, txSignature: binding.signature });
     this.bySignature.set(binding.signature, row.id);
     return true;
@@ -1500,7 +1517,8 @@ export class PostgresExecutionStore implements ExecutionStore, AccountingUnresol
             AND EXISTS (SELECT 1 FROM transaction_attempts a
                WHERE a.id = $1 AND a.execution_id = e.id AND a.proposal_id = e.proposal_id
                  AND a.trade_request_id = e.trade_request_id AND a.signature = $5
-                 AND a.phase IN ('BROADCAST_STARTED','SIGNATURE_RETURNED','AMBIGUOUS'))`,
+                 AND a.phase IN ('BROADCAST_STARTED','SIGNATURE_RETURNED','AMBIGUOUS')
+                 AND (a.trading_mode <> 'live' OR NULLIF(btrim(a.wallet_pubkey), '') IS NOT NULL))`,
         [binding.attemptId, binding.executionId, binding.proposalId, binding.tradeRequestId, binding.signature],
       );
       return result.rowCount === 1;

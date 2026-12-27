@@ -50,7 +50,7 @@ export function buildPaperApp(prices: Record<string, number> = {}) {
   // MB-00C: the durable pre-broadcast attempt ledger — every paper execution
   // carries an immutable attempt identity (prepared → bound) so the paper
   // path exercises the SAME lifecycle contract as live.
-  const attempts = new InMemoryTransactionAttemptStore();
+  const attempts = new InMemoryTransactionAttemptStore(executions);
   const idempotency = new IdempotencyService(new LocalRedis());
   const security = new MockSecurityProvider();
   const oracle = new StaticPriceOracle(prices);

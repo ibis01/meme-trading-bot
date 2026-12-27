@@ -219,7 +219,7 @@ export function buildProductionApp(): ProductionApp {
   const attempts: TransactionAttemptStore =
     storeBackend === 'postgres'
       ? new PostgresTransactionAttemptStore(getPool())
-      : new InMemoryTransactionAttemptStore();
+      : new InMemoryTransactionAttemptStore(executions as InMemoryExecutionStore);
 
   // Rule 17 / audit fix H1: gate enablement semantics live in
   // src/risk/gatePolicy.ts (tested in tests/strategyGatePolicy.test.ts):

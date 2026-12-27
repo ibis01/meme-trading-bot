@@ -217,3 +217,27 @@ mocked regressions before correction. That head was not acceptance-ready.
 
 The older R1 audit remains historical; its positive release and -32002
 classification claims are superseded by the stricter R2 contracts.
+
+## R3 — terminal record integrity (follow-up to 6b0a642)
+
+The earlier R2 database constraint required the reported terminal status but
+not a matching execution. Four fictional, deterministic in-memory/validator
+regressions reproduced the false completion and missing-attempt binding.
+
+Migration 028 and the live-scoped attempt model now require a definitive
+recorded execution matching the existing local signature, execution ID,
+proposal and request. The wallet is the immutable attempt identity, never a
+new caller-supplied value; execution rows do not themselves contain a wallet
+column. This verifies the existing execution/accounting record, not a new
+independent chain-proof issuer. A legacy null-signature broadcast remains
+unresolved; an attempted terminal write or signature graft cannot clear it.
+Post-broadcast release stays prohibited. In-memory signature recovery checks
+the actual paired attempt store, as the durable SQL join already did.
+Fictional tests exercise mismatched IDs, statuses and historical upgrades;
+paper simulation semantics are preserved.
+
+Availability limitation: an active prefix larger than the bounded recovery
+lookahead can delay processing of later rows until that prefix clears. It
+does not clear the uncertainty gate. Durable cross-pass fairness is a future
+availability improvement, not implemented in this narrow integrity repair.
+No deployment, live provider call, real wallet, or authorization change.

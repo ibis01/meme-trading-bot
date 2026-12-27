@@ -87,9 +87,10 @@ function mkProposal(tradeRequestId = 'sig:r1'): StoredProposal {
 }
 
 function mkStores() {
+  const executions = new InMemoryExecutionStore();
   return {
-    attempts: new InMemoryTransactionAttemptStore(),
-    executions: new InMemoryExecutionStore(),
+    attempts: new InMemoryTransactionAttemptStore(executions),
+    executions,
     proposals: new InMemoryProposalStore(),
     pnl: new InMemoryPnlStore(),
     positions: new InMemoryPositionLedger(),
@@ -637,5 +638,14 @@ describe('MB-00C-R2 recovery regressions', () => {
     await runner.runOnce(1);
     await runner.runOnce(1);
     expect(await expenses.hasFailedTxExpense('r2-newer-fee')).toBe(true);
+  });
+});
+
+describe('R3 signature recovery authority', () => {
+  it('refuses to graft a signature from a nonexistent attempt', async () => {
+    const s=mkStores();
+    await s.executions.save({id:'r3-original',proposalId:'prop_1',tradeRequestId:'r3:req',txSignature:null,status:'UNKNOWN',executedAt:NOW});
+    expect(await s.executions.recoverBoundSignature({attemptId:'nonexistent',executionId:'r3-original',proposalId:'prop_1',tradeRequestId:'r3:req',signature:'forged'})).toBe(false);
+    expect((await s.executions.getById('r3-original'))?.txSignature).toBeNull();
   });
 });
