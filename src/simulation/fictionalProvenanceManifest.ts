@@ -21,7 +21,36 @@ export interface PreparedFictionalProvenance extends Payload {canonical:string;d
 export interface FictionalProvenanceStore {
   bindManifest(prepared:PreparedFictionalProvenance):Promise<void>;
   read():Promise<FictionalReplay>;
+  control():Promise<unknown>;
   append(command:FictionalCommand):Promise<{receipt:FictionalReceipt;appended:boolean}>;
+}
+export type FictionalControlState='NOT_STARTED'|'ACTIVE'|'STOPPED';
+export interface FictionalProvenanceControl {manifestDigest:string;state:FictionalControlState}
+function controlRefuse(reason:string):never {throw new Error('FICTIONAL_CONTROL_REFUSED:'+reason);}
+/** Missing/malformed state and a mismatched manifest never mean ACTIVE. */
+export function verifyProvenanceControl(raw:unknown,expectedDigest:string):FictionalProvenanceControl {
+  if(raw===null||raw===undefined)controlRefuse('CONTROL_REQUIRED');
+  if(typeof raw!=='object'||Array.isArray(raw)||Object.keys(raw).length!==2)controlRefuse('CONTROL_INVALID');
+  const r=raw as Record<string,unknown>;
+  if(typeof r.manifestDigest!=='string'||! /^[0-9a-f]{64}$/.test(r.manifestDigest)||r.manifestDigest!==expectedDigest)controlRefuse('CONTROL_DIGEST');
+  if(r.state!=='NOT_STARTED'&&r.state!=='ACTIVE'&&r.state!=='STOPPED')controlRefuse('CONTROL_INVALID');
+  return {manifestDigest:r.manifestDigest,state:r.state};
+}
+export function requireActiveProvenanceControl(raw:unknown,expectedDigest:string):FictionalProvenanceControl {
+  const control=verifyProvenanceControl(raw,expectedDigest);
+  if(control.state==='NOT_STARTED')controlRefuse('NOT_STARTED');
+  if(control.state==='STOPPED')controlRefuse('CONTROL_STOPPED');
+  return control;
+}
+export function startProvenanceControl(raw:unknown,expectedDigest:string,entries:number):FictionalProvenanceControl {
+  const control=verifyProvenanceControl(raw,expectedDigest);
+  if(control.state==='STOPPED')controlRefuse('CONTROL_STOPPED');
+  if(control.state==='ACTIVE')controlRefuse('CONTROL_ALREADY_STARTED');
+  if(entries!==0)controlRefuse('CONTROL_NONEMPTY_HISTORY');
+  return {...control,state:'ACTIVE'};
+}
+export function stopProvenanceControl(raw:unknown,expectedDigest:string):FictionalProvenanceControl {
+  return {...verifyProvenanceControl(raw,expectedDigest),state:'STOPPED'};
 }
 const ID=/^fixture-[a-zA-Z0-9_-]{1,80}$/;
 const MAX_STEPS=32,MAX_CALL=8,MAX_BYTES=128*1024;
@@ -146,11 +175,19 @@ export async function runFictionalProvenance(store:FictionalProvenanceStore,raw:
       ?result('BLOCKED','MANIFEST_CONFLICT'):result('UNKNOWN','BIND_UNKNOWN');
   }
   try{current=progress(prepared,await store.read());}catch{return result('UNKNOWN','REPLAY_UNKNOWN');}
+  let control:FictionalProvenanceControl;
+  try{control=verifyProvenanceControl(await store.control(),prepared.digest);}catch{return result('UNKNOWN','CONTROL_UNKNOWN');}
+  if(control.state!=='ACTIVE')return result('BLOCKED',control.state);
   while(attemptedSteps<maxSteps&&current.completed<prepared.evidence.length){
     const before=current.completed,p=prepared.evidence[before]!.plan;attemptedSteps++;
     try{await store.append(p.reservation);await store.append(p.settlement);}
     catch{
       try{current=progress(prepared,await store.read());}catch{current=null;}
+      if(current){
+        try{const state=verifyProvenanceControl(await store.control(),prepared.digest);
+          if(state.state!=='ACTIVE')return result('BLOCKED',state.state);
+        }catch{return result('UNKNOWN','CONTROL_UNKNOWN');}
+      }
       return result('UNKNOWN','APPEND_REFUSED_OR_UNKNOWN');
     }
     try{current=progress(prepared,await store.read());}catch{current=null;return result('UNKNOWN','REPLAY_UNKNOWN');}

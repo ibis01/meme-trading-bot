@@ -40,7 +40,7 @@ describeIf('scratch PostgreSQL provenance binding and restart',()=>{
       const stored=(await pool.query('SELECT canonical,digest FROM fictional_provenance_manifests WHERE account_id=$1',[account.id])).rows[0];
       const winner=stored.digest===prepared.digest?prepared:changed;
       expect(stored).toEqual({canonical:winner.canonical,digest:winner.digest});
-      const win=winner.manifest;
+      const win=winner.manifest;await fixture.start(winner.digest);
       await expect(pool.query('UPDATE fictional_provenance_manifests SET canonical=$2 WHERE account_id=$1',[account.id,'forged'])).rejects.toThrow('FIXTURE_PROVENANCE_IMMUTABLE');
       await expect(pool.query('DELETE FROM fictional_provenance_manifests WHERE account_id=$1',[account.id])).rejects.toThrow('FIXTURE_PROVENANCE_IMMUTABLE');
       const plan=winner.evidence[0]!.plan;
@@ -56,7 +56,7 @@ describeIf('scratch PostgreSQL provenance binding and restart',()=>{
       const rejected=winner.digest===prepared.digest?changed.manifest:prepared.manifest;
       expect(await runFictionalProvenance(fixture,rejected,2)).toMatchObject({status:'BLOCKED',attemptedSteps:0});
       expect(await runFictionalProvenance(fixture,win,2)).toMatchObject({status:'COMPLETE',completedSteps:2,quotaAfter:{used:2,limit:2}});
-      const mem=new FictionalProvenanceMemoryStore(account);await runFictionalProvenance(mem,win,2);
+      const mem=new FictionalProvenanceMemoryStore(account);await mem.bindManifest(winner);await mem.start(winner.digest);await runFictionalProvenance(mem,win,2);
       expect(await fixture.read()).toEqual(await mem.read());
       await expect(fixture.append({id:'fixture-extra',kind:'cancel',reservation:'fixture-extra-res'})).rejects.toThrow('COMMAND_PREFIX');
       expect((await fixture.read()).receipts).toHaveLength(4);

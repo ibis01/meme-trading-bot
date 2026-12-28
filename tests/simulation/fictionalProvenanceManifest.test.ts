@@ -24,6 +24,7 @@ describe('immutable fictional provenance manifest v2',()=>{
     reordered.steps[0].quote={...reordered.steps[0].quote,priceUsdPerToken:'100'};
     expect(prepareFictionalProvenanceManifest(reordered)).toEqual(prepared);
     const store=new FictionalProvenanceMemoryStore(spec);
+    await store.bindManifest(prepared);await store.start(prepared.digest);
     expect(await runFictionalProvenance(store,manifest,1)).toMatchObject({status:'PAUSED_BOUND',completedSteps:1,quotaAfter:{used:2,limit:2}});
     expect(await runFictionalProvenance(store,manifest,1)).toMatchObject({status:'COMPLETE',completedSteps:2,quotaAfter:{used:2,limit:2}});
     const before=await store.read();
@@ -63,7 +64,7 @@ describe('immutable fictional provenance manifest v2',()=>{
     const store=new FictionalProvenanceMemoryStore(spec),prepared=prepareFictionalProvenanceManifest(manifest);
     const [first,second]=prepared.evidence[0] ? [prepared.evidence[0].plan.reservation,prepared.evidence[0].plan.settlement] : [];
     await expect(store.append(first!)).rejects.toThrow('MANIFEST_REQUIRED');
-    await store.bindManifest(prepared);
+    await store.bindManifest(prepared);await store.start(prepared.digest);
     await expect(store.append(second!)).rejects.toThrow('COMMAND_PREFIX');
     await expect(store.append({...first!,cash:'1'} as FictionalCommand)).rejects.toThrow('COMMAND_PREFIX');
     const results=await Promise.all([store.append(first!),store.append(first!)]);
