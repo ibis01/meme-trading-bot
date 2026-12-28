@@ -49,6 +49,8 @@ describeIf('standalone synthetic runner isolation',()=>{
       const first={manifestDigest:p.digest,index:0,prefix:0,expectedEpoch:0,worker:'fixture-cli',leaseMs:5000};
       const second={...first,index:1,prefix:2};
       const bad=await invoke({...base,action:'status',testUrl:'postgresql://fixture:dummy@192.0.2.1:5432/meme_bot_test'});expect(bad).toMatchObject({code:1,output:{status:'UNKNOWN'}});expect(JSON.stringify(bad)).not.toContain('192.0.2.1');
+      const noPassword=new URL(original);noPassword.password='';
+      expect(await invoke({...base,action:'status',testUrl:noPassword.toString()})).toMatchObject({code:1,output:{status:'UNKNOWN'}});
       expect(await invoke({...base,action:'run',schedule:{...schedule,slots:17},tasks:[first]})).toMatchObject({code:1,output:{status:'UNKNOWN'}});
       expect(await invoke({...base,action:'prepare',extra:true})).toMatchObject({code:1,output:{status:'UNKNOWN'}});
       expect(await invoke({...base,action:'status'})).toMatchObject({code:1,output:{status:'UNKNOWN'}});

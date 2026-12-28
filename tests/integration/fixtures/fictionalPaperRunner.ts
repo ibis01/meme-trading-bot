@@ -25,10 +25,10 @@ function parse(raw:unknown){
   if(action!=='prepare'&&action!=='start'&&action!=='status'&&action!=='run'&&action!=='stop')throw new Error('FIXTURE_ACTION');
   const req=requireShape(raw,['action','database','testUrl','manifest',...(action==='run'?['schedule','tasks']:[])]);
   if(typeof req.database!=='string'||!/^mb00d_fixture_provenance_[0-9a-f]{32}$/.test(req.database)||typeof req.testUrl!=='string'||req.testUrl.length>2048)throw new Error('FIXTURE_DATABASE');
-  // Require explicit local fixture role and port, do not fall back to a process
+  // Require explicit local fixture role, password and port, do not fall back to a process
   // environment credential or PGPORT. A scratch database must already exist.
   const local=localFixtureUrl(req.testUrl,'meme_bot_test');
-  if(!local.username||!local.port)throw new Error('FIXTURE_DATABASE');
+  if(!local.username||!local.password||!local.port)throw new Error('FIXTURE_DATABASE');
   const p=prepareFictionalProvenanceManifest(req.manifest);
   let schedule:FixtureSchedule|undefined,tasks:LeasedTask[]=[];
   if(action==='run'){
@@ -47,7 +47,7 @@ function result(p:PreparedFictionalProvenance,count:number|null,kind:FictionalSc
 }
 async function execute(raw:unknown){
   const r=parse(raw),{p,action}=r,url=localFixtureUrl(r.testUrl,'meme_bot_test');url.pathname='/'+r.database;
-  const pool=new Pool({connectionString:url.toString(),max:1,connectionTimeoutMillis:1000,query_timeout:2500,statement_timeout:2000,lock_timeout:1500});
+  const pool=new Pool({connectionString:url.toString(),ssl:false,max:1,connectionTimeoutMillis:1000,query_timeout:2500,statement_timeout:2000,lock_timeout:1500});
   try{
     const store=new FictionalProvenancePgStore(pool,p.manifest.account.id);
     const inspect=()=>store.readLeaseState(p.digest);
