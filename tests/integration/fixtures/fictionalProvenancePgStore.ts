@@ -84,6 +84,29 @@ export class FictionalProvenancePgStore implements FictionalProvenanceStore {
       PRIMARY KEY(account_id,manifest_digest,step_index)
     )`);
     await this.pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS provenance_one_pending_job ON fictional_provenance_jobs(account_id) WHERE state IN ('READY','LEASED')`);
+    // Preserve the epoch even before the first reserve. Re-enqueue after a
+    // deleted lease would otherwise resurrect a previously issued token.
+    await this.pool.query(`CREATE OR REPLACE FUNCTION guard_provenance_job_transition() RETURNS trigger
+      LANGUAGE plpgsql AS $$ BEGIN
+        IF TG_OP IN ('DELETE','TRUNCATE') THEN RAISE EXCEPTION 'FIXTURE_JOB_IMMUTABLE'; END IF;
+        IF TG_OP='INSERT' THEN
+          IF NEW.state<>'READY' OR NEW.epoch<>0 THEN RAISE EXCEPTION 'FIXTURE_JOB_TRANSITION'; END IF;
+          RETURN NEW;
+        END IF;
+        IF OLD.account_id<>NEW.account_id OR OLD.manifest_digest<>NEW.manifest_digest OR OLD.step_index<>NEW.step_index THEN
+          RAISE EXCEPTION 'FIXTURE_JOB_IMMUTABLE'; END IF;
+        IF OLD.state='READY' AND NEW.state='LEASED' AND NEW.epoch=OLD.epoch+1 THEN RETURN NEW; END IF;
+        IF OLD.state='LEASED' AND NEW.state='LEASED' AND NEW.epoch=OLD.epoch+1 AND
+          OLD.expires_at_ms<=floor(extract(epoch FROM clock_timestamp())*1000)::bigint THEN RETURN NEW; END IF;
+        IF OLD.state='LEASED' AND NEW.state='COMPLETE' AND NEW.epoch=OLD.epoch AND
+          NEW.worker IS NOT DISTINCT FROM OLD.worker AND NEW.expires_at_ms IS NOT DISTINCT FROM OLD.expires_at_ms THEN RETURN NEW; END IF;
+        RAISE EXCEPTION 'FIXTURE_JOB_TRANSITION'; END; $$`);
+    await this.pool.query(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='provenance_job_immutable'
+      AND tgrelid='fictional_provenance_jobs'::regclass) THEN CREATE TRIGGER provenance_job_immutable
+      BEFORE INSERT OR UPDATE OR DELETE ON fictional_provenance_jobs FOR EACH ROW EXECUTE FUNCTION guard_provenance_job_transition(); END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='provenance_job_no_truncate' AND tgrelid='fictional_provenance_jobs'::regclass)
+      THEN CREATE TRIGGER provenance_job_no_truncate BEFORE TRUNCATE ON fictional_provenance_jobs FOR EACH STATEMENT
+      EXECUTE FUNCTION guard_provenance_job_transition(); END IF; END; $$`);
     await this.pool.query('INSERT INTO fictional_provenance_journals(account_id,account,mode) VALUES($1,$2::jsonb,$3) ON CONFLICT DO NOTHING',
       [this.accountId,JSON.stringify(account),mode]);
     const row=(await this.pool.query<{account:unknown;mode:unknown}>('SELECT account,mode FROM fictional_provenance_journals WHERE account_id=$1',[this.accountId])).rows[0];

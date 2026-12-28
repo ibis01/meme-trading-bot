@@ -44,6 +44,14 @@ describeIf('scratch PG fenced fictional job lease',()=>{
       expect(claims.filter(x=>x.status==='fulfilled')).toHaveLength(1);
       const won=claims.find(x=>x.status==='fulfilled');if(!won||won.status!=='fulfilled')throw new Error('NO_LEASE');
       const old=won.value;expect(old).toMatchObject({epoch:1,state:'LEASED'});
+      // Critical regression: deletion before first reserve must not reset the
+      // epoch and allow an old same-worker token to become valid again.
+      expect((await store.read()).receipts).toHaveLength(0);
+      await expect(pool.query('DELETE FROM fictional_provenance_jobs WHERE account_id=$1',[m.account.id])).rejects.toThrow('FIXTURE_JOB_IMMUTABLE');
+      await expect(pool.query('TRUNCATE fictional_provenance_jobs')).rejects.toThrow('FIXTURE_JOB_IMMUTABLE');
+      await expect(pool.query('UPDATE fictional_provenance_jobs SET step_index=1 WHERE account_id=$1',[m.account.id])).rejects.toThrow('FIXTURE_JOB_IMMUTABLE');
+      await expect(pool.query("UPDATE fictional_provenance_jobs SET state='READY',epoch=0,worker=NULL,expires_at_ms=NULL WHERE account_id=$1",[m.account.id])).rejects.toThrow('FIXTURE_JOB_TRANSITION');
+      expect(await store.enqueue(p.digest,0)).toEqual(old);
       expect(claims.find(x=>x.status==='rejected')).toMatchObject({reason:expect.objectContaining({message:expect.stringContaining('BUSY')})});
       await expect(store.appendLeased(p.digest,0,old.worker!,old.epoch,next.reservation)).rejects.toThrow('COMMAND');
       await expect(store.appendLeased(p.digest,0,old.worker!,old.epoch,plan.settlement)).rejects.toThrow('COMMAND');
@@ -72,6 +80,7 @@ describeIf('scratch PG fenced fictional job lease',()=>{
       expect(await store.read()).toEqual(pending);expect(await store.readJobs(p.digest)).toEqual([fresh]);
       expect((await store.appendLeased(p.digest,0,fresh.worker!,fresh.epoch,plan.settlement)).appended).toBe(true);
       expect((await store.read()).receipts).toHaveLength(2);expect((await store.readJobs(p.digest))[0]).toMatchObject({state:'COMPLETE'});
+      await expect(pool.query("UPDATE fictional_provenance_jobs SET state='LEASED',epoch=epoch+1 WHERE account_id=$1 AND step_index=0",[m.account.id])).rejects.toThrow('FIXTURE_JOB_TRANSITION');
       await expect(store.appendLeased(p.digest,0,fresh.worker!,fresh.epoch,plan.settlement)).rejects.toThrow('FENCE');
       await store.enqueue(p.digest,1);const second=await store.claim(p.digest,1,'fixture-z',5000);
       await store.appendLeased(p.digest,1,'fixture-z',second.epoch,next.reservation);
@@ -88,9 +97,10 @@ describeIf('scratch PG fenced fictional job lease',()=>{
       expect((await direct.append(dp.evidence[0]!.plan.reservation)).appended).toBe(true);
       expect((await direct.append(dp.evidence[0]!.plan.settlement)).appended).toBe(true);
       const broken=make('fixture-missing-job'),bp=prepareFictionalProvenanceManifest(broken),orphan=new FictionalProvenancePgStore(pool,broken.account.id);
-      await orphan.initialize(broken.account,'LEASED');await orphan.bindManifest(bp);await orphan.start(bp.digest);await orphan.enqueue(bp.digest,0);
-      const lease=await orphan.claim(bp.digest,0,'fixture-b',5000);await orphan.appendLeased(bp.digest,0,'fixture-b',lease.epoch,bp.evidence[0]!.plan.reservation);
-      await pool.query('DELETE FROM fictional_provenance_jobs WHERE account_id=$1',[broken.account.id]);
+      await orphan.initialize(broken.account,'LEASED');await orphan.bindManifest(bp);await orphan.start(bp.digest);
+      // Deliberate impossible historical prefix inserted into the isolated fixture
+      // journal, not a bypass of the new job deletion/transition guards.
+      await pool.query('UPDATE fictional_provenance_journals SET journal=$2::jsonb WHERE account_id=$1',[broken.account.id,JSON.stringify([bp.evidence[0]!.plan.reservation])]);
       await expect(orphan.readJobs(bp.digest)).rejects.toThrow('JOB_HISTORY');
       await expect(orphan.enqueue(bp.digest,0)).rejects.toThrow('JOB_HISTORY');
       await expect(orphan.claim(bp.digest,0,'fixture-b',5000)).rejects.toThrow('JOB_HISTORY');
