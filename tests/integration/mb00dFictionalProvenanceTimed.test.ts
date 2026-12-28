@@ -46,12 +46,18 @@ describeIf('isolated v2 provenance child and bounded timed scheduler',()=>{
       expect(refused.result.status).toBe('UNKNOWN');expect(await fixture.read()).toEqual(pending);
       await pool.end();pool=new Pool(opts);fixture=new FictionalProvenancePgStore(pool,manifest.account.id);
       expect(await fixture.read()).toEqual(pending);expect((await fixture.control()).state).toBe('ACTIVE');
+      const recovered=await invokeFictionalProvenanceChild(db,baseUrl.toString(),manifest,task(0,1),5000);
+      expect(recovered.result).toMatchObject({status:'PAUSED_BOUND',completedSteps:1,attemptedSteps:1});
+      const afterFirst=await fixture.read();expect(afterFirst.receipts).toHaveLength(2);
+      const staleBeforeNext=await invokeFictionalProvenanceChild(db,baseUrl.toString(),manifest,task(0,0),5000);
+      expect(staleBeforeNext.result).toMatchObject({status:'BLOCKED',reason:'STALE_TASK',attemptedSteps:0});
+      expect(await fixture.read()).toEqual(afterFirst);
       const resume=await runTimedFictionalFixture(schedule,clock,async(_slot,remaining)=>{
         const before=await fixture.read(),n=before.receipts.length;
         const child=await invokeFictionalProvenanceChild(db,baseUrl.toString(),manifest,task(Math.floor(n/2),n),remaining);
         return child.result;
       });
-      expect(resume).toMatchObject({stopped:'COMPLETE',started:2,finished:2});
+      expect(resume).toMatchObject({stopped:'COMPLETE',started:1,finished:1});
       const complete=await fixture.read();expect(complete.receipts).toHaveLength(4);
       const mem=new FictionalProvenanceMemoryStore(manifest.account);await mem.bindManifest(p);await mem.start(p.digest);
       await runFictionalProvenance(mem,manifest,2);expect(complete).toEqual(await mem.read());
