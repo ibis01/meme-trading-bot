@@ -11,5 +11,5 @@ export function buildDataStatusReport(rows:readonly DataStatusRow[]){
       countMeetsMinimum:bars>=thresholds.MIN_TO_RUN,countMeetsTarget:bars>=thresholds.TARGET_FOR_MEANINGFUL,
       canRunSyntheticSmoke:demo&&bars>=thresholds.MIN_TO_RUN,canRunWalkForward:false,meaningfulSample:false,etaRun:null,etaMeaningful:null};
   });
-  return {thresholds,mints,limitations:['Count thresholds are descriptive, not research acceptance.','Legacy rows lack verified source, pair and observation time; bucket_ms is receipt-time history.','No real market evidence, walk-forward readiness or time-to-readiness is inferred.']};
+  return {thresholds,mints,limitations:['Count thresholds are descriptive, not research acceptance.','Legacy rows lack verified source and pair; bucket_ms may be receipt, historical candle, or synthetic time and does not distinguish observation from receipt.','No real market evidence, walk-forward readiness or time-to-readiness is inferred.']};
 }
