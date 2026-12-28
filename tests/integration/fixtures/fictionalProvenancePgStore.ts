@@ -208,8 +208,8 @@ export class FictionalProvenancePgStore implements FictionalProvenanceStore {
     if(!manifest)refuseJob('MANIFEST_REQUIRED');
     const p=verifyStoredProvenance(manifest.canonical,manifest.digest);
     if(p.digest!==digest)refuseJob('MANIFEST_DIGEST');
-    if(active)requireActiveProvenanceControl(control,p.digest);else verifyProvenanceControl(control,p.digest);
-    const prefix=verifyProvenanceJournal(p,row.account,row.journal).receipts.length;
+    const checkedControl=active?requireActiveProvenanceControl(control,p.digest):verifyProvenanceControl(control,p.digest);
+    const replay=verifyProvenanceJournal(p,row.account,row.journal),prefix=replay.receipts.length;
     const jobs=(await c.query<FixtureJob>(`SELECT ${JOB_COLUMNS} FROM fictional_provenance_jobs WHERE account_id=$1 ORDER BY step_index`,[this.accountId])).rows;
     // The exact history has one COMPLETE row per settled step, followed by at
     // most one pending row. Missing, foreign or fabricated rows fail closed.
@@ -219,7 +219,7 @@ export class FictionalProvenancePgStore implements FictionalProvenanceStore {
       const j=jobs[i]!;checkJob(j,digest,i);
       if(i>=p.evidence.length||(i<completed)!==(j.state==='COMPLETE')||(prefix%2===1&&i===completed&&j.state==='READY'))refuseJob('JOB_HISTORY');
     }
-    return {row,p,prefix,jobs};
+    return {row,p,prefix,jobs,control:checkedControl,replay};
   }
   private async now(c:PoolClient):Promise<number>{
     const raw=(await c.query<{now_ms:string}>('SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint::text AS now_ms')).rows[0]?.now_ms;
@@ -227,6 +227,11 @@ export class FictionalProvenancePgStore implements FictionalProvenanceStore {
     return Number(raw);
   }
   async readJobs(digest:string){return this.transaction(async c=>(await this.leaseContext(c,digest,false)).jobs);}
+  /** Status is one lock-coherent read of the immutable manifest, current control,
+   * journal prefix and durable job history. It neither starts nor reclaims work. */
+  async readLeaseState(digest:string){return this.transaction(async c=>{
+    const {control,replay,jobs,prefix}=await this.leaseContext(c,digest,false);return {control,replay,jobs,count:prefix};
+  });}
   async enqueue(digest:string,index:number){return this.transaction(async c=>{
     const {p,prefix,jobs}=await this.leaseContext(c,digest);
     if(!boundedInt(index,0,p.evidence.length-1))refuseJob('STEP');
