@@ -3,6 +3,7 @@ import { readFileSync } from 'fs';
 import { Pool } from 'pg';
 import { UnverifiedPriceReceiptStore, buildUnverifiedPriceReceipt } from '../../src/state/priceObservationReceipts';
 import type { PriceObservationEvidenceV1 } from '../../src/data/priceObservationEvidence';
+import { localFixtureUrl } from './fixtures/fictionalLoadHarness';
 
 const describeIf = process.env.INTEGRATION === '1' ? describe : describe.skip;
 const hash = (data: string | Uint8Array) => createHash('sha256').update(data).digest('hex');
@@ -19,15 +20,18 @@ const now = 1200, maxAge = 500;
 const sql = readFileSync('db/migrations/029_mb00e_unverified_price_receipts.sql', 'utf8');
 describeIf('MB-00E durable unverified capture receipts', () => {
   let admin: Pool, pool: Pool, url: string, db: string;
+  let created = false;
   let store: UnverifiedPriceReceiptStore;
   beforeAll(async () => {
-    const base = new URL(process.env.TEST_DATABASE_URL ?? 'postgresql://user:pass@127.0.0.1:5432/meme_bot_test');
-    if (base.hostname !== '127.0.0.1' && base.hostname !== 'localhost') throw new Error('LOCAL_FIXTURE_DATABASE_REQUIRED');
-    base.hostname = '127.0.0.1';
-    base.pathname = '/postgres';
-    admin = new Pool({ connectionString: base.toString() });
+    const adminUrl = localFixtureUrl(process.env.ADMIN_DATABASE_URL ?? 'postgresql://user:pass@127.0.0.1:5432/postgres', 'postgres');
+    const base = localFixtureUrl(process.env.TEST_DATABASE_URL ?? 'postgresql://user:pass@127.0.0.1:5432/meme_bot_test', 'meme_bot_test');
+    if (!adminUrl.username || !base.username || !adminUrl.password || !base.password || !adminUrl.port || adminUrl.port !== base.port) {
+      throw new Error('EXPLICIT_LOCAL_FIXTURE_DATABASE_REQUIRED');
+    }
+    admin = new Pool({ connectionString: adminUrl.toString(), connectionTimeoutMillis:3000 });
     db = 'mb00e_fixture_' + randomUUID().replace(/-/g, '');
     await admin.query('CREATE DATABASE ' + db);
+    created = true;
     base.pathname = '/' + db;
     url = base.toString();
     pool = new Pool({ connectionString: url });
@@ -38,7 +42,7 @@ describeIf('MB-00E durable unverified capture receipts', () => {
   afterAll(async () => {
     await pool?.end();
     if (admin) {
-      if (db) await admin.query('DROP DATABASE IF EXISTS ' + db);
+      if (created) await admin.query('DROP DATABASE ' + db);
       await admin.end();
     }
   });
@@ -108,6 +112,20 @@ describeIf('MB-00E durable unverified capture receipts', () => {
     const newId = id(), forged = JSON.stringify({...r.receipt,captureId:newId,sourceVerified:true});
     await expect(pool.query('INSERT INTO unverified_price_capture_receipts VALUES ($1,$2,$3,$4)',[newId,hash(forged),forged,r.receipt.evidenceDigest])).rejects.toThrow();
     expect(await store.read(capture)).not.toBeNull();
+  });
+  it.each([true,false])('does not retry an ambiguous write and discards connection if rollback fails (%s)', async (rollbackFails) => {
+    const release = jest.fn();
+    const query = jest.fn(async (statement: string) => {
+      if (statement.startsWith('BEGIN')) return {};
+      if (statement.startsWith('INSERT')) throw new Error('fixture ambiguous write');
+      if (statement === 'ROLLBACK' && rollbackFails) throw new Error('fixture rollback failure');
+      return {};
+    });
+    const fakePool = {connect: async () => ({query,release})} as unknown as Pool;
+    const fake = new UnverifiedPriceReceiptStore(fakePool);
+    await expect(fake.append(id(),evidence,now,maxAge,body)).rejects.toThrow('fixture ambiguous write');
+    expect(query).toHaveBeenCalledTimes(3);
+    expect(release).toHaveBeenCalledWith(rollbackFails);
   });
   it('fails closed on malformed canonical receipt even with a self-consistent digest', async () => {
     const capture = id();

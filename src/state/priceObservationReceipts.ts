@@ -64,6 +64,7 @@ export class UnverifiedPriceReceiptStore {
     const receipt = buildUnverifiedPriceReceipt(id, evidence, evaluatedAtMs, maxAgeMs, archivedBody);
     const canonical = JSON.stringify(receipt), digest = sha(canonical);
     const client = await this.pool.connect();
+    let discard = false;
     try {
       // READ COMMITTED is required so the post-conflict SELECT sees the
       // winner of a concurrent INSERT after PostgreSQL's unique-key wait.
@@ -84,9 +85,9 @@ export class UnverifiedPriceReceiptStore {
       await client.query('COMMIT');
       return { receipt: stored, appended: false, receiptDigest: digest };
     } catch (error) {
-      try { await client.query('ROLLBACK'); } catch { /* do not repeat an ambiguous commit */ }
+      try { await client.query('ROLLBACK'); } catch { discard = true; /* never recycle an uncertain connection */ }
       throw error;
-    } finally { client.release(); }
+    } finally { client.release(discard); }
   }
   async read(id: unknown): Promise<{ receipt: UnverifiedPriceReceipt; receiptDigest: string } | null> {
     const result = await this.pool.query<ReceiptRow>('SELECT * FROM unverified_price_capture_receipts WHERE capture_id=$1', [captureId(id)]);
