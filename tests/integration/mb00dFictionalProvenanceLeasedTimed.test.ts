@@ -5,7 +5,7 @@ import {FictionalProvenanceManifest,prepareFictionalProvenanceManifest,runFictio
 import {FictionalProvenanceMemoryStore} from '../../src/simulation/fictionalProvenanceMemory';
 import {runTimedFictionalFixture,FixtureMonotonicClock,FixtureSchedule} from '../../src/simulation/fictionalTimedQueue';
 import {FictionalProvenancePgStore} from './fixtures/fictionalProvenancePgStore';
-import {invokeLeasedProvenanceChild,LeasedTask,LeasedChildObservation} from './fixtures/fictionalProvenanceLeasedChild';
+import {invokeLeasedProvenanceChild,LeasedTask,LeasedChildObservation,definiteLeaseRefusal} from './fixtures/fictionalProvenanceLeasedChild';
 import {localFixtureUrl} from './fixtures/fictionalLoadHarness';
 const describeIf=process.env.INTEGRATION==='1'?describe:describe.skip;
 const identity={source:'synthetic-fixture',chain:'fixture-chain',mint:'fixture-mint',pair:'fixture-pair',symbol:'fixture-symbol'} as const;
@@ -14,6 +14,12 @@ const schedule:FixtureSchedule={slots:4,intervalMs:250,maxPending:2,maxScheduleM
 function make(id:string):FictionalProvenanceManifest{return {schemaVersion:2,source:'synthetic-fixture',id:'fixture-leased-timed',account:{id,initialCash:'10000',maxPositionCost:'3000',maxPositions:2},quotaLimit:2,steps:[0,1].map<FictionalProvenanceManifest['steps'][number]>(i=>({identity,status:'ok',nowMs:1000+i,maxAgeMs:10,step:{id:'fixture-step-'+i,direction:i===0?'acquire':'dispose',units:'10',feeBps:25,slippageBps:50},quote:{...identity,id:'fixture-observation-'+i,observedAtMs:1000+i,solObservedAtMs:1000+i,receivedAtMs:1000+i,tokenDecimals:9,priceUsdPerToken:i===0?'100':'120',priceUsdPerSol:'1'}}))};}
 const pause=(ms:number)=>new Promise<void>(r=>setTimeout(r,ms));
 describeIf('actual leased provenance child fixture',()=>{
+  it('never calls a possibly committed claim a definite stale or stopped refusal',()=>{
+    expect(definiteLeaseRefusal(new Error('connection lost after COMMIT'))).toBeNull();
+    expect(definiteLeaseRefusal(new Error('timeout: FIXTURE_JOB_REFUSED:FENCE'))).toBeNull();
+    expect(definiteLeaseRefusal(new Error('FIXTURE_JOB_REFUSED:FENCE'))).toBe('STALE_TASK');
+    expect(definiteLeaseRefusal(new Error('FICTIONAL_CONTROL_REFUSED:CONTROL_STOPPED'))).toBe('STOPPED');
+  });
   it('crashes after leased reserve, explicitly reclaims and fences old task, finishes atomically, and never resumes STOPPED',async()=>{
     const adminUrl=localFixtureUrl(process.env.ADMIN_DATABASE_URL??'postgresql://user:pass@127.0.0.1:5432/postgres','postgres');
     const testUrl=localFixtureUrl(process.env.TEST_DATABASE_URL??'postgresql://user:pass@127.0.0.1:5432/meme_bot_test','meme_bot_test');

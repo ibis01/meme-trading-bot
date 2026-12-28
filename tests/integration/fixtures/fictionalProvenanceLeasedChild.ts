@@ -11,6 +11,14 @@ interface Evidence {task:LeasedTask;prefix:number;epoch:number|null;quotaAfter:{
 export interface LeasedChildObservation {exitCode:number|null;signal:NodeJS.Signals|null;timedOut:boolean;result:FictionalScenarioResult}
 const unknown=(reason:string):FictionalScenarioResult=>({status:'UNKNOWN',manifestDigest:'',attemptedSteps:0,completedSteps:null,pendingStepId:null,nextTick:null,reason});
 const TASK_KEYS=['manifestDigest','index','prefix','expectedEpoch','worker','leaseMs'] as const;
+/** An arbitrary transport error is never evidence that a claim did not commit. */
+export function definiteLeaseRefusal(error:unknown):'STALE_TASK'|'STOPPED'|'NOT_STARTED'|null {
+  if(!(error instanceof Error))return null;
+  if(['FIXTURE_JOB_REFUSED:FENCE','FIXTURE_JOB_REFUSED:STEP'].includes(error.message))return 'STALE_TASK';
+  if(error.message==='FICTIONAL_CONTROL_REFUSED:CONTROL_STOPPED')return 'STOPPED';
+  if(error.message==='FICTIONAL_CONTROL_REFUSED:NOT_STARTED')return 'NOT_STARTED';
+  return null;
+}
 function taskOk(p:PreparedFictionalProvenance,t:LeasedTask){return !!t&&typeof t==='object'&&Object.keys(t).length===TASK_KEYS.length&&TASK_KEYS.every(k=>Object.prototype.hasOwnProperty.call(t,k))&&t.manifestDigest===p.digest&&Number.isSafeInteger(t.index)&&t.index>=0&&t.index<p.evidence.length&&Number.isSafeInteger(t.prefix)&&t.prefix>=2*t.index&&t.prefix<=2*t.index+1&&Number.isSafeInteger(t.expectedEpoch)&&t.expectedEpoch>=0&&t.expectedEpoch<1000000&&typeof t.worker==='string'&&/^fixture-[a-zA-Z0-9_-]{1,80}$/.test(t.worker)&&Number.isSafeInteger(t.leaseMs)&&t.leaseMs>=1&&t.leaseMs<=5000;}
 function validate(p:PreparedFictionalProvenance,t:LeasedTask,raw:unknown):FictionalScenarioResult|null{
   if(!raw||typeof raw!=='object')return null;
@@ -57,11 +65,15 @@ async function execute(raw:Request):Promise<Evidence>{
       if(after.control.state!=='ACTIVE')return answer('BLOCKED',after.count,epoch,1,after.control.state);
       if(after.count!==2*t.index+2||job?.state!=='COMPLETE'||job.epoch!==epoch||job.worker!==t.worker)return answer('UNKNOWN',after.count,epoch,1,'LEASE_APPEND_UNKNOWN');
       return answer(after.count===2*p.evidence.length?'COMPLETE':'PAUSED_BOUND',after.count,epoch,1,null);
-    }catch{
-      const after=await read();
-      if(after.control.state!=='ACTIVE')return answer('BLOCKED',after.count,epoch,epoch===null?0:1,after.control.state);
-      const current=after.jobs[t.index];
-      if(epoch===null&&(after.count!==t.prefix||!current||current.epoch!==t.expectedEpoch||current.state==='COMPLETE'))return answer('BLOCKED',after.count,null,0,'STALE_TASK');
+    }catch(error){
+      const after=await read(),refusal=definiteLeaseRefusal(error);
+      // If the claim's commit acknowledgement was lost, an increased epoch
+      // may be our own lease. Never infer a definite stale refusal from that.
+      if(epoch===null&&refusal!==null){
+        const current=after.jobs[t.index];
+        if(refusal==='STALE_TASK'&&(after.count!==t.prefix||!current||current.epoch!==t.expectedEpoch||current.state==='COMPLETE'))return answer('BLOCKED',after.count,null,0,'STALE_TASK');
+        if(refusal!=='STALE_TASK'&&after.control.state===refusal)return answer('BLOCKED',after.count,null,0,refusal);
+      }
       return answer('UNKNOWN',after.count,epoch,epoch===null?0:1,epoch===null?'LEASE_UNKNOWN':'LEASE_APPEND_UNKNOWN');
     }
   }finally{await pool.end();}
