@@ -1,0 +1,88 @@
+/** Scratch PostgreSQL only. Never imported by the production application. */
+import {Pool,PoolClient} from 'pg';
+import {FictionalAccount,FictionalCommand,replayFictionalLedger} from '../../../src/simulation/fictionalLedger';
+import {FictionalProvenanceStore,PreparedFictionalProvenance,appendProvenanceCommand,
+  sameFictionalProvenanceAccount,verifyStoredProvenance,verifyProvenanceJournal} from '../../../src/simulation/fictionalProvenanceManifest';
+
+export class FictionalProvenancePgStore implements FictionalProvenanceStore {
+  constructor(private readonly pool:Pool,private readonly accountId:string){}
+  private async assertScratch(c:Pool|PoolClient){
+    const name=(await c.query<{name:string}>('SELECT current_database() AS name')).rows[0]?.name;
+    if(!name||!/^mb00d_fixture_provenance_[0-9a-f]{32}$/.test(name))throw new Error('FIXTURE_PROVENANCE_DATABASE_REQUIRED');
+  }
+  async initialize(account:FictionalAccount){
+    await this.assertScratch(this.pool);
+    if(account.id!==this.accountId)throw new Error('FIXTURE_ACCOUNT_CONFLICT');
+    replayFictionalLedger(account,[]);
+    await this.pool.query(`CREATE TABLE IF NOT EXISTS fictional_provenance_journals(
+      account_id text PRIMARY KEY CHECK(account_id ~ '^fixture-'),account jsonb NOT NULL,
+      journal jsonb NOT NULL DEFAULT '[]'::jsonb CHECK(jsonb_typeof(journal)='array')
+    )`);
+    await this.pool.query(`CREATE TABLE IF NOT EXISTS fictional_provenance_manifests(
+      account_id text PRIMARY KEY REFERENCES fictional_provenance_journals(account_id),
+      canonical text NOT NULL,digest text NOT NULL CHECK(digest ~ '^[0-9a-f]{64}$')
+    )`);
+    await this.pool.query(`CREATE OR REPLACE FUNCTION refuse_provenance_manifest_rewrite() RETURNS trigger
+      LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'FIXTURE_PROVENANCE_IMMUTABLE'; END; $$`);
+    await this.pool.query(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_trigger
+      WHERE tgname='provenance_manifest_immutable' AND tgrelid='fictional_provenance_manifests'::regclass)
+      THEN CREATE TRIGGER provenance_manifest_immutable BEFORE UPDATE OR DELETE
+        ON fictional_provenance_manifests FOR EACH ROW EXECUTE FUNCTION refuse_provenance_manifest_rewrite();
+      END IF; END; $$`);
+    await this.pool.query('INSERT INTO fictional_provenance_journals(account_id,account) VALUES($1,$2::jsonb) ON CONFLICT DO NOTHING',
+      [this.accountId,JSON.stringify(account)]);
+    const row=(await this.pool.query<{account:unknown}>('SELECT account FROM fictional_provenance_journals WHERE account_id=$1',[this.accountId])).rows[0];
+    if(!row||!sameFictionalProvenanceAccount(row.account,account))throw new Error('FIXTURE_ACCOUNT_CONFLICT');
+  }
+  private async transaction<T>(work:(c:PoolClient)=>Promise<T>):Promise<T>{
+    const c=await this.pool.connect();
+    try{
+      await this.assertScratch(c);await c.query('BEGIN');
+      const result=await work(c);await c.query('COMMIT');return result;
+    }catch(error){await c.query('ROLLBACK');throw error;}finally{c.release();}
+  }
+  private async locked(c:PoolClient) {
+    const row=(await c.query<{account:FictionalAccount;journal:FictionalCommand[]}>(
+      'SELECT account,journal FROM fictional_provenance_journals WHERE account_id=$1 FOR UPDATE',[this.accountId])).rows[0];
+    if(!row)throw new Error('FIXTURE_ACCOUNT_NOT_FOUND');
+    const manifest=(await c.query<{canonical:string;digest:string}>(
+      'SELECT canonical,digest FROM fictional_provenance_manifests WHERE account_id=$1',[this.accountId])).rows[0];
+    return {row,manifest};
+  }
+  async bindManifest(prepared:PreparedFictionalProvenance) {
+    const verified=verifyStoredProvenance(prepared.canonical,prepared.digest);
+    await this.transaction(async c=>{
+      const {row,manifest}=await this.locked(c);
+      if(!sameFictionalProvenanceAccount(row.account,verified.manifest.account)||
+        (manifest&&(manifest.canonical!==verified.canonical||manifest.digest!==verified.digest))||
+        (!manifest&&row.journal.length!==0))throw new Error('FICTIONAL_MANIFEST_REFUSED:MANIFEST_CONFLICT');
+      verifyProvenanceJournal(verified,row.account,row.journal);
+      if(!manifest){
+        const inserted=await c.query('INSERT INTO fictional_provenance_manifests(account_id,canonical,digest) VALUES($1,$2,$3)',
+          [this.accountId,verified.canonical,verified.digest]);
+        if(inserted.rowCount!==1)throw new Error('FIXTURE_MANIFEST_NOT_PERSISTED');
+      }
+    });
+  }
+  async read(){
+    return this.transaction(async c=>{
+      const {row,manifest}=await this.locked(c);
+      if(!manifest)throw new Error('FICTIONAL_MANIFEST_REFUSED:MANIFEST_REQUIRED');
+      return verifyProvenanceJournal(verifyStoredProvenance(manifest.canonical,manifest.digest),row.account,row.journal);
+    });
+  }
+  async append(command:FictionalCommand,fault?:'after-write'){
+    return this.transaction(async c=>{
+      const {row,manifest}=await this.locked(c);
+      if(!manifest)throw new Error('FICTIONAL_MANIFEST_REFUSED:MANIFEST_REQUIRED');
+      const next=appendProvenanceCommand(verifyStoredProvenance(manifest.canonical,manifest.digest),row.account,row.journal,command);
+      if(next.appended){
+        const updated=await c.query('UPDATE fictional_provenance_journals SET journal=$2::jsonb WHERE account_id=$1',
+          [this.accountId,JSON.stringify(next.journal)]);
+        if(updated.rowCount!==1)throw new Error('FIXTURE_WRITE_NOT_PERSISTED');
+      }
+      if(fault==='after-write')throw new Error('FIXTURE_FAULT_AFTER_WRITE');
+      return {receipt:next.receipt,appended:next.appended};
+    });
+  }
+}

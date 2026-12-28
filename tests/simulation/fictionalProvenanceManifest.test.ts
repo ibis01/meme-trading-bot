@@ -69,7 +69,7 @@ describe('immutable fictional provenance manifest v2',()=>{
     const results=await Promise.all([store.append(first!),store.append(first!)]);
     expect(results[0]!.receipt).toEqual(results[1]!.receipt);
     expect(results.filter(r=>r.appended)).toHaveLength(1);
-    await expect(store.append({...first!,unexpected:true} as FictionalCommand)).rejects.toThrow('COMMAND_PREFIX');
+    await expect(store.append({...first!,unexpected:true} as unknown as FictionalCommand)).rejects.toThrow('COMMAND_PREFIX');
     expect(await runFictionalProvenance(store,manifest,2)).toMatchObject({status:'COMPLETE',completedSteps:2});
     await expect(store.append({id:'fixture-extra',kind:'cancel',reservation:'fixture-extra-res'})).rejects.toThrow('COMMAND_PREFIX');
     expect((await store.read()).receipts).toHaveLength(4);
