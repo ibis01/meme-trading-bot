@@ -237,10 +237,14 @@ export class FictionalProvenancePgStore implements FictionalProvenanceStore {
     if(result.rowCount!==1||!result.rows[0])refuseJob('WRITE');
     return result.rows[0];
   });}
-  async claim(digest:string,index:number,worker:string,leaseMs:number){return this.transaction(async c=>{
+  async claim(digest:string,index:number,worker:string,leaseMs:number,expected?:{epoch:number;prefix:number}){return this.transaction(async c=>{
     const {p,prefix,jobs}=await this.leaseContext(c,digest);
     if(!boundedInt(index,0,p.evidence.length-1)||typeof worker!=='string'||!WORKER.test(worker)||!boundedInt(leaseMs,1,5000))refuseJob('CLAIM_INPUT');
     const job=jobs[index];if(!job||job.state==='COMPLETE'||(prefix!==2*index&&prefix!==2*index+1))refuseJob('STEP');
+    // Bind an explicitly offered child task to the exact current receipt prefix
+    // and epoch atomically, not merely to an advisory pre-read.
+    if(expected!==undefined&&(!expected||!boundedInt(expected.epoch,0,1000000)||!boundedInt(expected.prefix,0,64)||
+      expected.epoch!==job.epoch||expected.prefix!==prefix))refuseJob('FENCE');
     const now=await this.now(c);
     if(job.state==='LEASED'&&now<Number(job.expiresAtMs))refuseJob('BUSY');
     if(job.epoch>=1000000)refuseJob('EPOCH_BOUND');
